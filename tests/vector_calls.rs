@@ -1,4 +1,110 @@
-use parenox::{DocumentHover, Report, Session};
+use parenox::{DocumentHover, Report, Session, Source};
+
+#[test]
+fn into_an_ordinary_set_keeps_contents_and_exposes_unproved_storage() {
+    let source = r#"
+(ns demo.into-set)
+(defn membership {:t/sig '[:-> #{true}]} []
+  (let [items (into #{false} [nil :ready false])]
+    (and (contains? items :ready) (contains? items nil)
+         (= 3 (count items)) (not (contains? items :absent)))))
+(defn invalid {:t/sig '[:-> #{:caught}]} []
+  (try (into #{:initial} false) (catch IllegalArgumentException _ :caught)))
+(defn mixed {:t/sig '[:-> any?]} [] (into #{1} [1N]))
+(defn unknown {:t/sig '[any? :-> any?]} [items] (into #{:initial} items))
+"#;
+    let report = Session::default().check("into-set.clj", source);
+    let findings = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                &source[d.span.start.offset..d.span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "false"),
+            ("PNX9001", "[1N]"),
+            ("PNX9001", "items")
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        report.diagnostics[0].contract.as_ref().unwrap().name,
+        "clojure.core/into"
+    );
+}
+
+#[test]
+fn into_cat_consumes_one_level_and_reports_the_first_invalid_input() {
+    let source = r#"
+(ns demo.into-cat)
+(defn flattened {:t/sig '[:-> #{:last}]} []
+  (peek (into [false] cat [[:first] nil [[:keep-nested] :last]])))
+(defn membership {:t/sig '[:-> #{true}]} []
+  (contains? (into #{} cat [[false] [nil false]]) false))
+(defn invalid {:t/sig '[:-> #{:caught}]} []
+  (try (into [] cat [[:start] false true])
+       (catch IllegalArgumentException _ :caught)))
+(defn unknown {:t/sig '[any? :-> any?]} [input] (into [] cat [input]))
+(defn unknown-hash {:t/sig '[any? :-> any?]} [input]
+  (into #{} cat [[input] false]))
+"#;
+    let report = Session::default().check("into-cat.clj", source);
+    let findings = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                &source[d.span.start.offset..d.span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "false"),
+            ("PNX9001", "input"),
+            ("PNX9001", "[input]")
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn cat_keeps_the_directly_linked_set_accumulator_after_a_helper_write() {
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app)
+(defn values {:t/sig '[:-> #{true}]} [] (contains? (into #{} cat [[:ready]]) :ready))"#,
+    };
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/conj! (fn [_] (constantly nil)))",
+    };
+    let replaced = Source {
+        source: "(ns startup) (alter-var-root #'clojure.core/cat (constantly identity))",
+        ..writer
+    };
+    let mut session = Session::default();
+    assert!(session.check_project(&[app], None).complete);
+    let linked = session.check_project(&[app, writer], None);
+    assert!(linked.files[0].diagnostics.is_empty(), "{linked:#?}");
+    let replaced = session.check_project(&[app, replaced], None);
+    assert!(!replaced.files[0].complete, "{replaced:#?}");
+    assert!(
+        replaced.files[0]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PNX9001")
+    );
+    assert!(session.check_project(&[app], None).complete);
+}
 
 fn check(body: &str) -> Report {
     let source = format!("(ns demo (:require [clojure.spec.alpha :as s]))\n{body}");
@@ -156,6 +262,35 @@ fn optional_callbacks_follow_their_branch_and_evaluate_the_prefix_first() {
         &edited[finding.span.start.offset..finding.span.end.offset],
         "missing"
     );
+}
+
+#[test]
+fn into_map_keeps_fixed_entries_and_stops_at_a_proven_bad_callback_result() {
+    let source = r#"(ns demo)
+(defn copied {:t/sig '[:-> #{"last"}]} []
+  (:tag (into {} [[:tag false] nil [:tag "last"]])))
+(defn projected {:t/sig '[:-> nil?]} []
+  (let [entries (into {} (map #(vector % nil)) [:tag :other])]
+    (if (contains? entries :tag) (:tag entries) "unreachable")))
+(defn bad {:t/sig '[:-> #{:bad-entry}]} []
+  (try
+    (into {} (map (fn [flag]
+                    (if flag [:bad] (throw (ex-info "later" {})))))
+          [true false])
+    (catch IllegalArgumentException _ :bad-entry)
+    (catch clojure.lang.ExceptionInfo _ :later)))
+(defn opaque {:t/sig '[t/any :-> t/any]} [entry]
+  (into {} [entry]))"#;
+    let report = Session::default().check("demo.clj", source);
+    let [wrong, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(wrong.code, "PNX2322");
+    assert_eq!(wrong.span.start.line, 9);
+    assert!(wrong.message.contains("two-element vector"));
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "entry");
 }
 
 #[test]
@@ -392,6 +527,63 @@ fn vector_assoc_distinguishes_index_failure_and_runtime_key_class() {
 }
 
 #[test]
+fn into_copies_plain_map_fields_without_forcing_an_open_map_shape() {
+    let source = r#"(ns demo)
+(defn copied {:t/sig '[:-> #{false}]} []
+  (let [base {:meta {:enabled true}}
+        patch {:meta {:enabled false} :alias nil}
+        updated (into base patch)]
+    (if (contains? updated :alias) (get-in updated [:meta :enabled]) :absent)))
+(defn wrong {:t/sig '[:-> string?]} []
+  (:name (into {:name "old"} {:name false})))
+(defn opaque {:t/sig '[map? :-> t/any]} [patch]
+  (into {:name "old"} patch))"#;
+    let report = Session::default().check("vectors.clj", source);
+    let [wrong, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(wrong.code, "PNX2322");
+    assert_eq!(wrong.actual.as_deref(), Some("false"));
+    assert_eq!(wrong.span.start.line, 8);
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "patch");
+}
+
+#[test]
+fn two_argument_into_preserves_initialized_targets_and_distinguishes_nil_from_false() {
+    let source = r#"(ns demo)
+(defn append {:t/sig '[:-> #{:second}]} []
+  (nth (into [:first] (list :second)) 1))
+(defn pointed {:t/sig '[:-> #{false}]} []
+  (let [target {:flag true :state :ready}]
+    (:flag (into target [[:flag false]]))))
+(defn list-order {:t/sig '[:-> #{:second}]} []
+  (first (into nil [:first :second])))
+(defn empty-false {:t/sig '[:-> #{false}]} []
+  (into false []))
+(defn invalid {:t/sig '[:-> #{:wrong-target}]} []
+  (try (into false [:item]) (catch ClassCastException _ :wrong-target)))
+(defn unknown {:t/sig '[t/any :-> t/any]} [source]
+  (into nil source))"#;
+    let report = Session::default().check("vectors.clj", source);
+    let [wrong, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(wrong.code, "PNX2322");
+    assert_eq!(wrong.span.start.line, 12);
+    assert_eq!(
+        &source[wrong.span.start.offset..wrong.span.end.offset],
+        "false"
+    );
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(
+        &source[gap.span.start.offset..gap.span.end.offset],
+        "source"
+    );
+}
+
+#[test]
 fn two_argument_into_preserves_both_halves_of_a_vector_edit() {
     let report = check(
         r#"
@@ -603,6 +795,7 @@ fn map_entry_diagnostics_distinguish_vectors_and_open_maps() {
     assert!(!report.complete && !report.ok, "{report:#?}");
     assert_eq!(report.diagnostics.len(), 1, "{report:#?}");
     assert_eq!(report.diagnostics[0].code, "PNX9001");
+    assert_eq!(report.diagnostics[0].severity, "warning");
     assert!(
         report.diagnostics[0].message.contains("open map"),
         "{report:#?}"

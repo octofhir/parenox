@@ -1,4 +1,4 @@
-use parenox::Session;
+use parenox::{Session, Source};
 
 #[test]
 fn callable_predicates_distinguish_jvm_fn_from_other_invokable_values() {
@@ -119,6 +119,53 @@ fn symbols_invoke_lookup_with_their_own_key_and_default() {
         let report = Session::default().check("callables.clj", &source);
         assert!(report.ok && report.complete, "{body}: {report:#?}");
     }
+}
+
+#[test]
+fn aliased_core_identity_keeps_the_runtime_argument_and_only_accepts_one() {
+    let source = r#"(ns take-value (:require [clojure.spec.alpha :as s]))
+(defn preserve {:t/sig '[:-> #{"ready"}]} []
+  (let [copy identity] (copy "ready")))
+(defn nested {:t/sig '[:-> (s/tuple #{"x"} #{false})]} []
+  (let [copy identity]
+    (mapv copy ["x" false])))
+(defn call-apply {:t/sig '[:-> #{:ready}]} []
+  (let [copy clojure.core/identity] (apply copy [:ready])))
+(defn shadowed {:t/sig '[:-> #{:local}]} []
+  (let [identity (fn [_] :local) pick identity] (pick :original)))
+(defn bad {:t/sig '[:-> any?]} []
+  (let [copy identity] (copy 1 2)))
+(defn opaque [copy] (copy :unknown))"#;
+    let mut session = Session::default().with_unannotated_bodies(true);
+    let report = session.check("take_value.clj", source);
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .collect();
+    let [finding] = errors.as_slice() else {
+        panic!("{report:#?}")
+    };
+    assert_eq!(finding.code, "PNX2554");
+    assert_eq!(
+        finding.contract.as_ref().unwrap().name,
+        "clojure.core/identity"
+    );
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "(copy 1 2)"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX9002")
+    );
+    let argument = source.find("(copy \"ready\")").unwrap() + "(copy ".len();
+    let help = session.call_signatures("take_value.clj", argument).unwrap();
+    assert_eq!(help.active_parameter, Some(0));
+    assert_eq!(help.signatures[0].result.as_deref(), Some(r#""ready""#));
+    assert_eq!(help.contract.unwrap().name, "clojure.core/identity");
 }
 
 #[test]
@@ -285,6 +332,183 @@ fn set_does_not_confuse_equivalent_members_with_different_stored_objects() {
 }
 
 #[test]
+fn set_checks_string_characters_and_rejects_known_non_seqable_values() {
+    let source = r#"
+(ns demo.set-input (:require [clojure.spec.alpha :as s]))
+(defn characters {:t/sig '[:-> (s/tuple #{true} #{false} #{true})]} []
+  (let [letters (set "aéa")]
+    [(contains? letters \é) (contains? letters \z) (= 2 (count letters))]))
+(defn string-input {:t/sig '[string? :-> (s/coll-of char? :kind set?)]} [text]
+  (set text))
+(defn supplementary {:t/sig '[:-> (s/coll-of char? :kind set?)]} []
+  (set "😀😀"))
+(defn invalid {:t/sig '[:-> #{:caught}]} []
+  (try (do (set false) (inc "unreachable"))
+       (catch IllegalArgumentException _ :caught)))
+(defn opaque {:t/sig '[any? :-> any?]} [input]
+  (set input))
+(defn shadowed {:t/sig '[:-> #{:handled}]} []
+  (let [set (constantly :handled)] (set false)))
+"#;
+    let report = Session::default().check("set-input.clj", source);
+    let [error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("false"));
+    assert_eq!(error.contract.as_ref().unwrap().name, "clojure.core/set");
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "false"
+    );
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "input");
+}
+
+#[test]
+fn set_checks_follow_a_warm_core_var_replacement() {
+    let source = Source {
+        path: "collection.clj",
+        source: r#"(ns demo.collection)
+(defn members {:t/sig '[:-> #{:other}]} [] (first (set [:initial])))"#,
+    };
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns demo.startup) (alter-var-root #'clojure.core/set (fn [_] (constantly #{})))",
+    };
+    let helper_writer = Source {
+        source: "(ns demo.startup) (alter-var-root #'clojure.core/conj! (fn [_] (constantly nil)))",
+        ..writer
+    };
+    let mut session = Session::default();
+    let standard = session.check_project(&[source], None);
+    assert_eq!(standard.files[0].diagnostics[0].code, "PNX2322");
+    for (replacement, explanation) in [
+        (writer, "Var clojure.core/set has an explicit root write"),
+        (helper_writer, "root write to clojure.core/conj!"),
+    ] {
+        let changed = session.check_project(&[source, replacement], None);
+        assert!(
+            changed.files[0]
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "PNX2322"),
+            "{changed:#?}"
+        );
+        let gap = changed.files[0]
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PNX9001")
+            .unwrap();
+        assert_eq!(gap.code, "PNX9001");
+        assert!(gap.message.contains(explanation));
+        assert_eq!(
+            &source.source[gap.span.start.offset..gap.span.end.offset],
+            "set"
+        );
+    }
+    let restored = session.check_project(&[source], None);
+    assert_eq!(restored.files[0].diagnostics[0].code, "PNX2322");
+}
+
+#[test]
+fn set_keeps_membership_under_local_aliases_apply_and_callbacks() {
+    let source = r#"
+(ns demo.set-call)
+(defn alias {:t/sig '[:-> #{true}]} []
+  (let [collect set] (contains? (apply collect [[false :ready]]) false)))
+(defn callback {:t/sig '[:-> #{false}]} []
+  (let [collect set] (contains? (nth (mapv collect [[nil :one] [:two]]) 1) nil)))
+(defn rejected {:t/sig '[:-> #{:caught}]} []
+  (let [collect set] (try (collect false) (catch IllegalArgumentException _ :caught))))
+(defn opaque {:t/sig '[any? :-> any?]} [input]
+  (let [collect set] (collect input)))
+"#;
+    let report = Session::default().check("set-call.clj", source);
+    let [error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("false"));
+    assert_eq!(error.contract.as_ref().unwrap().name, "clojure.core/set");
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "input");
+}
+
+#[test]
+fn first_class_arithmetic_keeps_results_and_eager_operands() {
+    let source = r#"
+(ns demo.numeric-functions)
+(defn exact {:t/sig '[:-> #{true}]} []
+  (let [add + subtract -] (= 3 (apply add [1 2]) (subtract 5 2))))
+(defn unary {:t/sig '[:-> nil?]} []
+  (let [multiply *] (first (mapv multiply [nil 0]))))
+(defn eager {:t/sig '[:-> #{:operand}]} []
+  (let [add +]
+    (try (add "bad" 1 (throw (ex-info "operand" {})))
+         (catch clojure.lang.ExceptionInfo _ :operand)
+         (catch ClassCastException _ :call))))
+(defn invalid {:t/sig '[:-> any?]} []
+  (let [subtract -] (subtract false 2)))
+(defn open {:t/sig '[any? :-> any?]} [value]
+  (let [add +] (add value)))
+"#;
+    let report = Session::default().check("arithmetic.clj", source);
+    let [error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.contract.as_ref().unwrap().name, "clojure.core/-");
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "false"
+    );
+    assert_eq!(gap.code, "PNX9004");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "value");
+}
+
+#[test]
+fn an_arithmetic_root_write_distinguishes_inline_calls_and_var_invocation() {
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app)
+(def folded (+ 1 2))
+(def unary (+ 1))
+(defn root {:t/sig '[:-> number?]} [] unary)
+(defn binary {:t/sig '[:-> #{true}]} [] (= 3 (+ 1 2) folded))
+(defn value {:t/sig '[:-> number?]} [] (let [add +] (add 1 2)))"#,
+    };
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/+ (constantly (constantly 100)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let changed = session.check_project(&[app, writer], None);
+    let findings = &changed.files[0].diagnostics;
+    assert!(
+        findings
+            .iter()
+            .all(|d| d.code != "PNX2322" && d.span.start.line != 5),
+        "{changed:#?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|d| d.code == "PNX9001" && d.span.start.line == 3)
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|d| d.code == "PNX9001" && d.span.start.line == 6)
+    );
+    assert!(session.check_project(&[app], None).complete);
+}
+
+#[test]
 fn disj_removes_equivalent_members_and_keeps_falsey_and_identity_rules() {
     let source = r#"
 (ns reader.set-removal (:require [clojure.spec.alpha :as s]))
@@ -444,4 +668,175 @@ fn vector_invocation_uses_jvm_integer_keys_and_strict_bounds() {
     );
     assert!(!report.complete, "{report:#?}");
     assert_eq!(report.diagnostics[0].code, "PNX9001");
+}
+#[test]
+fn watch_registration_checks_callback_arity_without_running_the_callback() {
+    let source = r#"(ns demo)
+(defn installed {:t/sig '[:-> clojure.lang.Atom]} []
+  (add-watch (atom nil) nil (fn [key ref old new] (throw (ex-info "deferred" {})))))
+(defn disabled {:t/sig '[:-> clojure.lang.Atom]} []
+  (add-watch (atom nil) :key nil))
+(defn watcher {:t/sig '[t/any clojure.lang.Atom t/any t/any :-> nil?]} [key ref old new] nil)
+(add-watch (atom 0) :watch watcher)
+(defn bad-target {:t/sig '[:-> t/any]} [] (add-watch false :key watcher))
+(defn bad-handler {:t/sig '[:-> t/any]} [] (add-watch (atom 0) :key true))
+(defn bad-arity {:t/sig '[:-> t/any]} [] (add-watch (atom 0) :key identity))
+(defn opaque {:t/sig '[t/any t/any :-> t/any]} [ref handler] (add-watch ref :key handler))
+(defn local {:t/sig '[:-> #{:local}]} []
+  (let [add-watch (fn [_] :local)] (add-watch false)))
+(defn remains-installed {:t/sig '[:-> clojure.lang.Atom]} []
+  (try
+    (add-watch (atom nil) :key (fn [_ _ _ _] (throw (ex-info "later" {}))))
+    (catch clojure.lang.ExceptionInfo _ "unreachable at registration")))
+(defn maybe-atom {:t/sig '[boolean? :-> t/any]} [flag]
+  (add-watch (if flag (atom 0) nil) :key nil))"#;
+    let report = parenox::Session::default().check("watch.clj", source);
+    let errors = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .map(|finding| {
+            let span = finding.span;
+            (
+                finding.code.as_str(),
+                &source[span.start.offset..span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        [
+            ("PNX2322", "false"),
+            ("PNX2322", "true"),
+            ("PNX2554", "identity"),
+        ],
+        "{report:#?}"
+    );
+    assert!(report.diagnostics.iter().any(|finding| {
+        finding.span.start.line == 11
+            && finding.severity == "warning"
+            && finding.message.contains("Cannot prove")
+    }));
+    assert!(
+        report.diagnostics.iter().any(|finding| {
+            finding.span.start.line == 7
+                && finding.severity == "warning"
+                && finding.message.contains("Watch updates")
+        }),
+        "{report:#?}"
+    );
+}
+#[test]
+fn reset_returns_the_written_value_and_tracks_reference_effects() {
+    let source = r#"(ns demo)
+(defn temporary {:t/sig '[:-> #{false}]} [] (reset! (atom 0) false))
+(defn shared {:t/sig '[:-> #{:ready}]} []
+  (let [state (atom nil)] (:status (reset! state {:status :ready}))))
+(defn spread {:t/sig '[:-> nil?]} [] (apply reset! [(atom false) nil]))
+(defn bad-receiver {:t/sig '[:-> #{:cast}]} []
+  (try (reset! false :value) (catch ClassCastException _ :cast)))
+(defn nil-target {:t/sig '[:-> #{:null}]} []
+  (try (reset! nil :value) (catch NullPointerException _ :null)))
+(defn operand-first {:t/sig '[:-> #{:operand}]} []
+  (try (reset! nil (throw (ex-info "operand" {})))
+       (catch clojure.lang.ExceptionInfo _ :operand)))
+(defn opaque {:t/sig '[t/any :-> t/any]} [reference] (reset! reference false))
+(defn shadowed {:t/sig '[:-> #{:local}]} []
+  (let [reset! (fn [x _] x)] (reset! :local 4)))"#;
+    let report = Session::default().check("reset.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                d.span.start.line,
+                d.contract.as_ref().map(|origin| origin.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX9001", 4, Some("clojure.core/reset!")),
+            ("PNX9001", 5, Some("clojure.core/reset!")),
+            ("PNX2322", 7, Some("clojure.core/reset!")),
+            ("PNX2322", 9, Some("clojure.core/reset!")),
+            ("PNX9001", 13, Some("clojure.core/reset!")),
+        ],
+        "{report:#?}"
+    );
+    let receiver = &report.diagnostics[2];
+    assert_eq!(
+        &source[receiver.span.start.offset..receiver.span.end.offset],
+        "false"
+    );
+    assert_eq!(receiver.expected.as_deref(), Some("clojure.lang.IAtom"));
+    let open = &report.diagnostics[4];
+    assert_eq!(
+        &source[open.span.start.offset..open.span.end.offset],
+        "reference"
+    );
+    assert!(open.message.contains("Cannot prove"));
+}
+
+#[test]
+fn explicit_core_root_writes_invalidate_only_dependent_type_checks() {
+    let source = parenox::Source {
+        path: "app.clj",
+        source: r#"(ns app)
+(defn direct {:t/sig '[:-> #{"ready"}]} [] (identity "ready"))
+(defn local {:t/sig '[:-> #{"ready"}]} [] (let [echo identity] (echo "ready")))
+(defn through-apply {:t/sig '[:-> #{"ready"}]} [] (apply identity ["ready"]))
+(defn unrelated {:t/sig '[:-> #{"ready"}]} [] "ready")"#,
+    };
+    let mutation = parenox::Source {
+        path: "override.clj",
+        source: "(ns override) (alter-var-root #'clojure.core/identity (constantly (constantly false)))",
+    };
+    let mut session = parenox::Session::default();
+    let initial = session.check_project(&[source], None);
+    assert!(initial.ok && initial.complete, "{initial:#?}");
+    let files = [source, mutation];
+    let warm = session.check_project(&files, None);
+    let cold = parenox::Session::default().check_project(&files, None);
+    assert_eq!(warm.files[0].stats.checked_functions, 3);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+    let findings = &warm.files[0].diagnostics;
+    assert_eq!(findings.len(), 3, "{warm:#?}");
+    for finding in findings {
+        assert_eq!(finding.severity, "warning");
+        assert!(finding.message.contains("root write"));
+        assert_eq!(
+            &source.source[finding.span.start.offset..finding.span.end.offset],
+            "identity"
+        );
+    }
+    assert!(session.check_project(&[source], None).complete);
+}
+#[test]
+fn native_vector_values_keep_exact_positions_across_local_calls_and_apply() {
+    let source = r#"(ns demo)
+(defn via-alias {:t/sig '[:-> #{false}]} []
+  (let [build vector] (nth (build :ready false) 1)))
+(defn via-apply {:t/sig '[:-> #{:ready}]} []
+  (let [build vector] (nth (apply build [:ready false]) 0)))
+(defn bad {:t/sig '[:-> t/any]} []
+  (let [build vector] (nth (build :ready) 1)))
+(defn shadowed {:t/sig '[:-> #{:local}]} []
+  (let [vector (fn [_] :local) build vector] (build 42)))"#;
+    let report = parenox::Session::default().check("demo.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2801");
+    assert_eq!(finding.span.start.line, 7);
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "1"
+    );
 }

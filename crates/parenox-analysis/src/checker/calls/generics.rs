@@ -1,16 +1,76 @@
 //! Infer input from an argument or a supported projection, then output from one callback.
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use super::{
-    CallArguments, CallOperands, ContextualArgument, EvaluatedArguments,
+    CallArguments, CallOperands, ContextualArgument, EvaluatedArguments, inferred_function_result,
     inline::{CallbackReturn, ContextualCallback},
 };
-use crate::Diagnostic;
-use crate::checker::{Checker, Env, Value};
+use crate::checker::{Checker, Env, LiteralContainer, Value};
 use crate::reader::Span;
 use crate::types::{
     CallbackWitness, Compatibility, Parameter, Parameters, Signature, Type, TypeArguments,
 };
+use crate::{ContractKind, Diagnostic};
+
+fn copied_argument_proof<'a>(
+    signature: &Signature,
+    template: &Type,
+    actual: &Type,
+    args: &'a [(Value, Span)],
+) -> Option<&'a LiteralContainer> {
+    let Type::Parameter(parameter) = template else {
+        return None;
+    };
+    let witness = signature.input_witness(parameter)?;
+    let proof = args[witness.index].0.literal_container.as_ref()?;
+    proof.matches_type(actual).then_some(proof)
+}
+
+fn specialize_result_proof(
+    signature: &Signature,
+    template: &Type,
+    actual: &Type,
+    args: &[(Value, Span)],
+    proof: Option<LiteralContainer>,
+) -> Option<LiteralContainer> {
+    let mut proof = proof.filter(|proof| proof.matches_type(actual));
+    match (template, actual, &mut proof) {
+        (Type::Parameter(_), _, _) => copied_argument_proof(signature, template, actual, args)
+            .cloned()
+            .or(proof),
+        (Type::Map(template), Type::Map(actual), Some(LiteralContainer::Map(fields))) => {
+            for (key, field) in &template.fields {
+                if field.ty.contains_parameter()
+                    && let Some(actual) = actual.fields.get(key)
+                {
+                    let previous = fields.as_ref().and_then(|fields| fields.get(key)).cloned();
+                    if let Some(proof) =
+                        specialize_result_proof(signature, &field.ty, &actual.ty, args, previous)
+                    {
+                        Arc::make_mut(fields.get_or_insert_with(Default::default))
+                            .insert(key.clone(), proof);
+                    }
+                }
+            }
+            proof
+        }
+        (Type::Tuple(template), Type::Tuple(actual), Some(LiteralContainer::Vector(items))) => {
+            for (index, (ty, actual_ty)) in template.iter().zip(actual.iter()).enumerate() {
+                if ty.contains_parameter() {
+                    let previous = items.as_ref().and_then(|items| items[index].clone());
+                    if let Some(proof) =
+                        specialize_result_proof(signature, ty, actual_ty, args, previous)
+                    {
+                        let items = items.get_or_insert_with(|| vec![None; actual.len()].into());
+                        Arc::make_mut(items)[index] = Some(proof);
+                    }
+                }
+            }
+            proof
+        }
+        _ => proof,
+    }
+}
 
 fn output_evidence<'a>(
     witness: &CallbackWitness<'_>,
@@ -200,6 +260,33 @@ impl Checker<'_> {
     ) -> Value {
         let args = arguments.values;
         let binders = signature.parameters.as_ref().expect("generic signature");
+        if let Some(origin) = function
+            .contract
+            .as_ref()
+            .filter(|origin| origin.kind == ContractKind::Inferred)
+        {
+            // The body only copies data. An unknown input leaves its own
+            // field open and still preserves the types of unrelated fields.
+            let evidence = signature.input_types(binders, |index| &args[index].0.known);
+            let mut instance =
+                signature.with_type_arguments(binders, &evidence, Some(&Type::Unknown));
+            let result = if let Type::Parameter(parameter) = &signature.ret
+                && let Some(witness) = signature.input_witness(parameter)
+            {
+                args[witness.index].0.clone()
+            } else {
+                Value::new(instance.ret.clone())
+            };
+            instance.ret = result.known.clone();
+            self.observe_call(call, arguments, signature, &instance, Some(origin));
+            let container = self
+                .model
+                .inferred_result(self.globals, origin, args)
+                .and_then(|(_, container)| container);
+            let container =
+                specialize_result_proof(signature, &signature.ret, &result.known, args, container);
+            return inferred_function_result(result, origin, container);
+        }
         let mut evidence = signature.input_types(binders, |index| &args[index].0.ty);
         let missing = evidence.missing();
         let mut valid = true;

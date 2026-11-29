@@ -705,7 +705,7 @@ fn unimplemented_parameter_positions_are_explicitly_rejected() {
             "(t/all [a b] [(s/fspec :args (s/cat :in b) :ret b) a :-> b])",
             "[f x]",
         ),
-        ("(t/all [a b c] [a b c :-> a])", "[x y z]"),
+        ("(t/all [a b c d] [a b c d :-> a])", "[w x y z]"),
         (
             "(t/all [a b c] [(s/fspec :args (s/cat :in a) :ret b) (s/fspec :args (s/cat :in a) :ret c) a :-> {:b b :c c}])",
             "[f g x]",

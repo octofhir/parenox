@@ -241,6 +241,30 @@ impl Type {
         self.parameter_slots(parameter, false).next().is_some()
     }
 
+    pub fn has_structural_result_parameter(&self, parameter: &Parameter) -> bool {
+        matches!(self, Self::Tuple(_) | Self::Map(_))
+            && self.mentions_parameter(parameter)
+            && self.supports_structural_result()
+    }
+
+    fn supports_structural_result(&self) -> bool {
+        match self {
+            Self::Parameter(_) => true,
+            Self::Tuple(items) => items.iter().all(Self::supports_structural_result),
+            Self::Map(map) if map.extra == ExtraFields::Closed => {
+                map.fields.iter().all(|(key, field)| {
+                    !key.contains_parameter()
+                        && if field.required {
+                            field.ty.supports_structural_result()
+                        } else {
+                            !field.ty.contains_parameter()
+                        }
+                })
+            }
+            ty => !ty.contains_parameter(),
+        }
+    }
+
     pub fn has_nullable_parameter(&self, parameter: &Parameter) -> bool {
         self.nullable_parameter()
             .is_some_and(|ty| ty.is_parameter(parameter))
@@ -329,6 +353,12 @@ impl Type {
                 })
                 .unwrap_or(self)
                 .clone(),
+            Self::Tuple(items) if self.contains_parameter() => Self::Tuple(
+                items
+                    .iter()
+                    .map(|item| item.substitute(replacements))
+                    .collect(),
+            ),
             Self::Vector(element) if matches!(element.as_ref(), Self::Parameter(_)) => {
                 Self::Vector(Box::new(element.substitute(replacements)))
             }
@@ -352,7 +382,7 @@ impl Type {
                 for field in map.fields.values_mut() {
                     if matches!(
                         field.ty,
-                        Self::Parameter(_) | Self::Function(_) | Self::Map(_)
+                        Self::Parameter(_) | Self::Function(_) | Self::Map(_) | Self::Tuple(_)
                     ) || field.ty.contextual_signature().is_some()
                         || matches!(field.ty.nilable_member(), Some(Self::Map(_)))
                     {

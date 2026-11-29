@@ -1,8 +1,8 @@
-//! Statically capture local roots from consecutive inert `def` forms.
+//! Statically capture local roots from inert `def` forms.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::Declarations;
 use super::super::declarations::{SourceDeclaration, static_namespace_prelude};
+use super::super::{Declarations, Model};
 use super::{CapturedInitializer, def_initializer};
 use crate::reader::{Form, Kind, Span};
 
@@ -28,6 +28,45 @@ pub(in crate::checker::model) fn prior_initializer<'a>(
         return None;
     }
     def_initializer(tail)
+}
+
+pub(super) fn capture_stable_collection<'a>(
+    declarations: &'a Declarations,
+    forms: &'a [Form],
+    model: &'a Model,
+    initializer: &'a Form,
+) -> Option<Form> {
+    if !matches!(initializer.kind, Kind::Map(_) | Kind::Vector(_)) {
+        return None;
+    }
+    let mut needed = BTreeSet::new();
+    collect_roots(initializer, &mut needed)?;
+    if needed.is_empty() {
+        return None;
+    }
+    let mut roots = BTreeMap::new();
+    for name in needed {
+        if name.contains('/') || declarations.forward_vars.contains_key(name) {
+            return None;
+        }
+        let original = prior_initializer(declarations, forms, name, initializer.span.start.offset)?;
+        model.literal_root_type(&format!("{}/{name}", declarations.namespace()))?;
+        let index = forms
+            .partition_point(|form| form.span.start.offset <= original.span.start.offset)
+            .checked_sub(1)?;
+        let value = match model.captured_initializers.get(&index) {
+            Some(CapturedInitializer::Form(form)) => form,
+            Some(CapturedInitializer::FixedLong(_) | CapturedInitializer::InertCall(_)) => {
+                return None;
+            }
+            None => original,
+        };
+        if !inert(value, false) {
+            return None;
+        }
+        roots.insert(name, value);
+    }
+    substitute_roots(initializer, |name| roots.get(name).copied())
 }
 
 pub(super) fn adjacent_root<'a>(

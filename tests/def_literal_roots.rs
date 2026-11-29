@@ -730,6 +730,176 @@ fn adjacent_aliases_keep_folded_platform_roots_and_export_their_values() {
 }
 
 #[test]
+fn structural_initializers_reuse_proven_roots_across_inert_declarations() {
+    let provider = Source {
+        path: "shapes.clj",
+        source: r#"(ns demo.shapes)
+(def ^:private id-field [:id :keyword])
+(defn pass-through [value] value)
+(def ^:private title-field [:title :string])
+(def schema [:map id-field title-field])
+(def envelope {:schema schema})"#,
+    };
+    let consumer = Source {
+        path: "client.clj",
+        source: r#"(ns demo.client (:require [demo.shapes :as shapes]))
+(defn field-name {:t/sig '[:-> #{:id}]} []
+  (first (nth (:schema shapes/envelope) 1)))
+(defn fixed {:t/sig '[:-> string?]} [] "fixed")"#,
+    };
+    let mut session = Session::default().with_unannotated_bodies(true);
+    let ready = session.check_project(&[provider, consumer], None);
+    assert!(ready.files[1].diagnostics.is_empty(), "{ready:#?}");
+    let changed = provider
+        .source
+        .replace("[:id :keyword]", "[:code :keyword]");
+    let edited = Source {
+        source: &changed,
+        ..provider
+    };
+    let warm = session.check_project(&[edited, consumer], None);
+    let cold = Session::default()
+        .with_unannotated_bodies(true)
+        .check_project(&[edited, consumer], None);
+    assert_eq!(
+        serde_json::to_value(&warm.files[1].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[1].diagnostics).unwrap()
+    );
+    let [error] = warm.files[1].diagnostics.as_slice() else {
+        panic!("{warm:#?}")
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some(":code"));
+    assert_eq!(warm.files[1].stats.reused_functions, 1);
+
+    let opaque = provider.source.replace(
+        "(defn pass-through",
+        "(def opaque-effect (read-line))\n(defn pass-through",
+    );
+    let report = session.check(provider.path, &opaque);
+    assert!(
+        report.diagnostics.iter().any(|finding| {
+            let span = finding.span;
+            finding.code == "PNX9001"
+                && &opaque[span.start.offset..span.end.offset] == "[:map id-field title-field]"
+        }),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn concatenated_roots_preserve_exact_strings_and_recheck_consumers() {
+    let provider = Source {
+        path: "labels.clj",
+        source: r#"(ns demo.labels)
+(def ^:private prefix "/v1")
+(def separator nil)
+(def ^:private segment (str prefix separator "/jobs"))
+(def endpoint (str segment "/" ::ready))"#,
+    };
+    let consumer = Source {
+        path: "consumer.clj",
+        source: r#"(ns demo.consumer (:require [demo.labels :as labels]))
+(defn current {:t/sig '[:-> #{"/v1/jobs/:demo.labels/ready"}]} [] labels/endpoint)
+(defn unchanged {:t/sig '[:-> string?]} [] "fixed")"#,
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[consumer, provider], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let exported = session.export_externs(&[provider], &[]).edn.unwrap();
+    assert!(exported.contains(r#"demo.labels/endpoint {:value "/v1/jobs/:demo.labels/ready"}"#));
+
+    let changed = provider.source.replace("/v1", "/v2");
+    let edited = Source {
+        source: &changed,
+        ..provider
+    };
+    let warm = session.check_project(&[consumer, edited], None);
+    let cold = Session::default().check_project(&[consumer, edited], None);
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap(),
+    );
+    let [error] = warm.files[0].diagnostics.as_slice() else {
+        panic!("{warm:#?}");
+    };
+    let span = error.span;
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(
+        &consumer.source[span.start.offset..span.end.offset],
+        "labels/endpoint"
+    );
+    assert_eq!(warm.stats.reused_functions, 1);
+
+    for source in [
+        provider
+            .source
+            .replace("^:private prefix", "^:dynamic prefix"),
+        provider.source.replace(
+            "(def separator",
+            "(defn str [& _] \"replaced\")\n(def separator",
+        ),
+        provider
+            .source
+            .replace("(def separator", "(declare prefix)\n(def separator"),
+        provider.source.replace(
+            "(def endpoint",
+            "(alter-var-root #'segment (constantly \"changed\"))\n(def endpoint",
+        ),
+    ] {
+        let report = session.check(provider.path, &source);
+        assert!(
+            report.diagnostics.iter().any(|finding| {
+                let span = finding.span;
+                finding.code == "PNX9001"
+                    && &source[span.start.offset..span.end.offset] == "(str segment \"/\" ::ready)"
+            }),
+            "{report:#?}"
+        );
+    }
+    let restored = session.check_project(&[consumer, provider], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn concatenated_initializers_fold_fixed_arithmetic_and_jvm_string_lengths() {
+    let source = r#"(ns demo.offsets)
+(def ^:private separator "😀!")
+(def label (str "offset=" (inc (count separator)) "/" (- (count "👍") 1) "/" 7))
+(defn read-label {:t/sig '[:-> #{"offset=4/1/7"}]} [] label)"#;
+    let mut session = Session::default();
+    let good = session.check("offsets.clj", source);
+    assert!(good.ok && good.complete, "{good:#?}");
+
+    let edited = source.replace("😀!", "!");
+    let broken = session.check("offsets.clj", &edited);
+    let [finding] = broken.diagnostics.as_slice() else {
+        panic!("{broken:#?}")
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("\"offset=2/1/7\""));
+    assert_eq!(
+        &edited[finding.span.start.offset..finding.span.end.offset],
+        "label",
+    );
+    for opaque in [
+        source.replace("\"😀!\"", "(read-line)"),
+        source.replace("(def label", "(defn count [_] 0)\n(def label"),
+        source.replace("(inc (count separator))", "(inc 9223372036854775807)"),
+    ] {
+        let report = session.check("offsets.clj", &opaque);
+        assert!(
+            report.diagnostics.iter().any(|finding| {
+                finding.code == "PNX9001"
+                    && opaque[finding.span.start.offset..finding.span.end.offset]
+                        .starts_with("(str ")
+            }),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
 fn a_proven_platform_alias_keeps_later_initializer_folds_available() {
     let source = Source {
         path: "folded-prefix.clj",
@@ -865,8 +1035,12 @@ fn literal_set_unions_use_the_standard_namespace_and_export_as_data() {
     assert!(
         warm.files[0].diagnostics.iter().any(|finding| {
             finding.code == "PNX9001"
-                && &source.source[finding.span.start.offset..finding.span.end.offset]
-                    == "(set/union common '#{if deftest :import})"
+                && finding.span.start.line == 3
+                && &source.source[finding.span.start.offset..finding.span.end.offset] == "set/union"
+                && finding
+                    .contract
+                    .as_ref()
+                    .is_some_and(|origin| origin.name == "clojure.set/union")
         }),
         "{warm:#?}"
     );
@@ -898,6 +1072,96 @@ fn literal_set_unions_use_the_standard_namespace_and_export_as_data() {
         }),
         "{report:#?}"
     );
+}
+
+#[test]
+fn variadic_set_unions_recheck_members_and_keep_mixed_numeric_classes_unchecked() {
+    let provider = Source {
+        path: "sets.clj",
+        source: r#"(ns demo.literal-sets (:require [clojure.set :as set]))
+(def config #{1N :root})
+(def empty-set (set/union))
+(def alias-set (set/union #{:one}))
+(def combined (set/union config #{1N :middle false} #{1N :last nil}))"#,
+    };
+    let consumer = Source {
+        path: "use_sets.clj",
+        source: r#"(ns demo.use-sets (:require [demo.literal-sets :as options]))
+(defn empty-union {:t/sig '[:-> #{true}]} [] (empty? options/empty-set))
+(defn one-union {:t/sig '[:-> #{true}]} [] (contains? options/alias-set :one))
+(defn has-last {:t/sig '[:-> #{true}]} [] (contains? options/combined :last))
+(defn keeps-class {:t/sig '[:-> #{false}]} [] (int? (get options/combined 1)))"#,
+    };
+    let mut session = Session::default();
+    let ready = session.check_project(&[provider, consumer], None);
+    assert!(ready.ok && ready.complete, "{ready:#?}");
+    let exported = session.export_externs(&[provider], &[]).edn.unwrap();
+    assert!(
+        exported
+            .contains("demo.literal-sets/combined {:value #{1N :last :middle :root false nil}}")
+    );
+
+    let changed = provider.source.replace(":last nil", ":edited nil");
+    let edited = Source {
+        source: &changed,
+        ..provider
+    };
+    let report = session.check_project(&[edited, consumer], None);
+    let [error] = report.files[1].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("false"));
+    assert_eq!(report.stats.checked_functions, 2);
+    assert_eq!(report.stats.reused_functions, 2);
+
+    let mixed = provider.source.replace("#{1N :last nil}", "#{1 :last nil}");
+    let mixed_source = Source {
+        source: &mixed,
+        ..provider
+    };
+    let general_consumer = consumer.source.replace("#{false}", "boolean?");
+    let unchecked = session.check_project(
+        &[
+            mixed_source,
+            Source {
+                source: &general_consumer,
+                ..consumer
+            },
+        ],
+        None,
+    );
+    assert!(
+        unchecked.files[0].diagnostics.iter().any(|finding| {
+            let span = finding.span;
+            finding.code == "PNX9001"
+                && &mixed[span.start.offset..span.end.offset]
+                    == "(set/union config #{1N :middle false} #{1 :last nil})"
+        }),
+        "{unchecked:#?}"
+    );
+    let [gap] = unchecked.files[1].diagnostics.as_slice() else {
+        panic!("{unchecked:#?}");
+    };
+    assert_eq!(gap.code, "PNX9004");
+
+    let writer = Source {
+        path: "mutator.clj",
+        source: "(ns demo.mutator (:require [demo.literal-sets :as options]))
+                 (alter-var-root #'options/config (constantly #{}))",
+    };
+    let edited = session.check_project(&[provider, consumer, writer], None);
+    assert!(
+        edited.files[0].diagnostics.iter().any(|finding| {
+            let span = finding.span;
+            finding.code == "PNX9001"
+                && &provider.source[span.start.offset..span.end.offset]
+                    == "(set/union config #{1N :middle false} #{1N :last nil})"
+        }),
+        "{edited:#?}"
+    );
+    let restored = session.check_project(&[provider, consumer], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
 }
 
 #[test]
@@ -1069,5 +1333,730 @@ fn literal_set_evidence_is_cached_and_transferred_through_edn() {
         imported
             .check_project_with_externs(&[consumer], &[externs])
             .ok
+    );
+}
+#[test]
+fn contracted_factory_initializers_check_calls_and_track_warm_edits() {
+    let source = Source {
+        path: "consumer.clj",
+        source: r#"(ns consumer (:require [demo.factory :as f]))
+(def seed 42)
+(def render (f/builder seed))
+(def rejected (f/builder "wrong"))
+(def unchecked (f/builder (read-line)))
+(defn use-render {:t/sig '[:-> number?]} [] (render "ready"))
+(defn independent {:t/sig '[:-> string?]} [] "ok")"#,
+    };
+    let externs = Source {
+        path: "factory.edn",
+        source: "{demo.factory/builder [number? :-> (clojure.spec.alpha/fspec :args (clojure.spec.alpha/cat :name string?) :ret number?)]}",
+    };
+    let mut session = Session::default();
+    let first = session.check_project(&[source], Some(externs));
+    let findings = &first.files[0].diagnostics;
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|finding| finding.severity == "error")
+            .count(),
+        1,
+        "{first:#?}"
+    );
+    let mismatch = findings
+        .iter()
+        .find(|finding| finding.code == "PNX2322")
+        .unwrap();
+    assert_eq!(
+        &source.source[mismatch.span.start.offset..mismatch.span.end.offset],
+        "\"wrong\""
+    );
+    assert!(findings.iter().any(|finding| {
+        finding.span.start.line == 5 && finding.message.contains("literal initializer")
+    }));
+
+    let updated = externs.source.replace(":name string?", ":name number?");
+    let updated = Source {
+        source: &updated,
+        ..externs
+    };
+    let warm = session.check_project(&[source], Some(updated));
+    let cold = Session::default().check_project(&[source], Some(updated));
+    assert_eq!(warm.files[0].stats.checked_functions, 1);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+    let mismatch = warm.files[0]
+        .diagnostics
+        .iter()
+        .find(|finding| finding.code == "PNX2322" && finding.span.start.line == 6)
+        .unwrap();
+    assert_eq!(
+        mismatch.contract.as_ref().unwrap().name,
+        "demo.factory/builder"
+    );
+    assert_eq!(
+        &source.source[mismatch.span.start.offset..mismatch.span.end.offset],
+        "\"ready\""
+    );
+}
+
+#[test]
+fn factory_initializers_preserve_unknown_inputs_and_external_root_replacements() {
+    let source = Source {
+        path: "consumer.clj",
+        source: r#"(ns consumer (:require [demo.factory :as f]))
+(def raw (read-line))
+(def unknown (f/build raw))
+(def known (f/build 42))
+(defn call-known {:t/sig '[:-> nil?]} [] (known))"#,
+    };
+    let externs = Source {
+        path: "factory.edn",
+        source: "{demo.factory/build [number? :-> (clojure.spec.alpha/fspec :args (clojure.spec.alpha/cat :input string?) :ret nil?)]}",
+    };
+    let mut session = Session::default();
+    let initial = session.check_project(&[source], Some(externs));
+    let errors = &initial.files[0].diagnostics;
+    assert!(
+        errors
+            .iter()
+            .any(|finding| { finding.span.start.line == 3 && finding.code == "PNX9004" }),
+        "{initial:#?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|finding| { finding.span.start.line == 5 && finding.code == "PNX2554" }),
+        "{initial:#?}"
+    );
+
+    let mutation = Source {
+        path: "mutation.clj",
+        source: r#"(ns mutation (:require [demo.factory :as f]))
+(alter-var-root #'f/build (constantly (constantly (constantly nil))))"#,
+    };
+    let files = [source, mutation];
+    let warm = session.check_project(&files, Some(externs));
+    let cold = Session::default().check_project(&files, Some(externs));
+    assert!(!warm.files[0].complete);
+    assert!(
+        warm.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2554")
+    );
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+}
+
+#[test]
+fn contracted_initializers_check_later_edits_to_qualified_arguments() {
+    let source = Source {
+        path: "consumer.clj",
+        source: r#"(ns consumer (:require [catalog :as c] [vendor.settings :as settings]))
+(def options (settings/paginate c/page-size))
+(defn first-page {:t/sig '[:-> #{:first}]} [] (:position options))
+(defn independent {:t/sig '[:-> #{:stable}]} [] :stable)"#,
+    };
+    let catalog = Source {
+        path: "catalog.clj",
+        source: "(ns catalog) (def page-size 25)",
+    };
+    let bad = Source {
+        source: "(ns catalog) (def page-size false)",
+        ..catalog
+    };
+    let opaque = Source {
+        source: "(ns catalog) (def page-size (read-line))",
+        ..catalog
+    };
+    let declaration = Source {
+        path: "settings.edn",
+        source: "{vendor.settings/paginate [number? :-> {:position #{:first}}]}",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[source, catalog], Some(declaration));
+    let [effects] = original.files[0].diagnostics.as_slice() else {
+        panic!("{original:#?}");
+    };
+    assert!(!original.complete, "{original:#?}");
+    assert_eq!(effects.severity, "warning");
+    assert_eq!(effects.code, "PNX9001");
+    assert!(effects.message.contains("Load-time effects"));
+
+    let edited = session.check_project(&[source, bad], Some(declaration));
+    let [error] = edited.files[0].diagnostics.as_slice() else {
+        panic!("{edited:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("false"));
+    assert_eq!(
+        error.contract.as_ref().unwrap().name,
+        "vendor.settings/paginate"
+    );
+    assert_eq!(edited.files[0].stats.checked_functions, 1);
+    assert_eq!(edited.files[0].stats.reused_functions, 1);
+    let argument = &source.source[error.span.start.offset..error.span.end.offset];
+    assert_eq!(argument, "c/page-size");
+
+    let unknown = session.check_project(&[source, opaque], Some(declaration));
+    let [gap] = unknown.files[0].diagnostics.as_slice() else {
+        panic!("{unknown:#?}");
+    };
+    assert!(!unknown.complete, "{unknown:#?}");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(
+        &source.source[gap.span.start.offset..gap.span.end.offset],
+        argument
+    );
+    let restored = session.check_project(&[source, catalog], Some(declaration));
+    assert!(!restored.complete, "{restored:#?}");
+    assert_eq!(restored.files[0].diagnostics[0].message, effects.message);
+}
+
+#[test]
+fn contracted_data_initializers_preserve_map_fields_across_namespaces() {
+    let options = Source {
+        path: "options.clj",
+        source: r#"(ns options (:require [demo.settings :as settings]))
+(def page-size 42)
+(def ui (settings/fetch page-size))
+(def rejected (settings/fetch false))
+(def dynamic-input (settings/fetch (read-line)))"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [options :as options]))
+(defn status {:t/sig '[:-> #{:ready}]} [] (:status options/ui))
+(defn independent {:t/sig '[:-> #{:other}]} [] :other)"#,
+    };
+    let declared = "{demo.settings/fetch [number? :-> {:status #{:ready} :enabled #{false}}]}";
+    let updated = declared.replace(":ready", ":pending");
+    let mut session = Session::default();
+    for (signature, stale) in [(declared, false), (&updated, true), (declared, false)] {
+        let externs = Source {
+            path: "settings.edn",
+            source: signature,
+        };
+        let report = session.check_project(&[app, options], Some(externs));
+        let errors = report.files[0]
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == "error")
+            .collect::<Vec<_>>();
+        if stale {
+            let [finding] = errors.as_slice() else {
+                panic!("{report:#?}");
+            };
+            assert_eq!(finding.code, "PNX2322");
+            assert_eq!(finding.actual.as_deref(), Some(":pending"));
+            assert!(
+                finding
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("settings.edn"))
+            );
+            assert_eq!(report.files[0].stats.checked_functions, 1);
+            assert_eq!(report.files[0].stats.reused_functions, 1);
+        } else {
+            assert!(errors.is_empty(), "{report:#?}");
+        }
+        let errors = &report.files[1].diagnostics;
+        assert!(
+            errors.iter().any(|d| {
+                d.code == "PNX2322"
+                    && &options.source[d.span.start.offset..d.span.end.offset] == "false"
+                    && d.contract
+                        .as_ref()
+                        .is_some_and(|origin| origin.name == "demo.settings/fetch")
+            }),
+            "{report:#?}"
+        );
+        assert!(
+            errors.iter().any(|d| {
+                d.code == "PNX9001"
+                    && d.span.start.line == 5
+                    && d.message.contains("literal initializer")
+            }),
+            "{report:#?}"
+        );
+        assert!(
+            errors.iter().any(|d| {
+                d.code == "PNX9001"
+                    && d.span.start.line == 3
+                    && d.message.contains("Load-time effects")
+            }),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
+fn atom_roots_carry_reference_type_across_namespaces_and_root_writes() {
+    let producer = Source {
+        path: "storage.clj",
+        source: r#"(ns storage)
+(def state (atom {:enabled false}))
+(def exposed state)
+(def opaque (atom (read-line)))
+(def options (atom {} :validator map?))"#,
+    };
+    let app = Source {
+        path: "consumer.clj",
+        source: r#"(ns consumer (:require [storage :as store]))
+(defn register {:t/sig '[:-> t/any]} [] (add-watch store/exposed :listener (fn [a b c] nil)))
+(defn independent {:t/sig '[:-> #{:other}]} [] :other)"#,
+    };
+    let mutation = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/atom (constantly (constantly nil)))",
+    };
+    let mut session = Session::default();
+    let run = |session: &mut Session, files: &[Source<'_>], proven: bool| {
+        let report = session.check_project(files, None);
+        let [finding] = report.files[0].diagnostics.as_slice() else {
+            panic!("{report:#?}");
+        };
+        if proven {
+            assert_eq!(finding.code, "PNX2554");
+            assert!(finding.message.contains("4 arguments"));
+            assert_eq!(
+                &app.source[finding.span.start.offset..finding.span.end.offset],
+                "(fn [a b c] nil)"
+            );
+        } else {
+            assert_eq!(finding.code, "PNX9001");
+            assert!(finding.message.contains("Cannot prove"));
+            assert_eq!(report.files[0].stats.checked_functions, 1);
+            assert_eq!(report.files[0].stats.reused_functions, 1);
+        }
+        report
+    };
+    let initial = run(&mut session, &[app, producer], true);
+    assert_eq!(
+        initial.files[1]
+            .diagnostics
+            .iter()
+            .map(|d| (d.code.as_str(), d.span.start.line))
+            .collect::<Vec<_>>(),
+        [("PNX9001", 4), ("PNX9001", 5)],
+        "{initial:#?}"
+    );
+    run(&mut session, &[app, producer, mutation], false);
+    run(&mut session, &[app, producer], true);
+}
+
+#[test]
+fn constant_function_roots_preserve_returned_shapes_and_variadic_calls() {
+    let provider = Source {
+        path: "library.clj",
+        source: r#"(ns library)
+(def default-options (constantly {:status :ready :enabled false}))
+(def options default-options)
+(def opaque (constantly (read-line)))"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [library :as lib]))
+(defn status {:t/sig '[:-> #{:ready}]} [] (:status (apply lib/options [42 false])))
+(defn rejected {:t/sig '[:-> #{true}]} [] (:enabled (lib/options)))"#,
+    };
+    let change = Source {
+        path: "startup.clj",
+        source: r#"(ns startup)
+(alter-var-root #'clojure.core/constantly (fn [_] identity))"#,
+    };
+    let mut session = Session::default();
+    let initial = session.check_project(&[app, provider], None);
+    let [finding] = initial.files[0].diagnostics.as_slice() else {
+        panic!("{initial:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("false"));
+    assert_eq!(finding.span.start.line, 3);
+    let [gap] = initial.files[1].diagnostics.as_slice() else {
+        panic!("{initial:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.span.start.line, 4);
+    let after = session.check_project(&[app, provider, change], None);
+    assert!(
+        after.files[0]
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "PNX2322"),
+        "{after:#?}"
+    );
+    let restored = session.check_project(&[app, provider], None);
+    assert_eq!(
+        restored.files[0].diagnostics[0].actual.as_deref(),
+        Some("false")
+    );
+}
+
+#[test]
+fn qualified_var_initializers_copy_loaded_types_and_follow_provider_changes() {
+    let catalog = Source {
+        path: "catalog.clj",
+        source: r#"(ns catalog)
+(def config {:enabled false :values [0 false]})
+(defn label {:t/sig '[string? :-> string?]} [text] text)
+(def runtime (read-line))"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [catalog :as catalog]))
+(def options catalog/config)
+(def name-of catalog/label)
+(def unset catalog/runtime)
+(defn flag {:t/sig '[:-> #{false}]} [] (:enabled options))
+(defn position {:t/sig '[:-> #{false}]} [] (peek (:values options)))
+(defn invalid {:t/sig '[:-> string?]} [] (name-of false))
+(defn unrelated {:t/sig '[:-> #{:stable}]} [] :stable)"#,
+    };
+    let mut session = Session::default();
+    let initial = session.check_project(&[app, catalog], None);
+    let [gap, error] = initial.files[0].diagnostics.as_slice() else {
+        panic!("{initial:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(
+        &app.source[gap.span.start.offset..gap.span.end.offset],
+        "catalog/runtime"
+    );
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.contract.as_ref().unwrap().name, "catalog/label");
+
+    let changed = catalog.source.replace(":enabled false", ":enabled true");
+    let edited = Source {
+        source: &changed,
+        ..catalog
+    };
+    let warm = session.check_project(&[app, edited], None);
+    assert_eq!(warm.files[0].stats.checked_functions, 2);
+    assert_eq!(warm.files[0].stats.reused_functions, 2);
+    assert!(
+        warm.files[0]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PNX2322" && d.actual.as_deref() == Some("true"))
+    );
+    let restored = session.check_project(&[app, catalog], None);
+    assert_eq!(restored.files[0].diagnostics.len(), 2, "{restored:#?}");
+}
+
+#[test]
+fn qualified_var_initializers_track_externs_and_explicit_root_writes() {
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [catalog :as c]))
+(def flag c/enabled)
+(defn value {:t/sig '[:-> #{false}]} [] flag)
+(defn independent {:t/sig '[:-> #{:ok}]} [] :ok)"#,
+    };
+    let externs = Source {
+        path: "catalog.edn",
+        source: "{catalog/enabled {:value false}}",
+    };
+    let replacement = Source {
+        source: "{catalog/enabled {:value true}}",
+        ..externs
+    };
+    let writer = Source {
+        path: "startup.clj",
+        source: r#"(ns startup (:require [catalog :as c]) (:require [app]))
+(alter-var-root #'c/enabled (constantly true))"#,
+    };
+    let alias_only = app.source.replace(":as c", ":as-alias c");
+    let unloaded = Source {
+        source: &alias_only,
+        ..app
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app], Some(externs));
+    assert!(original.ok && original.complete, "{original:#?}");
+
+    let edited = session.check_project(&[app], Some(replacement));
+    let [error] = edited.files[0].diagnostics.as_slice() else {
+        panic!("{edited:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("true"));
+    assert!(error.notes.iter().any(|note| note.contains("catalog.edn")));
+    assert_eq!(edited.files[0].stats.checked_functions, 1);
+    assert_eq!(edited.files[0].stats.reused_functions, 1);
+
+    for report in [
+        session.check_project(&[app, writer], Some(replacement)),
+        session.check_project(&[unloaded], Some(replacement)),
+    ] {
+        let file = &report.files[0];
+        assert!(!file.complete);
+        assert!(file.diagnostics.iter().all(|d| d.code != "PNX2322"));
+        let gap = file
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "PNX9001")
+            .unwrap();
+        assert_eq!(gap.span.start.line, 2);
+    }
+    let restored = session.check_project(&[app], Some(externs));
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn a_proven_qualified_var_read_keeps_public_function_inference_available() {
+    let catalog = Source {
+        path: "catalog.clj",
+        source: "(ns catalog) (def label :ready)",
+    };
+    let facade = Source {
+        path: "facade.clj",
+        source: r#"(ns facade (:require [catalog :as c]))
+(def label c/label)
+(defn row [enabled] {:enabled enabled})"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [facade :as f]))
+(defn accepts-false {:t/sig '[:-> #{false}]} [] (:enabled (f/row false)))
+(defn must-be-true {:t/sig '[:-> #{true}]} [] (:enabled (f/row false)))"#,
+    };
+    let opaque = Source {
+        source: "(ns catalog) (def label (read-line))",
+        ..catalog
+    };
+    let mut session = Session::default();
+    let report = session.check_project(&[app, facade, catalog], None);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.files[0].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.span.start.line, 3);
+    assert_eq!(finding.actual.as_deref(), Some("false"));
+    assert!(finding.notes.iter().any(|note| note.contains("facade/row")));
+
+    let changed = session.check_project(&[app, facade, opaque], None);
+    assert!(!changed.complete);
+    assert!(
+        changed.files[0]
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "PNX2322")
+    );
+    assert_eq!(changed.files[1].diagnostics[0].code, "PNX9001");
+    let restored = session.check_project(&[app, facade, catalog], None);
+    assert!(restored.complete, "{restored:#?}");
+    assert_eq!(restored.files[0].diagnostics[0].code, "PNX2322");
+}
+
+#[test]
+fn set_initializers_preserve_membership_from_loaded_vectors() {
+    let catalog = Source {
+        path: "catalog.clj",
+        source: "(ns catalog) (def columns [:id :title :id])",
+    };
+    let shapes = Source {
+        path: "shapes.clj",
+        source: "(ns shapes (:require [catalog :as c])) (def fields (set c/columns))",
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [shapes :as shapes]))
+(defn title-present {:t/sig '[:-> #{true}]} [] (contains? shapes/fields :title))
+(defn independent {:t/sig '[:-> #{:stable}]} [] :stable)"#,
+    };
+    let changed = Source {
+        source: "(ns catalog) (def columns [:id :label :id])",
+        ..catalog
+    };
+    let unproved = Source {
+        source: "(ns catalog) (def columns (read-line))",
+        ..catalog
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app, shapes, catalog], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let edited = session.check_project(&[app, shapes, changed], None);
+    let [finding] = edited.files[0].diagnostics.as_slice() else {
+        panic!("{edited:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("false"));
+    assert_eq!(edited.files[0].stats.checked_functions, 1);
+    assert_eq!(edited.files[0].stats.reused_functions, 1);
+
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/conj! (fn [_] (constantly nil)))",
+    };
+    for unknown in [
+        session.check_project(&[app, shapes, unproved], None),
+        session.check_project(&[app, shapes, catalog, writer], None),
+    ] {
+        assert!(!unknown.complete);
+        let [obligation] = unknown.files[0].diagnostics.as_slice() else {
+            panic!("{unknown:#?}");
+        };
+        assert_eq!(obligation.code, "PNX9004");
+        let [gap] = unknown.files[1].diagnostics.as_slice() else {
+            panic!("{unknown:#?}");
+        };
+        assert_eq!(gap.code, "PNX9001");
+    }
+    let restored = session.check_project(&[app, shapes, catalog], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn into_set_initializers_extend_proven_local_membership() {
+    let schema = Source {
+        path: "schema.clj",
+        source: r#"(ns schema)
+(def fields #{:id false})
+(def all-fields (into fields [:title nil false]))"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [schema :as s]))
+(defn title {:t/sig '[:-> #{true}]} [] (contains? s/all-fields :title))
+(defn absent {:t/sig '[:-> #{false}]} [] (contains? s/all-fields :unknown))
+(defn literal-false {:t/sig '[:-> #{true}]} [] (contains? s/all-fields false))"#,
+    };
+    let changed = schema.source.replace(":title nil", ":name nil");
+    let changed = Source {
+        source: &changed,
+        ..schema
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app, schema], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let edited = session.check_project(&[app, changed], None);
+    let [finding] = edited.files[0].diagnostics.as_slice() else {
+        panic!("{edited:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("false"));
+
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/conj! (fn [_] (constantly nil)))",
+    };
+    let opaque = session.check_project(&[app, schema, writer], None);
+    assert!(!opaque.complete, "{opaque:#?}");
+    assert!(
+        opaque.files[0]
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "PNX2322")
+    );
+    assert_eq!(opaque.files[1].diagnostics[0].code, "PNX9001");
+    assert!(session.check_project(&[app, schema], None).complete);
+}
+
+#[test]
+fn key_collections_from_literal_maps_preserve_membership_and_proven_order() {
+    let provider = Source {
+        path: "catalog.clj",
+        source: r#"(ns catalog)
+(def captions {:title "Ready" :enabled false})
+(def keyset (into #{} (keys captions)))
+(def ordered-keys (into [] (keys captions)))
+(def missing (into #{} (keys nil)))"#,
+    };
+    let consumer = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [catalog :as c]))
+(defn present {:t/sig '[:-> #{true}]} [] (contains? c/keyset :enabled))
+(defn first-key {:t/sig '[:-> #{:title}]} [] (nth c/ordered-keys 0))
+(defn blank {:t/sig '[:-> #{false}]} [] (contains? c/missing :enabled))
+(defn independent {:t/sig '[:-> #{:ok}]} [] :ok)"#,
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[consumer, provider], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+
+    let edited = provider.source.replace(":enabled false", ":active false");
+    let edited = Source {
+        source: &edited,
+        ..provider
+    };
+    let warm = session.check_project(&[consumer, edited], None);
+    let cold = Session::default().check_project(&[consumer, edited], None);
+    assert_eq!(warm.files[0].stats.checked_functions, 2);
+    assert_eq!(warm.files[0].stats.reused_functions, 2);
+    assert_eq!(
+        warm.files[0].diagnostics[0].actual.as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+    let mutation = Source {
+        path: "mutation.clj",
+        source: "(ns mutation) (alter-var-root #'clojure.core/keys (constantly (constantly nil)))",
+    };
+    let original = session.check_project(&[consumer, provider], None);
+    assert!(original.complete);
+    let edited = [consumer, provider, mutation];
+    let warm = session.check_project(&edited, None);
+    let cold = Session::default().check_project(&edited, None);
+    assert!(
+        warm.files[1]
+            .diagnostics
+            .iter()
+            .any(|finding| { finding.span.start.line == 3 && finding.code == "PNX9001" })
+    );
+    assert_eq!(warm.files[0].stats.checked_functions, 3);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+}
+
+#[test]
+fn collecting_map_keys_leaves_unproved_hash_map_order_unchecked() {
+    let source = r#"(ns demo)
+(def wide {"a" 1 "b" 2 "c" 3 "d" 4 "e" 5 "f" 6 "g" 7 "h" 8 "i" 9})
+(def membership (into #{} (keys wide)))
+(def inline (into [] (keys {:ready false})))
+(def position (into [] (keys wide)))
+(defn member {:t/sig '[:-> #{true}]} [] (contains? membership "i"))
+(defn small {:t/sig '[:-> #{:ready}]} [] (nth inline 0))"#;
+    let report = Session::default().check("demo.clj", source);
+    let [gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(
+        &source[gap.span.start.offset..gap.span.end.offset],
+        "(into [] (keys wide))"
+    );
+}
+#[test]
+fn maps_from_fixed_value_templates_keep_exact_fields_and_report_opaque_callbacks() {
+    let source = r#"(ns example)
+(def empty-state (into {} (map #(vector % nil)) [:label :enabled :label]))
+(def last-label (into {} (map (fn [label] [:label label])) ["first" "last"]))
+(def opaque (into {} (map #(vector % (read-line))) [:hidden]))
+(defn empty-label {:t/sig '[:-> #{true}]} [] (contains? empty-state :label))
+(defn state {:t/sig '[:-> nil?]} [] (:enabled empty-state))
+(defn label {:t/sig '[:-> #{"last"}]} [] (:label last-label))"#;
+    let report = Session::default().check("example.clj", source);
+    let [gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(
+        &source[gap.span.start.offset..gap.span.end.offset],
+        "(into {} (map #(vector % (read-line))) [:hidden])"
     );
 }

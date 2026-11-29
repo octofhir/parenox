@@ -116,7 +116,18 @@ impl Session {
         if file.snapshot != self.snapshot {
             return None;
         }
-        let span = file.model.as_ref()?.source_contract_span(origin)?;
+        let model = file.model.as_ref()?;
+        let span = if origin.kind == crate::ContractKind::RecordFactory {
+            let (_, name) = origin.name.split_once('/')?;
+            if !model.has_record_factory_origin(origin) {
+                return None;
+            }
+            file.declarations
+                .as_ref()?
+                .source_var(&file.forms, name, false)?
+        } else {
+            model.source_contract_span(origin)?
+        };
         Some((
             Source {
                 path,

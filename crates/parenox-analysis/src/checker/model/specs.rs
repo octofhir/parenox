@@ -13,6 +13,7 @@ use std::sync::Arc;
 use super::Globals;
 use super::contracts::function_parts;
 use super::declarations::{Declarations, Names, SpecDeclaration, SpecInputGap, symbols_match};
+use super::references::ProjectCall;
 use super::type_forms::{
     core_predicate_type, enum_conversion, live_lookup_conversion, projected_collection_child,
     read_type, source_conversion, string_keyed_map_child, structured_conversion, tagged_or,
@@ -209,6 +210,36 @@ pub(crate) struct SpecSource<'a> {
     pub source: &'a str,
     pub declarations: &'a Declarations,
     pub fingerprint: &'a Arc<SpecFingerprint>,
+}
+
+impl SpecSource<'_> {
+    fn external_predicates(&self) -> impl Iterator<Item = (&str, &str, &str)> {
+        let names = &self.declarations.names;
+        self.declarations
+            .specs
+            .iter()
+            .filter_map(move |(key, declaration)| {
+                if declaration.input_gap.is_some() {
+                    return None;
+                }
+                let predicate = declaration.body.symbol()?;
+                let (prefix, local) = predicate.split_once('/')?;
+                if prefix.is_empty() || local.is_empty() {
+                    return None;
+                }
+                let (namespace, local) = names.resolve_parts(predicate);
+                (namespace != self.declarations.namespace()
+                    && namespace != "clojure.core"
+                    && names.loads_library(namespace))
+                .then_some((key.as_str(), namespace, local))
+            })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum SourcePredicateArity {
+    Unary,
+    Rejected(String),
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -412,6 +443,7 @@ impl SpecConversion {
 #[derive(Default)]
 pub(crate) struct SpecCache {
     previous: Vec<(String, Arc<SpecFingerprint>)>,
+    external_predicates: BTreeMap<String, BTreeMap<String, SourcePredicateArity>>,
     project_set_namespace: bool,
     project_core_namespace: bool,
     pub types: Arc<BTreeMap<String, Type>>,
@@ -440,10 +472,31 @@ impl SpecCache {
         mut sources: Vec<SpecSource<'_>>,
         project_set_namespace: bool,
         project_core_namespace: bool,
+        mut project_call: impl FnMut(&str, &str) -> ProjectCall,
     ) {
         sources.sort_by_key(|source| source.path);
+        let external_predicates: BTreeMap<_, _> = sources
+            .iter()
+            .filter_map(|source| {
+                let arities: BTreeMap<_, _> = source
+                    .external_predicates()
+                    .filter_map(|(key, namespace, local)| {
+                        let ProjectCall::Function { expected_arity, .. } =
+                            project_call(namespace, local)
+                        else {
+                            return None;
+                        };
+                        let arity = expected_arity
+                            .map_or(SourcePredicateArity::Unary, SourcePredicateArity::Rejected);
+                        Some((key.to_owned(), arity))
+                    })
+                    .collect();
+                (!arities.is_empty()).then(|| (source.path.to_owned(), arities))
+            })
+            .collect();
         if project_set_namespace == self.project_set_namespace
             && project_core_namespace == self.project_core_namespace
+            && external_predicates == self.external_predicates
             && sources.len() == self.previous.len()
             && sources
                 .iter()
@@ -472,6 +525,9 @@ impl SpecCache {
                     source: source.source,
                     names: &source.declarations.names,
                     declaration,
+                    external_predicate: external_predicates
+                        .get(source.path)
+                        .and_then(|arities| arities.get(key)),
                     registration_barriers: &source.fingerprint.registration_barriers,
                     contextual_conversion: source.fingerprint.contextual.get(key).filter(
                         |conversion| {
@@ -536,6 +592,7 @@ impl SpecCache {
         self.diagnostics = resolver.diagnostics;
         self.project_set_namespace = project_set_namespace;
         self.project_core_namespace = project_core_namespace;
+        self.external_predicates = external_predicates;
         self.previous = sources
             .into_iter()
             .map(|source| (source.path.to_owned(), source.fingerprint.clone()))
@@ -549,6 +606,7 @@ struct Owner<'a> {
     source: &'a str,
     names: &'a Names,
     declaration: &'a SpecDeclaration,
+    external_predicate: Option<&'a SourcePredicateArity>,
     registration_barriers: &'a [usize],
     contextual_conversion: Option<&'a SpecConversion>,
 }
@@ -591,7 +649,27 @@ impl<'a> Resolver<'a> {
         }
 
         let body = &owner.declaration.body;
-        if let Some(gap) = owner.declaration.input_gap {
+        if let Some(SourcePredicateArity::Rejected(expected)) = owner.external_predicate {
+            let predicate = body.symbol().unwrap();
+            self.diagnostics
+                .entry(owner.path.into())
+                .or_default()
+                .push(Diagnostic::new(
+                    "PNX2554",
+                    body.span,
+                    format!(
+                        "Spec {key} calls {predicate} with one argument, but it expects {expected}"
+                    ),
+                ));
+            self.types.insert(key.to_owned(), Type::Unknown);
+            self.unchecked_inputs.insert(key.to_owned());
+            return Some(Type::Unknown);
+        }
+        if let Some(gap) = owner.declaration.input_gap.or(owner
+            .external_predicate
+            .is_some()
+            .then_some(SpecInputGap::SourcePredicate))
+        {
             let message = match (gap, body.symbol()) {
                 (SpecInputGap::LetfnBinding, _) => {
                     format!(

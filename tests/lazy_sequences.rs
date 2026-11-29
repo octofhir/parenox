@@ -1000,7 +1000,7 @@ fn mapping_checks_source_arity_even_without_a_callback_contract() {
         &[
             Source {
                 path: "loader.clj",
-                source: "(ns loader) (defn process [state parameter] state)",
+                source: "(ns loader) (defn process [state parameter] (identity state))",
             },
             Source {
                 path: "demo.clj",
@@ -1034,4 +1034,26 @@ fn mapping_checks_source_arity_even_without_a_callback_contract() {
             .contains("load/process expects 2 arguments, got 1")),
         "{report:#?}"
     );
+}
+#[test]
+fn stock_lazy_map_preserves_fixed_slots_and_pairs_when_realized() {
+    let source = r#"(ns demo)
+(defn exact {:t/sig '[:-> #{false}]} []
+  (let [copy identity] (nth (map copy [:ready false]) 1)))
+(defn entries {:t/sig '[:-> #{false}]} []
+  (:enabled (into {} (map vector [:title :enabled] ["ready" false]))))
+(defn bad-index {:t/sig '[:-> t/any]} []
+  (nth (map identity [:ready]) 1))
+(defn opaque {:t/sig '[t/any :-> t/any]} [input]
+  (into {} (map vector input [:value])))"#;
+    let report = parenox::Session::default().check("demo.clj", source);
+    let [error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2801");
+    assert_eq!(error.span.start.line, 7);
+    assert_eq!(&source[error.span.start.offset..error.span.end.offset], "1");
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(gap.span.start.line, 9);
 }

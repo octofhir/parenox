@@ -12,8 +12,8 @@ impl IndexedItem<'_> {
     fn with_bounds(self, position: Option<usize>, bounds: LengthBounds) -> Self {
         match (position, self) {
             (Some(index), Self::Optional(element)) if index < bounds.min => Self::Present(element),
-            (Some(index), _) if bounds.max == Some(bounds.min) && index >= bounds.min => {
-                Self::Absent(Some(bounds.min))
+            (Some(index), _) if bounds.max.is_some_and(|max| index >= max) => {
+                Self::Absent((bounds.max == Some(bounds.min)).then_some(bounds.min))
             }
             (_, item) => item,
         }

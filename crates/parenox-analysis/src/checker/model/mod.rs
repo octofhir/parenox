@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub(super) use contracts::function_parts;
 pub(crate) use declarations::Declarations;
 use declarations::Names;
 pub(super) use externs::MacroScope;
@@ -44,6 +45,18 @@ use vars::{CapturedInitializer, LiteralVar};
 use crate::reader::{Form, Kind, Span};
 use crate::types::{Arity, Signature, Type};
 use crate::{ContractKind, ContractOrigin, Diagnostic};
+
+const COLLECTION_HELPER_USERS: [&str; 2] = ["set", "into"];
+
+fn collection_helpers(name: &str) -> &'static [&'static str] {
+    // These are passed as Var values in the pinned JVM core implementation.
+    // Calls to the other helpers are directly linked in the core JAR.
+    match name {
+        "set" => &["conj!"],
+        "into" => &["assoc", "assoc!", "conj", "conj!"],
+        _ => &[],
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
@@ -71,6 +84,7 @@ pub(crate) struct Contract {
     pub signatures: Arc<[Signature]>,
     pub origin: Arc<ContractOrigin>,
     pub guard: Option<Arc<VerifiedGuard>>,
+    inferred_return: Option<data_functions::InferredReturn>,
 }
 
 impl Contract {
@@ -83,12 +97,14 @@ impl Contract {
                 path: Some(path.into()),
             }),
             guard: None,
+            inferred_return: None,
         }
     }
 
     fn same_interface(&self, other: &Self) -> bool {
         self.origin == other.origin
             && self.guard == other.guard
+            && self.inferred_return == other.inferred_return
             && self.signatures.len() == other.signatures.len()
             && self
                 .signatures
@@ -129,15 +145,12 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
-    pub fn with_specs(cache: &SpecCache, runtime_loads: RuntimeLoads) -> Self {
-        Self {
-            specs: cache.types.clone(),
-            spec_conversions: cache.conversions.clone(),
-            spec_unchecked_inputs: cache.unchecked_inputs.clone(),
-            spec_providers: cache.providers.clone(),
-            runtime_loads,
-            ..Self::default()
-        }
+    pub(crate) fn load_specs(&mut self, cache: &SpecCache, runtime_loads: RuntimeLoads) {
+        self.specs = cache.types.clone();
+        self.spec_conversions = cache.conversions.clone();
+        self.spec_unchecked_inputs = cache.unchecked_inputs.clone();
+        self.spec_providers = cache.providers.clone();
+        self.runtime_loads = runtime_loads;
     }
 
     pub fn register_namespace(&mut self, namespace: &str) {
@@ -145,12 +158,47 @@ impl Globals {
     }
 
     pub(crate) fn register_root_write(&mut self, namespace: &str, name: &str) {
-        if self.project_namespaces.contains(namespace) {
-            self.root_writes
-                .entry(namespace.into())
-                .or_default()
-                .insert(name.into());
+        self.root_writes
+            .entry(namespace.into())
+            .or_default()
+            .insert(name.into());
+    }
+
+    pub(crate) fn has_root_write(&self, namespace: &str, name: &str) -> bool {
+        self.root_writes
+            .get(namespace)
+            .is_some_and(|writes| writes.contains(name))
+    }
+
+    pub(in crate::checker) fn has_modeled_root_write(&self, qualified: &str) -> bool {
+        !self.root_writes.is_empty()
+            && qualified.split_once('/').is_some_and(|(namespace, name)| {
+                (modeled_runtime_var(namespace, name) && self.has_root_write(namespace, name))
+                    || (namespace == "clojure.core"
+                        && self.changed_collection_helper(name).is_some())
+            })
+    }
+
+    pub(super) fn changed_collection_helper(&self, name: &str) -> Option<&'static str> {
+        let writes = self.root_writes.get("clojure.core")?;
+        collection_helpers(name)
+            .iter()
+            .copied()
+            .find(|name| writes.contains(*name))
+    }
+
+    fn track_core_call_writes(
+        &self,
+        name: &'static str,
+        inputs: &mut BTreeMap<&'static str, bool>,
+    ) -> bool {
+        let mut written = false;
+        for name in std::iter::once(name).chain(collection_helpers(name).iter().copied()) {
+            let replaced = self.has_root_write("clojure.core", name);
+            inputs.insert(name, replaced);
+            written |= replaced;
         }
+        written
     }
 
     pub fn spec(&self, key: &str) -> Option<&Type> {
@@ -194,6 +242,42 @@ impl Globals {
     }
 }
 
+fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
+    matches!(
+        (namespace, name),
+        (
+            "clojure.core",
+            "identity"
+                | "assoc"
+                | "atom"
+                | "constantly"
+                | "reset!"
+                | "add-watch"
+                | "prefer-method"
+                | "print-method"
+                | "print-dup"
+                | "ns-unmap"
+                | "into"
+                | "reduce-kv"
+                | "conj"
+                | "set"
+                | "cat"
+                | "+"
+                | "-"
+                | "*"
+                | "list"
+                | "keys"
+                | "keyword"
+                | "symbol"
+                | "nil?"
+                | "some?"
+                | "map"
+                | "vector"
+        ) | ("clojure.pprint", "simple-dispatch" | "code-dispatch")
+            | ("clojure.spec.alpha", "check-asserts")
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Model {
     names: Names,
@@ -203,8 +287,14 @@ pub(crate) struct Model {
     literals: BTreeMap<String, LiteralVar>,
     root_writes: BTreeSet<String>,
     captured_initializers: BTreeMap<usize, CapturedInitializer>,
+    initializer_contracts: BTreeMap<String, Option<Contract>>,
+    initializer_aliases: BTreeMap<String, Option<vars::InitializerAlias>>,
+    record_classes: BTreeMap<String, usize>,
+    record_macro_root_written: Option<bool>,
     initializer_macros: BTreeMap<String, bool>,
     initializer_class_names: BTreeMap<String, bool>,
+    data_core_writes: BTreeMap<&'static str, bool>,
+    literal_function_externs: BTreeMap<String, bool>,
     unchecked_functions: BTreeMap<String, UncheckedFunction>,
     exports: Arc<Exports>,
     local_interface: Arc<LocalInterface>,
@@ -228,32 +318,101 @@ impl Model {
         name: &str,
         globals: &Globals,
         source: &str,
+        source_macro: bool,
     ) -> Option<Vec<Diagnostic>> {
-        if self.has_unavailable_wildcard_scope(name) || crate::checker::has_evaluated_metadata(form)
-        {
+        if self.has_unavailable_wildcard_scope(name) {
             return None;
         }
-        let Some(DeclaredValue::Function(contract)) =
-            self.declared_value(name, globals, form.span.start.offset)
-        else {
+        let declaration = self.declared_value(name, globals, form.span.start.offset);
+        let Kind::List(items) = &form.without_metadata().kind else {
             return None;
         };
-        if contract
-            .origin
-            .name
-            .split_once('/')
-            .is_some_and(|(namespace, local)| {
-                globals
-                    .root_writes
-                    .get(namespace)
-                    .is_some_and(|writes| writes.contains(local))
-            })
-        {
-            return None;
-        }
         let mut checker = super::Checker::new(self, globals, source);
-        checker.infer(form, &super::Env::new());
+        match declaration {
+            Some(DeclaredValue::Macro(scope)) => {
+                let (namespace, local) = scope.origin().name.split_once('/')?;
+                if (!source_macro && globals.project_namespaces.contains(namespace))
+                    || (namespace != self.namespace() && !self.names.loads_library(namespace))
+                    || globals.has_root_write(namespace, local)
+                {
+                    return None;
+                }
+                checker.macro_scope(scope, &items[1..], form.span, &super::Env::new());
+            }
+            Some(DeclaredValue::Function(contract))
+                if !source_macro && !crate::checker::has_evaluated_metadata(form) =>
+            {
+                if contract
+                    .origin
+                    .name
+                    .split_once('/')
+                    .is_some_and(|(namespace, local)| globals.has_root_write(namespace, local))
+                {
+                    return None;
+                }
+                checker.infer(form, &super::Env::new());
+                if contract.origin.kind != ContractKind::Inferred {
+                    checker.diagnostics.push(Diagnostic::analysis_gap(
+                        "PNX9001",
+                        items[0].without_metadata().span,
+                        format!("Load-time effects of top-level call to {name} are unchecked"),
+                    ));
+                }
+            }
+            Some(DeclaredValue::UncheckedFunction(function))
+                if !source_macro
+                    && function.arities.is_some()
+                    && !crate::checker::has_evaluated_metadata(form) =>
+            {
+                let qualified = self.function_name(name);
+                let (namespace, local) = qualified.split_once('/')?;
+                if (namespace != self.namespace() && !self.names.loads_library(namespace))
+                    || globals.has_root_write(namespace, local)
+                {
+                    return None;
+                }
+                checker.infer(form, &super::Env::new());
+                let head = items[0].without_metadata().span;
+                if let Some(gap) = checker
+                    .diagnostics
+                    .iter_mut()
+                    .find(|diagnostic| diagnostic.code == "PNX9002" && diagnostic.span == head)
+                {
+                    *gap = Diagnostic::analysis_gap(
+                        "PNX9001",
+                        head,
+                        format!(
+                            "Parameter types and load-time effects of top-level call to {name} are unchecked"
+                        ),
+                    );
+                }
+            }
+            None if !source_macro
+                && (self.standard_spec_assertion_flag(name, globals)
+                    || (matches!(
+                        self.names.resolve_parts(name),
+                        (
+                            "clojure.core",
+                            "prefer-method" | "add-watch" | "ns-unmap" | "reset!"
+                        )
+                    ) && self.can_use_standard_core(name, globals))) =>
+            {
+                checker.infer(form, &super::Env::new());
+            }
+            _ => return None,
+        }
         Some(checker.diagnostics)
+    }
+
+    pub(in crate::checker) fn standard_spec_assertion_flag(
+        &self,
+        name: &str,
+        globals: &Globals,
+    ) -> bool {
+        let namespace = "clojure.spec.alpha";
+        self.names.resolve_parts(name) == (namespace, "check-asserts")
+            && self.names.loads_library(namespace)
+            && !globals.project_namespaces.contains(namespace)
     }
 
     pub(super) fn loads_spec(&self, provider: &SpecProvider) -> bool {
@@ -347,6 +506,7 @@ impl Model {
                 unreachable!()
             };
             let initializer = xs.get(2..).and_then(vars::def_initializer);
+            let literal_initializer = initializer.is_some_and(vars::literal);
             let inverted = initializer
                 .and_then(|value| type_forms::inverted_literal(declarations, forms, source, value));
             if inverted.is_some() {
@@ -356,29 +516,24 @@ impl Model {
                 .filter(|_| !project_set_namespace)
                 .map(CapturedInitializer::from_form)
                 .or_else(|| {
-                    initializer.and_then(|value| {
-                        model
-                            .capture_literal_root(declarations, forms, source, index, value)
-                            .or_else(|| {
-                                initializer_scope
-                                    .fold(
-                                        declarations,
-                                        forms,
-                                        globals,
-                                        index,
-                                        value,
-                                        &model.captured_initializers,
-                                    )
-                                    .filter(|_| !model.check_project_core(globals))
-                            })
-                    })
+                    initializer
+                        .filter(|_| !literal_initializer)
+                        .and_then(|value| {
+                            model
+                                .capture_literal_root(declarations, forms, source, index, value)
+                                .or_else(|| {
+                                    initializer_scope
+                                        .fold(declarations, forms, globals, index, value, &model)
+                                        .filter(|_| !model.check_project_core(globals))
+                                })
+                        })
                 });
-            model.read_def(xs, form.span, source, captured.as_ref(), globals);
+            let proven_read = model.read_def(xs, form.span, source, captured.as_ref(), globals);
             // Load-time initialization can call code that interns additional Vars.
             opaque_initializer = opaque_initializer
                 || initializer.is_some_and(|form| {
                     super::has_evaluated_metadata(form)
-                        || (captured.is_none() && !vars::literal(form))
+                        || (captured.is_none() && !literal_initializer && !proven_read)
                 });
             if let Some(captured) = captured {
                 model.captured_initializers.insert(index, captured);
@@ -387,6 +542,10 @@ impl Model {
         model.withhold_literals_before_last_tag(declarations, forms);
         model.initializer_macros = initializer_scope.macro_inputs;
         model.initializer_class_names = initializer_scope.class_inputs;
+        model.data_core_writes = initializer_scope.core_root_inputs;
+        model
+            .initializer_aliases
+            .extend(initializer_scope.qualified_roots);
         model.set_namespace_in_project = model
             .set_namespace_in_project
             .or(initializer_scope.set_namespace_in_project);
@@ -394,10 +553,12 @@ impl Model {
             let Kind::List(xs) = &forms[index].without_metadata().kind else {
                 unreachable!()
             };
-            model.read_unchecked_var(
+            let ty = model.multimethod_var_type(declarations, forms, &xs[1], globals);
+            model.read_declared_var(
                 &xs[1],
                 xs[0].symbol().unwrap(),
                 declarations.private_var(xs),
+                ty,
             );
         }
         let mut fdefs = model.collect_fdefs(&declarations.fdefs, forms);
@@ -406,7 +567,7 @@ impl Model {
         let source_arities_known = !opaque_definition && declarations.has_known_var_surface(forms);
         for &index in &declarations.functions {
             model.read_function(
-                (declarations.function_source(index), forms),
+                (declarations.function_source(index), declarations, forms),
                 source,
                 globals,
                 &mut fdefs,
@@ -417,14 +578,24 @@ impl Model {
         for items in declarations.scoped_functions(forms) {
             model.read_unchecked_function(&items[1], "defn", declarations.private_var(items));
         }
-        for (symbol, span, arity) in declarations.type_factories(forms) {
-            model.read_factory(&symbol, span, source_arities_known.then_some(arity));
+        for factory in declarations.type_factories(forms) {
+            if factory.record_fields.is_some() {
+                model.record_macro_root_written =
+                    Some(globals.has_root_write("clojure.core", "defrecord"));
+            }
+            let stable = source_arities_known
+                && !model.check_project_core(globals)
+                && model.record_macro_root_written != Some(true)
+                && declarations
+                    .source_var(forms, &factory.name, false)
+                    .is_some();
+            model.read_factory(factory, stable, globals);
         }
         for var in declarations.protocol_vars(forms) {
             if var.method {
                 model.read_unchecked_function(var.name, "defprotocol", var.private());
             } else {
-                model.read_unchecked_var(var.name, "defprotocol", var.private());
+                model.read_declared_var(var.name, "defprotocol", var.private(), Type::Unknown);
             }
         }
         for (local, var) in &declarations.forward_vars {
@@ -607,6 +778,24 @@ impl Model {
                 .initializer_class_names
                 .iter()
                 .all(|(name, previous)| globals.has_competing_class_namespace(name) == *previous)
+            && self
+                .data_core_writes
+                .iter()
+                .all(|(name, written)| globals.has_root_write("clojure.core", name) == *written)
+            && self
+                .initializer_contracts
+                .iter()
+                .all(|(name, previous)| globals.initializer_contract(name) == previous.as_ref())
+            && self.initializer_aliases.iter().all(|(name, previous)| {
+                globals.initializer_alias(name).as_ref() == previous.as_ref()
+            })
+            && self
+                .literal_function_externs
+                .iter()
+                .all(|(name, present)| globals.extern_declaration(name).is_some() == *present)
+            && self.record_macro_root_written.is_none_or(|written| {
+                written == globals.has_root_write("clojure.core", "defrecord")
+            })
             && self
                 .external_specs
                 .iter()

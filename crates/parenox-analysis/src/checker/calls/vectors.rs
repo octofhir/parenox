@@ -1,24 +1,28 @@
-//! Contextual calls over collections that produce eager Clojure vectors.
+//! Contextual calls over eager Clojure collection inputs.
 use super::super::{
-    Checker, Env, LiteralContainer, Value, flow::has_closed_scalar_class, flow::narrow_by_type,
-    literal_vector_value, nil_part,
+    Checker, Env, LiteralContainer, Value, exact_set_member, flow::has_closed_scalar_class,
+    flow::narrow_by_type, literal_vector_value, maps::copy_map_fields, nil_part,
 };
 use super::{
     ArgumentForms, Callable, PreparedCallable, call_returns, narrow_emptiness,
     narrow_seq_emptiness, predicate_type,
-    sequences::{SequenceSlice, collection_emptiness, iteration_may_throw},
+    sequences::{SequenceSlice, collection_emptiness, definitely_not_seqable, iteration_may_throw},
 };
 use crate::reader::{Form, Kind, Span};
-use crate::types::{Compatibility, IntegerClass, IntegerType, LengthBounds, MAX_TUPLE_ITEMS, Type};
-use crate::{ContractKind, Diagnostic};
+use crate::types::{
+    Compatibility, ExtraFields, IntegerClass, IntegerType, LengthBounds, MAX_TUPLE_ITEMS, MapType,
+    Type,
+};
+use crate::{ContractKind, ContractOrigin, Diagnostic};
 
 const MAX_VECTOR_TRANSFORM_STEPS: usize = 128;
 
 #[derive(Clone, Copy)]
-enum VectorOperation<'form> {
+pub(super) enum VectorOperation<'form> {
     Map,
     Filter(&'form Form),
     Keep,
+    MapEntries,
 }
 
 struct FixedVector<'a> {
@@ -27,6 +31,42 @@ struct FixedVector<'a> {
     container: &'a LiteralContainer,
     span: Span,
     literal: Option<&'a [Form]>,
+}
+
+fn empty_map_destination(form: &Form) -> bool {
+    matches!(&form.kind, Kind::Map(items) if items.is_empty())
+}
+
+fn empty_map_value() -> Value {
+    Value {
+        literal_container: Some(LiteralContainer::Map(None)),
+        ..Value::new(Type::Map(MapType {
+            fields: Default::default(),
+            extra: ExtraFields::Closed,
+        }))
+    }
+}
+
+fn fixed_into_items(source: &Value) -> Option<&[Type]> {
+    match (&source.known, &source.literal_container) {
+        (Type::Nil, _) => Some(&[]),
+        (Type::Tuple(items), Some(LiteralContainer::Vector(_)))
+        | (Type::ListTuple(items), Some(LiteralContainer::List(_)))
+        | (Type::SeqTuple(items), Some(LiteralContainer::Positions(_))) => Some(items),
+        _ => None,
+    }
+}
+
+fn eager_into_items(source: &Value) -> Option<&[Type]> {
+    if matches!(
+        source.literal_container,
+        Some(LiteralContainer::Positions(_))
+    ) {
+        // Cat reduces each input now. A sequence's fixed types alone do not
+        // establish that realizing every input is effect-free.
+        return None;
+    }
+    fixed_into_items(source)
 }
 
 pub(in crate::checker) fn vector_predicate(input: &Type) -> Type {
@@ -234,25 +274,31 @@ impl Checker<'_> {
         result
     }
 
-    pub(super) fn collect_vector(
-        &mut self,
-        forms: &[Form],
-        span: Span,
-        env: &Env,
-    ) -> Option<Value> {
+    pub(super) fn collect_into(&mut self, forms: &[Form], span: Span, env: &Env) -> Option<Value> {
         let [into, target, operands @ ..] = forms else {
             return None;
         };
         if !self
             .model
             .can_use_standard_core(into.symbol()?, self.globals)
+            || self.globals.has_root_write("clojure.core", "into")
         {
+            return None;
+        }
+        if let [transducer, source] = operands
+            && self.standard_core_name(transducer, env).as_deref() == Some("clojure.core/cat")
+        {
+            // Editable vector and set targets use the directly linked reducing
+            // function in the stock three-argument implementation.
+            return Some(self.collect_cat(target, source, env));
+        }
+        if self.globals.has_modeled_root_write("clojure.core/into") {
             return None;
         }
         match operands {
             [_] => {
                 let args = self.typed_args(&forms[1..], env);
-                Some(self.append_vector_inputs(&args))
+                Some(self.append_into_inputs(&args, &operands[0]))
             }
             [transducer, source] => {
                 self.collect_vector_transducer(target, transducer, source, span, env)
@@ -261,45 +307,270 @@ impl Checker<'_> {
         }
     }
 
-    fn append_vector_inputs(&mut self, args: &[(Value, Span)]) -> Value {
+    fn collect_cat(&mut self, target_form: &Form, source_form: &Form, env: &Env) -> Value {
+        let target = self.infer(target_form, env);
+        let source = self.infer_path(source_form, env, !target.stops_evaluation(), false);
+        if target.stops_evaluation() || source.stops_evaluation() {
+            return Value::new(Type::Never);
+        }
+        let fixed_set = target.exact_set_members().is_some();
+        if !fixed_set && !matches!(target.literal_container, Some(LiteralContainer::Vector(_))) {
+            return self.unchecked_form(
+                target_form.span,
+                "into with cat needs a proven ordinary vector or a set with exact members",
+            );
+        }
+        let inputs = match self.cat_input(&source, source_form.span) {
+            Ok(items) => items,
+            Err(unavailable) => return Value::new(unavailable),
+        };
+        let written = source_form
+            .vector()
+            .filter(|items| items.len() == inputs.len());
+        let mut values = Vec::new();
+        for (index, ty) in inputs.iter().enumerate() {
+            let input = source.position_value(ty.clone(), index);
+            let span = written.map_or(source_form.span, |items| items[index].span);
+            let items = match self.cat_input(&input, span) {
+                Ok(items) => items,
+                Err(unavailable) => return Value::new(unavailable),
+            };
+            if fixed_set && items.iter().any(|item| exact_set_member(item).is_none()) {
+                return self.unchecked_form(
+                    span,
+                    "into with cat cannot prove hashing this input is safe",
+                );
+            }
+            if values.len().saturating_add(items.len()) > MAX_TUPLE_ITEMS {
+                return self
+                    .unchecked_form(span, "into with cat exceeds the limit for fixed positions");
+            }
+            values.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, ty)| input.position_value(ty.clone(), index)),
+            );
+        }
+        let len = values.len();
+        let contents = literal_vector_value(values.into_iter(), len, true);
+        self.append_into_inputs(
+            &[(target, target_form.span), (contents, source_form.span)],
+            source_form,
+        )
+    }
+
+    fn cat_input<'a>(&mut self, input: &'a Value, span: Span) -> Result<&'a [Type], Type> {
+        if let Some(items) = eager_into_items(input) {
+            return Ok(items);
+        }
+        if definitely_not_seqable(&input.known) {
+            self.illegal_argument();
+            let mut diagnostic = Diagnostic::type_mismatch(
+                span,
+                "Input to into with cat",
+                "Reducible, Seqable or Nil".into(),
+                input.ty.to_string(),
+            );
+            diagnostic.contract = Some(ContractOrigin::builtin("clojure.core/cat"));
+            self.diagnostics.push(diagnostic);
+            Err(Type::Never)
+        } else {
+            Err(self
+                .unchecked_form(
+                    span,
+                    "into with cat needs a fixed ordinary vector, list or Nil input",
+                )
+                .known)
+        }
+    }
+
+    fn append_into_inputs(&mut self, args: &[(Value, Span)], written: &Form) -> Value {
         let [(target, target_span), (source, source_span)] = args else {
             unreachable!("two-argument into was selected");
         };
         if !call_returns(args) {
             return Value::new(Type::Never);
         }
-        let (Type::Tuple(target_items), Some(target_vector @ LiteralContainer::Vector(_))) =
+        let source_items = fixed_into_items(source);
+        if source_items.is_some_and(<[Type]>::is_empty) {
+            return target.clone();
+        }
+        if target.known == Type::Nil {
+            let Some(items) = source_items else {
+                return self.unchecked_form(
+                    *source_span,
+                    "into needs a proven fixed source when the target is Nil",
+                );
+            };
+            let mut result = Value::with_notes(
+                Type::ListTuple(items.iter().rev().cloned().collect()),
+                source.notes.clone(),
+            );
+            let children = source
+                .literal_container
+                .as_ref()
+                .and_then(LiteralContainer::child_positions)
+                .map(|children| children.iter().rev().cloned().collect());
+            result.literal_container = Some(LiteralContainer::List(children));
+            return result;
+        }
+        if source_items.is_some() && has_closed_scalar_class(&target.known) {
+            self.class_cast();
+            let mut diagnostic = Diagnostic::type_mismatch(
+                *target_span,
+                "Target of into with a nonempty source",
+                "Clojure collection or Nil".into(),
+                target.ty.to_string(),
+            );
+            diagnostic.contract = Some(ContractOrigin::builtin("clojure.core/into"));
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Never);
+        }
+        if target.is_literal_map() {
+            if let Some(result) = copy_map_fields(args) {
+                return result;
+            }
+            let Some(items) = source_items else {
+                return self.unchecked_form(
+                    written.span,
+                    "into needs a proven fixed sequence of entries",
+                );
+            };
+            return self.append_map_inputs(
+                target.clone(),
+                (source, *source_span),
+                items,
+                Some(written),
+                None,
+            );
+        }
+        if target.is_literal_set() {
+            return self.append_set_inputs(&args[0], &args[1], source_items);
+        }
+        let (Type::Tuple(target_items), Some(LiteralContainer::Vector(_))) =
             (&target.known, &target.literal_container)
         else {
             return self.unchecked_form(
                 *target_span,
-                "Two-argument into needs a proven ordinary vector target",
+                "Cannot prove an ordinary vector, map or set target for two-argument into",
             );
         };
-        if source.known == Type::Nil {
-            return target.clone();
-        }
-        let (Type::Tuple(source_items), Some(source_vector @ LiteralContainer::Vector(_))) =
-            (&source.known, &source.literal_container)
-        else {
+        let Some(source_items) = source_items else {
             return self.unchecked_form(
                 *source_span,
-                "Two-argument into needs a proven ordinary vector or Nil source",
+                "Two-argument into needs a proven fixed source",
             );
         };
-        let contents = [(target_items, target_vector), (source_items, source_vector)]
+        let contents = [(target_items.as_ref(), target), (source_items, source)]
             .into_iter()
-            .flat_map(|(items, vector)| {
-                items.iter().enumerate().map(move |(index, item)| {
-                    let mut value = Value::new(item.clone());
-                    value.literal_container = vector.position_child(index).cloned();
-                    value
-                })
+            .flat_map(|(items, value)| {
+                items
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, item)| value.position_value(item.clone(), index))
             });
         let mut result =
             literal_vector_value(contents, target_items.len() + source_items.len(), true);
         result.notes.clone_from(&target.notes);
         result
+    }
+
+    fn append_map_inputs(
+        &mut self,
+        mut map: Value,
+        (source, source_span): (&Value, Span),
+        items: &[Type],
+        written: Option<&Form>,
+        origin: Option<&ContractOrigin>,
+    ) -> Value {
+        let literal = written
+            .and_then(Form::vector)
+            .filter(|forms| forms.len() == items.len());
+        for (index, ty) in items.iter().enumerate() {
+            let item = source.position_value(ty.clone(), index);
+            let span = literal.map_or(source_span, |forms| forms[index].span);
+            map = self.append_map_entry(&map, &item, span, origin);
+            if map.stops_evaluation() || map.known == Type::Unknown {
+                break;
+            }
+        }
+        map
+    }
+
+    pub(super) fn map_from_fixed_entries(
+        &mut self,
+        source: &Value,
+        span: Span,
+        written: Option<&Form>,
+        origin: Option<&ContractOrigin>,
+    ) -> Option<Value> {
+        let items = fixed_into_items(source)?;
+        Some(self.append_map_inputs(empty_map_value(), (source, span), items, written, origin))
+    }
+
+    pub(super) fn append_map_entry(
+        &mut self,
+        map: &Value,
+        item: &Value,
+        span: Span,
+        origin: Option<&ContractOrigin>,
+    ) -> Value {
+        let pair = match &item.known {
+            Type::Nil => return map.clone(),
+            Type::MapEntry(pair) => Some(pair.as_slice()),
+            Type::Tuple(items)
+                if matches!(item.literal_container, Some(LiteralContainer::Vector(_))) =>
+            {
+                Some(items.as_ref())
+            }
+            ty if definitely_not_seqable(ty) => None,
+            _ => {
+                return self.unchecked_form(
+                    span,
+                    "Cannot prove the map destination's input is a compatible entry",
+                );
+            }
+        };
+        let Some([key, value]) = pair else {
+            self.illegal_argument();
+            let name = origin.map_or("into", |origin| origin.name.as_str());
+            let mut diagnostic = Diagnostic::type_mismatch(
+                span,
+                &format!("Item supplied to {name}"),
+                "Map entry or two-element vector".into(),
+                item.ty.to_string(),
+            );
+            diagnostic.contract = Some(
+                origin
+                    .cloned()
+                    .unwrap_or_else(|| ContractOrigin::builtin("clojure.core/into")),
+            );
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Never);
+        };
+        if !matches!(
+            key,
+            Type::Nil
+                | Type::Bool(_)
+                | Type::Char(_)
+                | Type::Integer(_)
+                | Type::Key(_)
+                | Type::Str(_)
+                | Type::Sym(_)
+        ) {
+            return self
+                .unchecked_form(span, "Cannot prove the map entry has a supported exact key");
+        }
+        self.assoc_arguments(
+            &[
+                (map.clone(), span),
+                (item.position_value(key.clone(), 0), span),
+                (item.position_value(value.clone(), 1), span),
+            ],
+            span,
+            true,
+        )
     }
 
     fn collect_vector_transducer(
@@ -310,24 +581,23 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Option<Value> {
-        let (Kind::Vector(target_items), Kind::List(form)) = (&target.kind, &transducer.kind)
-        else {
+        let Kind::List(form) = &transducer.kind else {
             return None;
         };
         let [operator, callback] = form.as_slice() else {
             return None;
         };
         let name = self.standard_core_name(operator, env)?;
-        if matches!(name.as_str(), "clojure.core/take" | "clojure.core/drop") {
-            return Some(self.collect_vector_slice(&name, target, callback, source, env));
-        }
-        if !target_items.is_empty() {
-            return None;
-        }
-        let operation = match name.as_str() {
-            "clojure.core/map" => VectorOperation::Map,
-            "clojure.core/filter" => VectorOperation::Filter(callback),
-            "clojure.core/keep" => VectorOperation::Keep,
+        let operation = match (&target.kind, name.as_str()) {
+            (Kind::Vector(_), "clojure.core/take" | "clojure.core/drop") => {
+                return Some(self.collect_vector_slice(&name, target, callback, source, env));
+            }
+            (Kind::Vector(items), "clojure.core/map") if items.is_empty() => VectorOperation::Map,
+            (Kind::Vector(items), "clojure.core/filter") if items.is_empty() => {
+                VectorOperation::Filter(callback)
+            }
+            (Kind::Vector(items), "clojure.core/keep") if items.is_empty() => VectorOperation::Keep,
+            (_, "clojure.core/map") if empty_map_destination(target) => VectorOperation::MapEntries,
             _ => return None,
         };
         Some(
@@ -560,6 +830,7 @@ impl Checker<'_> {
         let nonempty = inputs
             .iter()
             .all(|(value, _)| collection_emptiness(&value.known) == Some(Type::Bool(false)));
+        let collection_findings = self.diagnostics.len();
         let args: Vec<_> = inputs
             .into_iter()
             .map(|(input, span)| (self.collection_element(input, span, name), span))
@@ -568,6 +839,19 @@ impl Checker<'_> {
         let filtered = filter.then(|| args[0].0.known.clone());
         let start = self.diagnostics.len();
         let result = self.call_prepared(&callable, args, span, env, invoked);
+        if collection_findings < start {
+            let mut callback_findings = self.diagnostics.split_off(start);
+            callback_findings.retain(|finding| {
+                finding.code != "PNX9001"
+                    || finding.severity != "warning"
+                    || !self.diagnostics[collection_findings..]
+                        .iter()
+                        .any(|collection| {
+                            collection.code == "PNX9001" && collection.span == finding.span
+                        })
+            });
+            self.diagnostics.extend(callback_findings);
+        }
         self.explain_projected_arguments(start, collections);
         if invoked && nonempty && result.known == Type::Never {
             return result;
@@ -581,7 +865,7 @@ impl Checker<'_> {
         Value::new(Type::Vector(Box::new(element)))
     }
 
-    fn transform_fixed_vectors(
+    pub(super) fn transform_fixed_vectors(
         &mut self,
         callable: &PreparedCallable<'_, '_>,
         inputs: &[(Value, Span)],
@@ -628,6 +912,7 @@ impl Checker<'_> {
             && vectors.iter().any(|vector| vector.literal.is_some());
         let mut projected = check_arguments.then(|| Vec::with_capacity(vectors.len()));
         let mut output = Vec::with_capacity(count);
+        let mut map = matches!(operation, VectorOperation::MapEntries).then(empty_map_value);
         let mut exact_positions = true;
         for index in 0..count {
             if self.vector_transform_steps >= MAX_VECTOR_TRANSFORM_STEPS {
@@ -667,6 +952,14 @@ impl Checker<'_> {
             if result.known == Type::Never {
                 return Some(result);
             }
+            if let Some(map) = map.as_mut() {
+                let updated = self.append_map_entry(map, &result, callable.span, None);
+                if updated.stops_evaluation() || updated.known == Type::Unknown {
+                    return Some(updated);
+                }
+                *map = updated;
+                continue;
+            }
             if let Some((form, mut item)) = selection {
                 if result.known.truthy() == Type::Never {
                     continue;
@@ -688,6 +981,9 @@ impl Checker<'_> {
                 }
                 output.push(result);
             }
+        }
+        if let Some(map) = map {
+            return Some(map);
         }
         let count = output.len();
         Some(if exact_positions {
@@ -718,9 +1014,9 @@ impl Checker<'_> {
         }
         match element_type(collection.known) {
             Ok(element) => Value::with_notes(element, collection.notes),
-            Err(CollectionError::OpenMap) => self.unsupported(
+            Err(CollectionError::OpenMap) => self.unchecked_form(
                 span,
-                format!("{name} cannot infer entry types for an open map"),
+                &format!("{name} cannot infer entry types for an open map"),
             ),
             Err(CollectionError::NotSeqable) => {
                 self.illegal_argument();

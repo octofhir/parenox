@@ -22,6 +22,12 @@ use std::fmt;
 use std::sync::Arc;
 
 pub const MAX_TUPLE_ITEMS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordFactoryInput {
+    Positional,
+    Map { stock_conversion: bool },
+}
 pub const SPEC_INVALID: &str = ":clojure.spec.alpha/invalid";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,6 +246,13 @@ pub enum Type {
     Uuid,
     Pattern,
     JvmIterator,
+    JvmClass,
+    JvmAtom,
+    JvmMultiFn,
+    RecordFactory {
+        fields: Arc<[String]>,
+        input: RecordFactoryInput,
+    },
     JvmArray(JvmArrayClass),
     Character,
     Char(char),
@@ -500,6 +513,22 @@ impl Type {
         }
     }
 
+    /// Values whose runtime class remains open after nil and truthiness guards.
+    pub fn is_opaque_value(&self) -> bool {
+        match self {
+            Type::Any | Type::Unknown | Type::SpecValue | Type::SpecTruthy => true,
+            Type::Union(parts) => {
+                parts.contains(&Type::SpecTruthy)
+                    && parts.iter().all(|part| match part {
+                        Type::SpecTruthy | Type::Nil | Type::Bool(false) => true,
+                        Type::Key(key) => key == SPEC_INVALID,
+                        _ => false,
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub fn spec_truthy(&self) -> Option<Type> {
         self.spec_value().map(|ty| ty.truthy())
     }
@@ -617,6 +646,19 @@ impl fmt::Display for Type {
             Type::Pattern => write!(f, "Pattern"),
             Type::Uuid => write!(f, "UUID"),
             Type::JvmIterator => write!(f, "java.util.Iterator"),
+            Type::JvmClass => write!(f, "java.lang.Class"),
+            Type::JvmAtom => write!(f, "clojure.lang.Atom"),
+            Type::JvmMultiFn => write!(f, "clojure.lang.MultiFn"),
+            Type::RecordFactory { fields, input } => write!(
+                f,
+                "{} [{}]",
+                if matches!(input, RecordFactoryInput::Map { .. }) {
+                    "Map record factory"
+                } else {
+                    "Record factory"
+                },
+                fields.join(" ")
+            ),
             Type::JvmArray(class) => fmt::Display::fmt(class, f),
             Type::Character => write!(f, "Character"),
             Type::Char(c) => match c {

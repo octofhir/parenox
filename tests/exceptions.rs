@@ -6,6 +6,92 @@ fn check(expression: &str, expected: &str) -> Report {
 }
 
 #[test]
+fn arithmetic_distinguishes_unary_casts_from_inlined_and_eager_evaluation() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn unary {:t/sig '[:-> (s/tuple nil? nil? #{true})]} [] [(+ nil) (* nil) (= 4 (+ 4))])
+(defn inlined {:t/sig '[:-> #{:null}]} []
+  (try (let [limit nil] (+ limit 1 (throw (ex-info "late" {}))))
+       (catch NullPointerException _ :null)
+       (catch clojure.lang.ExceptionInfo _ :late)))
+(defn class-cast {:t/sig '[:-> #{:wrong-type}]} []
+  (try (* 1 "bad" (throw (ex-info "late" {})))
+       (catch ClassCastException _ :wrong-type)
+       (catch clojure.lang.ExceptionInfo _ :late)))
+(defn eager {:t/sig '[:-> #{:operand}]} []
+  (try (apply + [nil 1 (throw (ex-info "operand" {}))])
+       (catch NullPointerException _ :null)
+       (catch clojure.lang.ExceptionInfo _ :operand)))
+(defn early-operand {:t/sig '[:-> #{:operand}]} []
+  (try (+ nil (throw (ex-info "operand" {})) 1)
+       (catch NullPointerException _ :null)
+       (catch clojure.lang.ExceptionInfo _ :operand)))
+(defn open {:t/sig '[t/any :-> number?]} [value] (+ value 1))"#;
+    let report = Session::default().check("arithmetic.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+                finding.contract.as_ref().map(|origin| origin.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "limit", Some("clojure.core/+")),
+            ("PNX2322", "\"bad\"", Some("clojure.core/*")),
+            ("PNX9004", "value", Some("clojure.core/+")),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn nil_map_bindings_keep_only_exception_paths_reached_on_the_jvm() {
+    let source = r#"(ns demo)
+(defn from-nil {:t/sig '[:-> #{false}]} []
+  (try (let [{:keys [enabled] :or {enabled false} :as input} nil] enabled)
+       (catch clojure.lang.ExceptionInfo _ :unreachable)))
+(defn default-evaluated {:t/sig '[:-> #{:default}]} []
+  (try (let [{:keys [value] :or {value (throw (ex-info "default" {}))}} nil] value)
+       (catch clojure.lang.ExceptionInfo _ :default)))
+(defn first-failure {:t/sig '[:-> #{:null}]} []
+  (try (let [{:keys [limit]} nil] (+ limit 1 (throw (ex-info "late" {}))))
+       (catch NullPointerException _ :null)
+       (catch clojure.lang.ExceptionInfo _ :unreachable)))
+(defn missing-required {:t/sig '[:-> #{:required}]} []
+  (try (let [{:keys! [required]} nil] required)
+       (catch IllegalArgumentException _ :required)
+       (catch clojure.lang.ExceptionInfo _ :unreachable)))
+(defn open {:t/sig '[t/any :-> t/any]} [input]
+  (try (let [{:keys [value]} input] value)
+       (catch clojure.lang.ExceptionInfo _ (inc "open binding"))))"#;
+    let report = Session::default().check("nil-bindings.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "limit"),
+            ("PNX2741", "required"),
+            ("PNX2322", "\"open binding\""),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn equality_and_case_check_handlers_when_jvm_dispatch_can_throw() {
     for (input, expression, reaches_handler) in [
         ("t/any", r#"(= value "tag")"#, true),

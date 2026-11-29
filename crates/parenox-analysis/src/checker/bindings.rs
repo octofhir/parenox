@@ -573,7 +573,17 @@ impl Checker<'_> {
         env: &mut Env,
         inherited: InheritedProjections,
     ) -> Option<NestedProjections<'form>> {
-        self.may_throw();
+        let nil_with_key_bindings = value.known == Type::Nil
+            && !inherited.any()
+            && pairs.iter().all(|[key, _]| {
+                key.keyword().is_some_and(|directive| {
+                    matches!(directive, ":or" | ":as")
+                        || ShorthandBinding::parse(directive).is_some()
+                })
+            });
+        if !nil_with_key_bindings {
+            self.may_throw();
+        }
         // Clojure can convert a sequence into a map while destructuring it.
         // Map and nil inputs retain the same value throughout the pattern.
         let value = if value.may_convert_for_map_binding() {
@@ -1095,7 +1105,7 @@ impl Checker<'_> {
         } else {
             None
         };
-        let field = match mode {
+        let mut field = match mode {
             Lookup::Optional(_) | Lookup::Path(_) => {
                 self.lookup(input.value, &key, default.map(|(value, _)| value), span)
             }
@@ -1115,6 +1125,16 @@ impl Checker<'_> {
                 }
             }
         };
+        if let (Some(local), Lookup::Optional(None)) = (local, mode)
+            && default.is_none()
+            && input.value.known == Type::Nil
+            && field.known == Type::Nil
+        {
+            field.notes.push(format!(
+                "Map destructuring on line {} binds {local} to Nil because the input is Nil and {key} has no default.",
+                span.start.line
+            ));
+        }
         (field, source)
     }
 }

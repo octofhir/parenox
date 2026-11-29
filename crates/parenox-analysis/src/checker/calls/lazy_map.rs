@@ -1,9 +1,11 @@
 //! Deferred callbacks for clojure.core/map.
 use super::{
-    Checker, Env, PreparedCallable, Value, call_returns,
+    CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
+    call_returns,
     sequences::{definitely_not_seqable, nonempty_sequence},
-    vectors::element_type,
+    vectors::{VectorOperation, element_type},
 };
+use crate::ContractKind;
 use crate::reader::{Form, Span};
 use crate::types::{LengthBounds, Type};
 
@@ -39,10 +41,57 @@ impl Checker<'_> {
             // Constructing the lazy sequence evaluates the operands, but does
             // not traverse them or invoke the callback.
             let enclosing = checker.throws.take();
-            let result = checker.lazy_map_items(&callable, inputs, span, scope);
+            let result = checker
+                .fixed_lazy_map(&callable, &inputs, sources, span, scope)
+                .unwrap_or_else(|| checker.lazy_map_items(&callable, inputs, span, scope));
             checker.throws = enclosing;
             result
         })
+    }
+
+    fn fixed_lazy_map(
+        &mut self,
+        callable: &PreparedCallable<'_, '_>,
+        inputs: &[(Value, Span)],
+        sources: &[Form],
+        span: Span,
+        env: &Env,
+    ) -> Option<Value> {
+        let name = match &callable.kind {
+            Callable::Builtin(name) => name.as_str(),
+            Callable::Value(value) if matches!(value.known, Type::Function(_)) => value
+                .contract
+                .as_ref()
+                .filter(|origin| origin.kind == ContractKind::Builtin)?
+                .name
+                .as_str(),
+            _ => return None,
+        };
+        // These callbacks perform no user code when given the selected
+        // arguments. Their fixed results can describe a deferred traversal.
+        if name != CORE_VECTOR && !(name == CORE_IDENTITY && inputs.len() == 1) {
+            return None;
+        }
+        let result = self.transform_fixed_vectors(
+            callable,
+            inputs,
+            sources,
+            VectorOperation::Map,
+            span,
+            env,
+        )?;
+        let Type::Tuple(items) = result.known else {
+            return Some(result);
+        };
+        let children = result
+            .literal_container
+            .as_ref()
+            .and_then(LiteralContainer::child_positions)
+            .cloned()
+            .unwrap_or_else(|| vec![None; items.len()].into());
+        let mut sequence = Value::with_notes(Type::SeqTuple(items), result.notes);
+        sequence.literal_container = Some(LiteralContainer::Positions(children));
+        Some(sequence)
     }
 
     fn lazy_map_items(

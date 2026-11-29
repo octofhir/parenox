@@ -15,6 +15,12 @@ fn cond_narrows_selected_and_remaining_paths_and_preserves_recur() {
     let missing = &report.diagnostics[0];
     assert_eq!(missing.code, "PNX2322");
     assert_eq!(missing.actual.as_deref(), Some("Nil | String"));
+    assert!(
+        missing
+            .notes
+            .iter()
+            .any(|note| note.contains("no test is truthy"))
+    );
     let branch = &report.diagnostics[1];
     assert_eq!(branch.code, "PNX2322");
     assert_eq!(branch.actual.as_deref(), Some("String"));
@@ -22,6 +28,47 @@ fn cond_narrows_selected_and_remaining_paths_and_preserves_recur() {
         &bad[branch.span.start.offset..branch.span.end.offset],
         "input"
     );
+}
+
+#[test]
+fn invoking_a_cond_result_explains_the_nil_fallthrough_at_the_call_site() {
+    let source = r#"(ns picker)
+(defn left {:t/sig '[number? :-> number?]} [n] n)
+(defn right {:t/sig '[number? :-> number?]} [n] n)
+(defn select {:t/sig '[#{:left :right :unknown} :-> number?]} [side]
+  (let [callback (cond (= :left side) left (= :right side) right)]
+    (callback 42)))
+(defn opaque [candidate] (let [callback (cond true candidate)] (callback 42)))"#;
+    let mut session = Session::default().with_unannotated_bodies(true);
+    let report = session.check("cond.clj", source);
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .collect();
+    let [error] = errors.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.expected.as_deref(), Some("Callable"));
+    assert_eq!(error.actual.as_deref(), Some("Nil"));
+    let span = error.span;
+    assert_eq!(&source[span.start.offset..span.end.offset], "callback");
+    assert_eq!(
+        error.notes,
+        ["The cond returns Nil when no test is truthy."]
+    );
+
+    let fixed = source.replace("(= :right side) right)", ":else right)");
+    let report = session.check("cond.clj", &fixed);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|finding| finding.severity != "error"),
+        "{report:#?}"
+    );
+    assert!(!report.complete, "{report:#?}");
 }
 
 #[test]

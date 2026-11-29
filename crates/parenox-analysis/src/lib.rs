@@ -74,6 +74,8 @@ pub enum ContractKind {
     ExternLiteral,
     Builtin,
     MacroScope,
+    RecordFactory,
+    Inferred,
 }
 
 impl ContractOrigin {

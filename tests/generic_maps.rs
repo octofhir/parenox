@@ -1096,7 +1096,7 @@ fn nested_parameters_and_extra_record_fields_are_rejected() {
     for signature in [
         "(t/all [a] [a :-> (s/map-of (s/coll-of a :kind vector?) string?)])",
         "(t/all [a] [a :-> (s/map-of a (s/coll-of a :kind vector?))])",
-        "(t/all [a] [a :-> {:nested {:row a}}])",
+        "(t/all [a] [a :-> {:nested (t/map {:opt {:row a}})}])",
         "(t/all [a] [(t/map {:opt {:value a}}) :-> a])",
         "(t/all [a] [(t/map {:opt {:run (s/fspec :args (s/cat) :ret a)}}) :-> a])",
         "(t/all [a] [(s/nilable (s/fspec :args (s/cat) :ret a)) :-> a])",

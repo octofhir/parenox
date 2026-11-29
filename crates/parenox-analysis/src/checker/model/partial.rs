@@ -27,11 +27,18 @@ const STRING_OPERATORS: &[&str] = &[
 ];
 const INDEX_OPERATORS: &[&str] = &["nth", "subvec"];
 const CORE_METHOD_OPERATORS: &[&str] = &[
+    "key",
+    "keyword",
+    "name",
+    "namespace",
+    "val",
     "subs",
+    "symbol",
     "parse-long",
     "parse-double",
     "parse-boolean",
     "parse-uuid",
+    "reset!",
 ];
 
 impl Declarations {
@@ -76,6 +83,7 @@ impl Declarations {
                 .extend(checker.diagnostics.into_iter().filter(|diagnostic| {
                     matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
                         || (method && diagnostic.code == "PNX2554")
+                        || retained_body_coverage(diagnostic)
                 }));
             if method && let Kind::List(items) = &form.without_metadata().kind {
                 first_method.get_or_insert(items[0].span);
@@ -168,30 +176,31 @@ impl Declarations {
                 checker.untyped_clause(clause, &env);
             }
             diagnostics.extend(checker.diagnostics.into_iter().filter(|diagnostic| {
-                diagnostic.contract.as_ref().is_some_and(|origin| {
-                    if method {
-                        let Some((namespace, local)) = origin.name.split_once('/') else {
-                            return false;
-                        };
-                        return origin.kind == ContractKind::Builtin
-                            && ((matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
-                                && method_operator(namespace, local))
-                                || (diagnostic.code == "PNX2801"
-                                    && namespace == "clojure.core"
-                                    && INDEX_OPERATORS.contains(&local)));
-                    }
-                    (matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
-                        && partial_string_operator(&origin.name))
-                        || (diagnostic.code == "PNX2801"
-                            && origin.kind == ContractKind::Builtin
-                            && origin
-                                .name
-                                .strip_prefix("clojure.core/")
-                                .is_some_and(|name| INDEX_OPERATORS.contains(&name)))
-                        || (diagnostic.code == "PNX2322"
-                            && origin.kind == ContractKind::Extern
-                            && model.partial_extern_available(globals, origin, false))
-                })
+                retained_body_coverage(diagnostic)
+                    || diagnostic.contract.as_ref().is_some_and(|origin| {
+                        if method {
+                            let Some((namespace, local)) = origin.name.split_once('/') else {
+                                return false;
+                            };
+                            return origin.kind == ContractKind::Builtin
+                                && ((matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
+                                    && method_operator(namespace, local))
+                                    || (diagnostic.code == "PNX2801"
+                                        && namespace == "clojure.core"
+                                        && INDEX_OPERATORS.contains(&local)));
+                        }
+                        (matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
+                            && partial_builtin_operator(&origin.name))
+                            || (diagnostic.code == "PNX2801"
+                                && origin.kind == ContractKind::Builtin
+                                && origin
+                                    .name
+                                    .strip_prefix("clojure.core/")
+                                    .is_some_and(|name| INDEX_OPERATORS.contains(&name)))
+                            || (diagnostic.code == "PNX2322"
+                                && origin.kind == ContractKind::Extern
+                                && model.partial_extern_available(globals, origin, false))
+                    })
             }));
         }
         diagnostics
@@ -260,7 +269,7 @@ impl Model {
                     && (namespace != "clojure.string" || self.names.loads_library(namespace)))
                     || (namespace == "clojure.core" && INDEX_OPERATORS.contains(&local))
             } else {
-                partial_string_operator_parts(namespace, local)
+                partial_builtin_operator_parts(namespace, local)
                     || (namespace == "clojure.core" && INDEX_OPERATORS.contains(&local))
                     // Bare member names can occur in an explicit dot form.
                     || is_modeled_string_member(name.strip_prefix('.').unwrap_or(name))
@@ -367,14 +376,14 @@ impl Checker<'_> {
         {
             return false;
         }
-        let modeled = partial_string_operator_parts(namespace, local)
+        let modeled = partial_builtin_operator_parts(namespace, local)
             || (namespace == "clojure.core"
                 && ((self.model.can_use_standard_core(name, self.globals)
                     && (INDEX_OPERATORS.contains(&local)
                         || (self.partial_method_body && CORE_METHOD_OPERATORS.contains(&local))
                         || matches!(
                             local,
-                            "mapv" | "count" | "first" | "inc" | "dec" | "min" | "max"
+                            "mapv" | "count" | "first" | "inc" | "dec" | "min" | "max" | "atom"
                         )))
                     || matches!(
                         local,
@@ -418,6 +427,25 @@ impl Checker<'_> {
     }
 }
 
+fn retained_body_coverage(diagnostic: &Diagnostic) -> bool {
+    diagnostic.code == "PNX9001"
+        && diagnostic.contract.as_ref().is_some_and(|origin| {
+            origin.kind == ContractKind::RecordFactory
+                || (origin.kind == ContractKind::Builtin
+                    && matches!(
+                        origin.name.as_str(),
+                        "clojure.core/name"
+                            | "clojure.core/namespace"
+                            | "clojure.core/symbol"
+                            | "clojure.core/key"
+                            | "clojure.core/val"
+                            | "clojure.core/reduce-kv"
+                            | "clojure.core/reset!"
+                            | "clojure.core/conj"
+                    ))
+        })
+}
+
 fn method_operator(namespace: &str, local: &str) -> bool {
     match namespace {
         "clojure.core" => CORE_METHOD_OPERATORS.contains(&local),
@@ -426,14 +454,17 @@ fn method_operator(namespace: &str, local: &str) -> bool {
     }
 }
 
-fn partial_string_operator(name: &str) -> bool {
+fn partial_builtin_operator(name: &str) -> bool {
     name.split_once('/')
-        .is_some_and(|(namespace, local)| partial_string_operator_parts(namespace, local))
+        .is_some_and(|(namespace, local)| partial_builtin_operator_parts(namespace, local))
 }
 
-fn partial_string_operator_parts(namespace: &str, local: &str) -> bool {
+fn partial_builtin_operator_parts(namespace: &str, local: &str) -> bool {
     match namespace {
-        "clojure.core" => local == "subs",
+        "clojure.core" => matches!(
+            local,
+            "key" | "keyword" | "name" | "namespace" | "val" | "subs" | "reset!" | "symbol"
+        ),
         "clojure.string" => STRING_OPERATORS.contains(&local),
         "java.lang.String" => is_modeled_string_member(local),
         _ => false,

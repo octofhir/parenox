@@ -66,6 +66,14 @@ struct TypeDeclaration {
     has_map_factory: bool,
 }
 
+pub(super) struct TypeFactory<'a> {
+    pub name: String,
+    pub span: Span,
+    pub arity: Arity,
+    pub record_fields: Option<&'a [Form]>,
+    pub by_key: bool,
+}
+
 struct ScopedFunction {
     enclosing: usize,
     definition: usize,
@@ -428,7 +436,12 @@ impl Declarations {
             && self.is_unshadowed_core_operator(forms, head, "defmulti")
     }
 
-    fn is_unshadowed_core_operator(&self, forms: &[Form], head: &Form, name: &str) -> bool {
+    pub(super) fn is_unshadowed_core_operator(
+        &self,
+        forms: &[Form],
+        head: &Form,
+        name: &str,
+    ) -> bool {
         head.symbol().is_some_and(|operator| {
             self.names.resolve_parts(operator) == ("clojure.core", name)
                 && (operator.contains('/')
@@ -697,15 +710,35 @@ impl Declarations {
     pub(super) fn type_factories<'a>(
         &'a self,
         forms: &'a [Form],
-    ) -> impl Iterator<Item = (String, Span, Arity)> {
+    ) -> impl Iterator<Item = TypeFactory<'a>> {
         self.type_declarations(forms)
             .flat_map(|(kind, name, fields)| {
                 let symbol = name.symbol().unwrap();
                 let span = name.without_metadata().span;
-                let positional = (format!("->{symbol}"), span, Arity::Fixed(fields));
-                let mapped = kind
-                    .has_map_factory
-                    .then(|| (format!("map->{symbol}"), span, Arity::Fixed(1)));
+                let record_fields = match &forms[kind.form].kind {
+                    Kind::List(items)
+                        if kind.has_map_factory
+                            && items.len() == 3
+                            && self.is_unshadowed_core_operator(forms, &items[0], "defrecord") =>
+                    {
+                        items[2].vector()
+                    }
+                    _ => None,
+                };
+                let positional = TypeFactory {
+                    name: format!("->{symbol}"),
+                    span,
+                    arity: Arity::Fixed(fields),
+                    record_fields,
+                    by_key: false,
+                };
+                let mapped = kind.has_map_factory.then(|| TypeFactory {
+                    name: format!("map->{symbol}"),
+                    span,
+                    arity: Arity::Fixed(1),
+                    record_fields,
+                    by_key: true,
+                });
                 std::iter::once(positional).chain(mapped)
             })
     }
@@ -797,7 +830,7 @@ impl Declarations {
         standard_core: bool,
         mut public_macro: impl FnMut(&str, &str) -> bool,
         mut public_call: impl FnMut(&str, &str, usize) -> ProjectCall,
-        mut check_typed_call: impl FnMut(&Form, &str) -> Option<Vec<Diagnostic>>,
+        mut check_typed_call: impl FnMut(&Form, &str, bool) -> Option<Vec<Diagnostic>>,
     ) -> BTreeMap<usize, Vec<Diagnostic>> {
         self.unmodeled_calls
             .iter()
@@ -818,6 +851,9 @@ impl Declarations {
                 };
                 let span = items[0].without_metadata().span;
                 if known_macro {
+                    if let Some(diagnostics) = check_typed_call(form, op, true) {
+                        return Some((offset, diagnostics));
+                    }
                     return Some((
                         offset,
                         vec![Diagnostic::analysis_gap(
@@ -840,14 +876,13 @@ impl Declarations {
                         .source_var(forms, name, false)
                         .is_some_and(|target| target.end.offset < offset))
                 .then(|| self.source_function_call(forms, name, actual, false));
-                if (!local || matches!(local_call, Some(ProjectCall::Function { .. })))
-                    && let Some(mut diagnostics) = check_typed_call(form, op)
+                let known_builtin = standard_core
+                    && ["prefer-method", "add-watch", "ns-unmap", "reset!"].iter().any(|name| {
+                        self.is_unshadowed_core_operator(forms, &items[0], name)
+                    });
+                if (!local || known_builtin || matches!(local_call, Some(ProjectCall::Function { .. })))
+                    && let Some(diagnostics) = check_typed_call(form, op, false)
                 {
-                    diagnostics.push(Diagnostic::analysis_gap(
-                        "PNX9001",
-                        span,
-                        format!("Load-time effects of top-level call to {op} are unchecked"),
-                    ));
                     return Some((offset, diagnostics));
                 }
                 let call = if local {
@@ -1306,6 +1341,20 @@ impl Declarations {
                 .unchecked_dispatches
                 .as_ref()
                 .is_some_and(|dispatches| dispatches.first_tag.is_some())
+    }
+
+    pub(crate) fn has_stable_arity_surface(&self, forms: &[Form]) -> bool {
+        self.has_known_var_surface(forms)
+            && !self.has_unmodeled_var_exports()
+            && !self.has_opaque_var_metadata(forms)
+            && self.literal_vars.iter().all(|&index| {
+                let Kind::List(items) = &forms[index].without_metadata().kind else {
+                    return false;
+                };
+                super::vars::def_initializer(&items[2..]).is_none_or(|form| {
+                    super::vars::literal(form) && !crate::checker::has_evaluated_metadata(form)
+                })
+            })
     }
 
     pub(super) fn has_opaque_var_metadata(&self, forms: &[Form]) -> bool {

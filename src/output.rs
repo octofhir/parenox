@@ -29,6 +29,8 @@ fn contract_source(origin: &ContractOrigin) -> String {
         ContractKind::ExternLiteral => "extern literal value",
         ContractKind::Builtin => "built-in rule",
         ContractKind::MacroScope => "macro scope declaration",
+        ContractKind::RecordFactory => "defrecord",
+        ContractKind::Inferred => "inferred from the function body",
     };
     match &origin.path {
         Some(path) => format!("{kind} in {path}"),

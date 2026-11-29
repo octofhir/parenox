@@ -1,7 +1,31 @@
 //! Annotated signatures and function declarations.
 use std::collections::BTreeMap;
 
-pub(super) fn function_parts(tail: &[Form]) -> (&[Form], impl Iterator<Item = &[Form; 2]> + Clone) {
+fn record_factory_fields(fields: &[Form]) -> Option<Vec<String>> {
+    if fields.len() > crate::checker::function_forms::MAX_FIXED_PARAMETERS {
+        return None;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    fields
+        .iter()
+        .map(|field| {
+            let Kind::Symbol(name) = &field.kind else {
+                return None;
+            };
+            (!name.contains(['/', '.'])
+                && !matches!(
+                    name.as_str(),
+                    "&" | "__meta" | "__extmap" | "__hash" | "__hasheq"
+                )
+                && names.insert(name))
+            .then(|| format!(":{name}"))
+        })
+        .collect()
+}
+
+pub(in crate::checker) fn function_parts(
+    tail: &[Form],
+) -> (&[Form], impl Iterator<Item = &[Form; 2]> + Clone) {
     let (arms, maps) = function_parts_with_attributes(tail);
     (arms, attributes(maps))
 }
@@ -35,13 +59,17 @@ fn attributes(maps: [Option<&Form>; 2]) -> impl Iterator<Item = &[Form; 2]> + Cl
 }
 use std::sync::Arc;
 
-use super::{Contract, Function, Globals, Model, Signature, type_forms::read_type_with_parameters};
+use super::{
+    Contract, Declarations, Function, Globals, Model, Signature,
+    type_forms::read_type_with_parameters,
+};
 use crate::checker::function_forms::{
     Clause, ClauseMode, function_clause, function_clauses, split_rest,
 };
 use crate::reader::{Form, Kind, Span};
 use crate::types::{
-    Arity, ExtraFields, MAX_CALLBACK_MAP_DEPTH, MAX_TYPE_PARAMETERS, Parameter, Parameters, Type,
+    Arity, ExtraFields, MAX_CALLBACK_MAP_DEPTH, MAX_TYPE_PARAMETERS, Parameter, Parameters,
+    RecordFactoryInput, Type,
 };
 use crate::{ContractKind, ContractOrigin};
 
@@ -60,6 +88,35 @@ fn callback_map_argument(ty: &Type, callback_slot: &impl Fn(&Type) -> bool, dept
 }
 
 impl Model {
+    pub(crate) fn has_record_factory_origin(&self, origin: &crate::ContractOrigin) -> bool {
+        self.literals
+            .get(&origin.name)
+            .is_some_and(|literal| literal.contract.as_deref() == Some(origin))
+    }
+
+    pub(in crate::checker) fn local_record_factory(
+        &self,
+        class: &str,
+        offset: usize,
+    ) -> Option<&super::vars::LiteralVar> {
+        let defined = self.record_classes.get(class)?;
+        if *defined >= offset
+            || self.known_java_class(class)
+            || self.names.refers.contains_key(class)
+        {
+            return None;
+        }
+        let symbol = format!("{}/{class}", self.namespace());
+        if self.literals.contains_key(&symbol)
+            || self.functions.contains_key(&symbol)
+            || self.unchecked_functions.contains_key(&symbol)
+        {
+            return None;
+        }
+        self.literals
+            .get(&format!("{}/->{class}", self.namespace()))
+    }
+
     pub(crate) fn source_contract_span(&self, origin: &ContractOrigin) -> Option<Span> {
         let function = self.functions.get(&origin.name)?;
         if function.contract.as_ref()?.origin.as_ref() != origin {
@@ -88,7 +145,11 @@ impl Model {
 
     pub(super) fn read_function<'a>(
         &mut self,
-        (definition, forms): (super::declarations::FunctionSource, &'a [Form]),
+        (definition, declarations, forms): (
+            super::declarations::FunctionSource,
+            &Declarations,
+            &'a [Form],
+        ),
         source: &str,
         globals: &Globals,
         fdefs: &mut BTreeMap<String, &[Form]>,
@@ -107,6 +168,7 @@ impl Model {
         let Some(name) = self.definition_name(symbol, xs[1].span, "defn") else {
             return;
         };
+        let source_arities_known = source_arities_known && !self.root_writes.contains(symbol);
         let fdef = fdefs.remove(&name);
         if self.literals.contains_key(&name) {
             self.error("PNX2790", xs[1].span, format!("Duplicate var {name}"));
@@ -174,7 +236,42 @@ impl Model {
                 return;
             }
         };
-        if inferred && (!private || clauses.len() > 1) {
+        let data_body_eligible = inferred
+            && source_arities_known
+            && !opaque_callable()
+            && metadata(":tag").is_none()
+            && matches!(form.kind, Kind::List(_))
+            && matches!(xs[0].kind, Kind::Symbol(_))
+            && self.inert_function_metadata(&xs[1], attr_maps)
+            && arms
+                .first()
+                .is_some_and(|arm| matches!(arm.kind, Kind::Vector(_) | Kind::List(_)))
+            && clauses.values().all(|clause| {
+                clause.conditions.pre.is_empty()
+                    && clause.conditions.post.is_none()
+                    && matches!(clause.parameter_vector.kind, Kind::Vector(_))
+            });
+        let inferred_signature = if data_body_eligible && !private && clauses.len() == 1 {
+            clauses
+                .iter()
+                .find(|(arity, _)| matches!(arity, Arity::Fixed(_)))
+                .and_then(|(_, clause)| {
+                    self.infer_data_signature(declarations, &name, clause, source, globals)
+                })
+                .filter(|_| {
+                    let has_extern = globals.extern_declaration(&name).is_some();
+                    self.literal_function_externs
+                        .insert(name.clone(), has_extern);
+                    !has_extern
+                })
+        } else {
+            None
+        };
+        let (inferred_signature, inferred_return) = inferred_signature
+            .map_or((None, None), |(signature, result)| {
+                (Some(signature), Some(result))
+            });
+        if inferred && inferred_signature.is_none() && (!private || clauses.len() > 1) {
             let message = if private {
                 format!("Multi-arity private function {name} needs a :t/sig annotation")
             } else {
@@ -190,22 +287,6 @@ impl Model {
             self.error("PNX9002", span, message);
             return;
         }
-        let data_body_eligible = inferred
-            && private
-            && source_arities_known
-            && !opaque_callable()
-            && metadata(":tag").is_none()
-            && matches!(form.kind, Kind::List(_))
-            && matches!(xs[0].kind, Kind::Symbol(_))
-            && self.inert_function_metadata(&xs[1], attr_maps)
-            && arms
-                .first()
-                .is_some_and(|arm| matches!(arm.kind, Kind::Vector(_) | Kind::List(_)))
-            && clauses.values().all(|clause| {
-                clause.conditions.pre.is_empty()
-                    && clause.conditions.post.is_none()
-                    && matches!(clause.parameter_vector.kind, Kind::Vector(_))
-            });
         let arities: BTreeMap<_, _> = clauses
             .into_iter()
             .map(|(arity, clause)| (arity, clause.span))
@@ -219,7 +300,13 @@ impl Model {
             };
             Some((signatures, signature.span, ContractKind::TSig))
         } else {
-            None
+            inferred_signature.map(|signature| {
+                (
+                    vec![signature],
+                    xs[1].without_metadata().span,
+                    ContractKind::Inferred,
+                )
+            })
         };
         let spec_signature = if let Some(fdef) = fdef {
             let Some(spec_signatures) = self.parse_fdef(fdef, source, globals) else {
@@ -259,10 +346,9 @@ impl Model {
                     );
                     return;
                 }
-                (
-                    Some(Contract::new(signatures, &name, kind, &self.path)),
-                    Some(signature_span),
-                )
+                let mut contract = Contract::new(signatures, &name, kind, &self.path);
+                contract.inferred_return = inferred_return;
+                (Some(contract), Some(signature_span))
             } else {
                 (None, None)
             };
@@ -272,7 +358,7 @@ impl Model {
             arities,
             contract,
             contract_span,
-            data_body_eligible,
+            data_body_eligible: private && data_body_eligible,
             ordinary_dotted: super::bare_dotted_name(symbol) && !opaque_callable(),
             span,
             source: definition,
@@ -328,17 +414,60 @@ impl Model {
         }
     }
 
-    pub(super) fn read_factory(&mut self, symbol: &str, span: Span, arity: Option<Arity>) {
-        if let Some(name) = self.definition_name(symbol, span, "factory") {
-            self.remember_unchecked_function(
-                name,
-                symbol,
-                super::UncheckedFunction {
-                    arities: arity.map(|arity| Arc::<[Arity]>::from([arity])),
-                    private: false,
+    pub(super) fn read_factory(
+        &mut self,
+        factory: super::declarations::TypeFactory<'_>,
+        stable: bool,
+        globals: &Globals,
+    ) {
+        let symbol = &factory.name;
+        let Some(name) = self.definition_name(symbol, factory.span, "factory") else {
+            return;
+        };
+        let stable = stable && !self.root_writes.contains(symbol);
+        if stable
+            && !self.functions.contains_key(&name)
+            && !self.literals.contains_key(&name)
+            && !self.unchecked_functions.contains_key(&name)
+            && let Some(fields) = factory.record_fields.and_then(record_factory_fields)
+        {
+            if !factory.by_key
+                && let Some(class) = symbol.strip_prefix("->")
+            {
+                self.record_classes
+                    .insert(class.into(), factory.span.start.offset);
+            }
+            let literal = super::vars::LiteralVar {
+                ty: Type::RecordFactory {
+                    fields: fields.into(),
+                    input: if factory.by_key {
+                        let written =
+                            globals.track_core_call_writes("into", &mut self.data_core_writes);
+                        RecordFactoryInput::Map {
+                            stock_conversion: !written,
+                        }
+                    } else {
+                        RecordFactoryInput::Positional
+                    },
                 },
-            );
+                contract: Some(Arc::new(crate::ContractOrigin {
+                    name: name.clone(),
+                    kind: ContractKind::RecordFactory,
+                    path: Some(self.path.clone()),
+                })),
+                ..super::vars::LiteralVar::unknown(false)
+            };
+            self.insert_literal(symbol, name, literal, factory.span);
+            return;
         }
+        self.remember_unchecked_function(
+            name,
+            symbol,
+            super::UncheckedFunction {
+                arities: stable.then(|| Arc::<[Arity]>::from([factory.arity])),
+                private: false,
+            },
+        );
     }
 
     fn remember_unchecked_function(
@@ -459,7 +588,7 @@ impl Model {
             self.error(
                 "PNX9001",
                 binders.span,
-                "t/all supports up to two input parameters and one optional callback result parameter",
+                "t/all supports up to three type parameters, of which at most one can come from a callback result",
             );
             return None;
         };
@@ -502,20 +631,21 @@ impl Model {
                     && result_slot(&callback.ret)
             })
         };
-        if !result_slot(&signature.ret)
+        let structural_result = parameters
+            .iter()
+            .any(|parameter| signature.ret.has_structural_result_parameter(parameter));
+        if (!result_slot(&signature.ret) && !structural_result)
             || !signature.args.iter().all(|ty| {
                 value_slot(ty) || callback_slot(ty) || callback_map_argument(ty, &callback_slot, 0)
             })
         {
             self.error("PNX9001", span,
-                "A type parameter can appear directly, as a vector element, a dictionary key or value, a required map field, in a supported callback position, or in a nullable result");
+                "A type parameter can appear directly, as a vector element, a dictionary key or value, a required map field, in a supported callback position, a nullable result, or inside required map fields and fixed tuple positions of a result");
             return None;
         }
-        let mut inputs = 0;
         let mut output = None;
         for (index, parameter) in parameters.iter().enumerate() {
             if signature.input_witness(parameter).is_some() {
-                inputs += 1;
                 continue;
             }
             if output.is_some()
@@ -538,14 +668,6 @@ impl Model {
                 return None;
             }
             output = Some(index);
-        }
-        if inputs > 2 {
-            self.error(
-                "PNX9001",
-                span,
-                "t/all supports up to two parameters witnessed by ordinary arguments",
-            );
-            return None;
         }
         Arc::make_mut(signature.parameters.as_mut().unwrap()).output = output;
         Some(signature)

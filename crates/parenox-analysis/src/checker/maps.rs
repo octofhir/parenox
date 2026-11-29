@@ -8,6 +8,7 @@ mod paths;
 mod projection;
 mod transform;
 mod zip;
+pub(in crate::checker) use merge::copy_map_fields;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -140,6 +141,7 @@ pub(super) fn map_predicate(input: &Type) -> Type {
             ..
         }) => Type::Bool(false),
         Type::Union(parts) => Type::union(parts.iter().map(map_predicate)),
+        Type::BoundedCollection(collection, _) => map_predicate(collection),
         Type::Parameter(parameter) => parameter
             .upper
             .as_ref()
@@ -154,6 +156,9 @@ fn scalar_without_lookup(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Nil
+            | Type::JvmClass
+            | Type::JvmAtom
+            | Type::Uuid
             | Type::Bool(_)
             | Type::Boolean
             | Type::Char(_)
@@ -369,6 +374,7 @@ impl Checker<'_> {
             result.notes.push("A checked lookup requires the key to exist; an explicitly present Nil remains Nil.".into());
         }
         if result.known == Type::Never && value.known != Type::Never {
+            self.illegal_argument();
             let mut diagnostic = Diagnostic::new(
                 "PNX2741",
                 span,
@@ -469,11 +475,11 @@ impl Checker<'_> {
             }
             ty if ty.is_vector() || matches!(ty, Type::String | Type::Str(_)) => default_type(),
             Type::Never => Type::Never,
-            Type::Any => {
+            Type::Unknown | Type::Parameter(_) => Type::Unknown,
+            ty if ty.is_opaque_value() => {
                 self.may_throw();
                 Type::Any
             }
-            Type::Unknown | Type::Parameter(_) => Type::Unknown,
             Type::Number => {
                 self.unchecked_form(
                     span,
@@ -693,7 +699,7 @@ impl Checker<'_> {
             _ => {}
         }
         match ty {
-            Type::Any | Type::Unknown => {
+            ty if ty.is_opaque_value() => {
                 self.may_throw();
                 Type::Unknown
             }
@@ -767,28 +773,49 @@ impl Checker<'_> {
     }
 
     pub(super) fn assoc(&mut self, xs: &[Form], span: Span, env: &Env) -> Value {
-        if xs.len() < 4 || !xs.len().is_multiple_of(2) {
+        let args: Vec<_> = self.eval_args(&xs[1..], env, true).collect();
+        let vector_writes = xs[0]
+            .symbol()
+            .is_some_and(|name| self.model.can_use_standard_core(name, self.globals));
+        self.assoc_arguments(&args, span, vector_writes)
+    }
+
+    pub(super) fn assoc_arguments(
+        &mut self,
+        args: &[(Value, Span)],
+        span: Span,
+        vector_writes: bool,
+    ) -> Value {
+        if !call_returns(args) {
+            return Value::new(Type::Never);
+        }
+        if args.len() < 3 || args.len().is_multiple_of(2) {
             self.error(
                 "PNX2554",
                 span,
                 "assoc requires a target and key/value pairs",
             );
-            return Value::new(Type::Unknown);
-        }
-        let args: Vec<_> = self.eval_args(&xs[1..], env, true).collect();
-        if !call_returns(&args) {
+            if args.len() < 3 {
+                self.arity_error();
+            } else {
+                self.may_throw();
+            }
             return Value::new(Type::Never);
         }
         let pairs = args[1..].as_chunks::<2>().0;
         if args[0].0.known.is_vector()
             && !matches!(args[0].0.known, Type::MapEntry(_))
-            && xs[0]
-                .symbol()
-                .is_some_and(|name| self.model.can_use_standard_core(name, self.globals))
+            && vector_writes
         {
             return self.assoc_vector(&args[0], pairs);
         }
         let target = &args[0].0;
+        if target.known.is_opaque_value() {
+            return self.unchecked_form(
+                args[0].1,
+                "Cannot prove the target supports associative writes",
+            );
+        }
         let ordinary = target.known == Type::Nil || target.is_literal_map();
         let mut literal_children = match &target.literal_container {
             Some(LiteralContainer::Map(children)) => children.clone(),
@@ -823,7 +850,7 @@ impl Checker<'_> {
         };
         let mut results = Vec::new();
         for part in parts {
-            let mut map = match self.assoc_map(part, xs[1].span, "assoc") {
+            let mut map = match self.assoc_map(part, args[0].1, "assoc") {
                 Ok(map) => map,
                 Err(ty) => {
                     results.push(ty);

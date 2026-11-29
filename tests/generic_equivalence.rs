@@ -99,6 +99,41 @@ fn extern_binder_rename_is_not_a_type_change_but_moving_a_parameter_is() {
 }
 
 #[test]
+fn nested_result_binder_names_can_change_without_changing_positions() {
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [vendor :as v]))
+(defn label {:t/sig '[:-> string?]} [] (nth (:values (v/wrap "text" 42 false)) 0))"#,
+    };
+    let externs = Source {
+        path: "externs.edn",
+        source: "{vendor/wrap (t/all [a b c] [a b c :-> {:values (clojure.spec.alpha/tuple a b c)}])}",
+    };
+    let mut session = Session::default();
+    assert!(session.check_project(&[app], Some(externs)).ok);
+
+    let renamed = Source {
+        source: "{vendor/wrap (t/all [left middle right] [left middle right :-> {:values (clojure.spec.alpha/tuple left middle right)}])}",
+        ..externs
+    };
+    let report = session.check_project(&[app], Some(renamed));
+    assert!(report.ok && report.complete, "{report:#?}");
+    assert_eq!(report.files[0].stats.reused_functions, 1);
+
+    let swapped = Source {
+        source: "{vendor/wrap (t/all [left middle right] [left middle right :-> {:values (clojure.spec.alpha/tuple right middle left)}])}",
+        ..externs
+    };
+    let report = session.check_project(&[app], Some(swapped));
+    assert_eq!(report.files[0].stats.checked_functions, 1);
+    let [finding] = report.files[0].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("false"));
+}
+
+#[test]
 fn a_generic_callback_with_an_incompatible_bound_is_rejected() {
     let report = Session::default().check(
         "callbacks.clj",

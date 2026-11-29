@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::{
-    Contract, DeclaredValue, Function, Globals, LiteralVar, Model, Names, SpecConversion,
-    SpecProvider, UncheckedFunction,
+    COLLECTION_HELPER_USERS, Contract, DeclaredValue, Function, Globals, LiteralVar, Model, Names,
+    SpecConversion, SpecProvider, UncheckedFunction,
     declarations::symbols_match,
     externs::{ExternalDeclaration, ExternalDeclarations},
 };
@@ -190,6 +190,7 @@ pub(super) struct LocalInterface {
     dependencies: Vec<String>,
     specs: Arc<BTreeMap<String, Type>>,
     literals: BTreeMap<String, LiteralVar>,
+    record_classes: BTreeSet<String>,
     functions: BTreeMap<String, LocalFunction>,
     unchecked_functions: BTreeMap<String, UncheckedFunction>,
 }
@@ -205,6 +206,8 @@ pub(crate) struct InterfaceKey {
     local: Arc<LocalInterface>,
     dependencies: Vec<Dependency>,
     core_in_project: bool,
+    modeled_root_writes: BTreeSet<(String, String)>,
+    collection_helper_writes: [Option<&'static str>; COLLECTION_HELPER_USERS.len()],
     unavailable_all_refers: bool,
     has_declaration_findings: bool,
     specs: Arc<BTreeMap<String, Type>>,
@@ -254,6 +257,7 @@ pub(crate) struct InterfaceChanges<'a> {
     same_declaration_findings: bool,
     local: Option<(&'a LocalInterface, &'a LocalInterface)>,
     namespaces: BTreeMap<&'a str, (&'a Dependency, &'a Dependency)>,
+    root_writes: BTreeSet<(&'a str, &'a str)>,
 }
 
 impl InterfaceKey {
@@ -286,6 +290,18 @@ impl InterfaceKey {
                 == before.has_declaration_findings,
             local: (compatible_scope && !same_local).then_some((&self.local, &before.local)),
             namespaces,
+            root_writes: self
+                .modeled_root_writes
+                .symmetric_difference(&before.modeled_root_writes)
+                .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+                .chain(COLLECTION_HELPER_USERS.into_iter().enumerate().filter_map(
+                    |(index, name)| {
+                        (self.collection_helper_writes[index]
+                            != before.collection_helper_writes[index])
+                            .then_some(("clojure.core", name))
+                    },
+                ))
+                .collect(),
         }
     }
 }
@@ -296,6 +312,7 @@ impl InterfaceChanges<'_> {
             && self.same_declaration_findings
             && self.local.is_none()
             && self.namespaces.is_empty()
+            && self.root_writes.is_empty()
     }
 
     pub fn allows_reuse(&self, model: &Model, function: &Function, result: &FunctionCheck) -> bool {
@@ -315,7 +332,8 @@ impl InterfaceChanges<'_> {
         let names = &model.names;
         let mut unchanged = |name: &str| {
             let (namespace, local) = names.resolve_parts(name);
-            self.identical_var(namespace, local, allow_binder_renames)
+            self.identical_record_class(name)
+                && self.identical_var(namespace, local, allow_binder_renames)
                 && ((name.contains('/') && name != "/")
                     || names.refers.contains_key(name)
                     || namespace == names.namespace
@@ -341,7 +359,22 @@ impl InterfaceChanges<'_> {
             })
     }
 
+    fn identical_record_class(&self, name: &str) -> bool {
+        let Some((current, before)) = self.local else {
+            return true;
+        };
+        let class = name.strip_suffix('.').unwrap_or(name);
+        if !current.record_classes.contains(class) && !before.record_classes.contains(class) {
+            return true;
+        }
+        let factory = format!("{}/->{class}", current.names.namespace);
+        current.literals.get(&factory) == before.literals.get(&factory)
+    }
+
     fn identical_var(&self, namespace: &str, local: &str, allow_binder_renames: bool) -> bool {
+        if self.root_writes.contains(&(namespace, local)) {
+            return false;
+        }
         let external = self.namespaces.get(namespace);
         let local_vars = self
             .local
@@ -477,6 +510,7 @@ impl Model {
             dependencies,
             specs,
             literals: self.literals.clone(),
+            record_classes: self.record_classes.keys().cloned().collect(),
             functions,
             unchecked_functions: self.unchecked_functions.clone(),
         });
@@ -516,6 +550,18 @@ impl Model {
             local: self.local_interface.clone(),
             dependencies,
             core_in_project: globals.project_namespaces.contains("clojure.core"),
+            modeled_root_writes: globals
+                .root_writes
+                .iter()
+                .flat_map(|(namespace, names)| {
+                    names
+                        .iter()
+                        .filter(|name| super::modeled_runtime_var(namespace, name))
+                        .map(|name| (namespace.clone(), name.clone()))
+                })
+                .collect(),
+            collection_helper_writes: COLLECTION_HELPER_USERS
+                .map(|name| globals.changed_collection_helper(name)),
             unavailable_all_refers: self.unavailable_all_refers,
             has_declaration_findings,
             specs: globals.specs.clone(),

@@ -85,7 +85,10 @@ fn editor_help_uses_a_literal_dispatcher_for_a_resolved_multimethod() {
         );
     }
     assert_eq!(result(5), &Value::Null);
-    assert_eq!(result(6), &Value::Null);
+    assert_eq!(
+        result(6)["signatures"][0]["label"],
+        "(clojure.core/identity [:shadow]) -> :shadow"
+    );
     let docs = |id| result(id)["contents"]["value"].as_str().unwrap();
     for (id, binding) in [(9, "value"), (12, "item"), (13, "value")] {
         let docs = docs(id);

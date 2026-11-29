@@ -1,6 +1,75 @@
 use parenox::Session;
 
 #[test]
+fn entry_access_distinguishes_known_entries_rejected_values_and_opaque_inputs() {
+    let source = r#"
+(ns entry (:require [clojure.spec.alpha :as s]))
+(defn active {:t/sig '[:-> #{false}]} [] (val (first {:active false})))
+(defn absent-value {:t/sig '[:-> nil?]} [] (val (find {:active nil} :active)))
+(defn missing {:t/sig '[:-> #{:caught}]} []
+  (try (do (val (find {} :absent)) (inc "unreachable"))
+       (catch NullPointerException _ :caught)))
+(defn wrong-shape [] (key [:active false]))
+(defn open-input {:t/sig '[any? :-> any?]} [candidate] (key candidate))
+(defn open-vector {:t/sig '[(s/tuple keyword? boolean?) :-> any?]} [candidate]
+  (val candidate))
+(defn shadowed {:t/sig '[:-> number?]} []
+  (let [key (fn [x] x)] (key 42)))
+(defn spread {:t/sig '[:-> #{:active}]} [] (apply key [(first {:active true})]))
+"#;
+    let report = Session::default().check("entry.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code != "PNX9002")
+        .map(|finding| {
+            let span = finding.span;
+            (
+                span.start.line,
+                &source[span.start.offset..span.end.offset],
+                finding.code.as_str(),
+                finding.severity,
+                finding.contract.as_ref().map(|origin| origin.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (
+                6,
+                "(find {} :absent)",
+                "PNX2322",
+                "error",
+                Some("clojure.core/val")
+            ),
+            (
+                8,
+                "[:active false]",
+                "PNX2322",
+                "error",
+                Some("clojure.core/key")
+            ),
+            (
+                9,
+                "candidate",
+                "PNX9001",
+                "warning",
+                Some("clojure.core/key")
+            ),
+            (
+                11,
+                "candidate",
+                "PNX9001",
+                "warning",
+                Some("clojure.core/val")
+            ),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn found_entries_keep_nil_and_false_through_presence_guards() {
     let entries = include_str!("../examples/entries.clj");
     let report = Session::default().check("entries.clj", entries);

@@ -1,15 +1,18 @@
 //! Literal values declared as source vars.
+mod contracted;
 mod initializers;
 mod sets;
 mod strings;
 
 use std::sync::Arc;
 
+pub(super) use contracted::InitializerAlias;
 pub(super) use initializers::{adjacent_literal_def, inert, prior_initializer};
 pub(super) use strings::LiteralInitializerScope;
 
 use super::super::{Checker, Env, LiteralContainer, PatternCaptures, Value};
 use super::{Declarations, Globals, Model};
+use crate::ContractOrigin;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{IntegerClass, Type};
 
@@ -17,6 +20,7 @@ use crate::types::{IntegerClass, Type};
 pub(super) enum CapturedInitializer {
     Form(Arc<Form>),
     FixedLong(i64),
+    InertCall(Arc<Form>),
 }
 
 impl CapturedInitializer {
@@ -31,6 +35,7 @@ pub(in crate::checker) struct LiteralVar {
     pub private: bool,
     pub(in crate::checker) container: Option<LiteralContainer>,
     pub(in crate::checker) pattern_captures: Option<PatternCaptures>,
+    pub(in crate::checker) contract: Option<Arc<ContractOrigin>>,
 }
 
 impl LiteralVar {
@@ -40,7 +45,22 @@ impl LiteralVar {
             private,
             container: None,
             pattern_captures: None,
+            contract: None,
         }
+    }
+
+    pub(in crate::checker) fn initializer_note(&self) -> Option<String> {
+        let origin = self.contract.as_ref()?;
+        if matches!(self.ty, Type::Function(_) | Type::RecordFactory { .. }) {
+            return None;
+        }
+        Some(match &origin.path {
+            Some(path) => format!(
+                "The initializer's result type comes from {} in {path}.",
+                origin.name
+            ),
+            None => format!("The initializer's result type comes from {}.", origin.name),
+        })
     }
 }
 
@@ -67,6 +87,7 @@ impl Model {
                 value.ty = Type::Unknown;
                 value.container = None;
                 value.pattern_captures = None;
+                value.contract = None;
             }
         }
     }
@@ -148,6 +169,7 @@ impl Model {
         Some(format!("{}/{symbol}", self.names.namespace))
     }
 
+    /// Returns whether the initializer was a proven read of a qualified Var.
     pub(super) fn read_def(
         &mut self,
         xs: &[Form],
@@ -155,10 +177,10 @@ impl Model {
         source: &str,
         captured: Option<&CapturedInitializer>,
         globals: &Globals,
-    ) {
+    ) -> bool {
         let Some(name_form) = xs.get(1) else {
             self.error("PNX1001", span, "def requires a var name");
-            return;
+            return false;
         };
         let Some(symbol) = name_form.symbol() else {
             self.error(
@@ -166,10 +188,10 @@ impl Model {
                 name_form.span,
                 "def requires a symbol as its var name",
             );
-            return;
+            return false;
         };
         let Some(name) = self.definition_name(symbol, name_form.span, "def") else {
-            return;
+            return false;
         };
         let initializer = def_initializer(&xs[2..]);
         if initializer.is_none() {
@@ -193,6 +215,8 @@ impl Model {
             Some(CapturedInitializer::Form(form)) => Some(form.as_ref()),
             _ => initializer,
         };
+        let mut proven_read = false;
+        let prior_findings = self.diagnostics.len();
         let value = if dynamic {
             self.unsupported_var(name_form.span, "Dynamic vars are not supported yet");
             Value::new(Type::Unknown)
@@ -205,11 +229,21 @@ impl Model {
         } else if let Some(CapturedInitializer::FixedLong(value)) = captured {
             // A bounded fold has the same type as its decimal integer literal.
             Value::new(Type::exact_long(*value, IntegerClass::IntOrLong))
+        } else if let Some(CapturedInitializer::InertCall(form)) = captured {
+            let mut checker = Checker::new(self, globals, source);
+            let result = checker.infer(form, &Env::new());
+            self.diagnostics.extend(checker.diagnostics);
+            result
         } else if let Some(value) = expanded {
             if literal(value) {
                 let mut checker = Checker::new(self, globals, source);
                 let result = checker.infer(value, &Env::new());
                 self.diagnostics.extend(checker.diagnostics);
+                result
+            } else if let Some(result) = self.check_qualified_alias(value, source, globals) {
+                proven_read = !matches!(result.known, Type::Unknown | Type::Never);
+                result
+            } else if let Some(result) = self.check_contract_initializer(value, source, globals) {
                 result
             } else {
                 self.unsupported_var(
@@ -226,18 +260,40 @@ impl Model {
             private,
             container: value.literal_container,
             pattern_captures: value.pattern_captures,
+            contract: value.contract,
         };
         self.insert_literal(symbol, name, literal, name_form.span);
+        proven_read && self.diagnostics.len() == prior_findings
     }
 
-    pub(super) fn read_unchecked_var(&mut self, name_form: &Form, op: &str, private: bool) {
+    pub(super) fn read_declared_var(
+        &mut self,
+        name_form: &Form,
+        op: &str,
+        private: bool,
+        ty: Type,
+    ) {
         let symbol = name_form.symbol().unwrap();
         if let Some(name) = self.definition_name(symbol, name_form.span, op) {
-            self.insert_literal(symbol, name, LiteralVar::unknown(private), name_form.span);
+            self.insert_literal(
+                symbol,
+                name,
+                LiteralVar {
+                    ty,
+                    ..LiteralVar::unknown(private)
+                },
+                name_form.span,
+            );
         }
     }
 
-    fn insert_literal(&mut self, symbol: &str, name: String, literal: LiteralVar, span: Span) {
+    pub(super) fn insert_literal(
+        &mut self,
+        symbol: &str,
+        name: String,
+        literal: LiteralVar,
+        span: Span,
+    ) {
         self.names.refers.remove(symbol);
         if self.literals.insert(name.clone(), literal).is_some() {
             self.error("PNX2790", span, format!("Duplicate var {name}"));

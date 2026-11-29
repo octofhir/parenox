@@ -1,7 +1,7 @@
 //! Compare resolved extern declarations without consulting implementation bodies.
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ExternCache, ExternalDeclaration, MacroScope};
+use super::{ExternCache, ExternalDeclaration};
 use crate::checker::model::GuardMode;
 use crate::reader::Span;
 use crate::types::{Compatibility, Type, extern_drift};
@@ -88,7 +88,11 @@ fn changed(
                 Some((count, _, detail)) => (Change::Unproven, Some((count, detail))),
             })
         }
-        (Macro(MacroScope::LetLike(_)), Macro(MacroScope::LetLike(_))) => None,
+        (Macro(old), Macro(new))
+            if old.shape() == new.shape() && old.signatures() == new.signatures() =>
+        {
+            None
+        }
         (Literal(old), Literal(new)) => {
             (old.edn != new.edn).then_some((Change::ValueChanged, None))
         }
@@ -120,7 +124,14 @@ fn definition((extern_, span): (&ExternalDeclaration, Span)) -> ExternDefinition
                 },
             )
         }
-        ExternalDeclaration::Macro(MacroScope::LetLike(_)) => "{:macro :let-like}".into(),
+        ExternalDeclaration::Macro(scope) => match scope.signatures() {
+            Some(signatures) => format!(
+                "{{:macro {} :sig {}}}",
+                scope.shape(),
+                Type::Function(signatures.clone())
+            ),
+            None => format!("{{:macro {}}}", scope.shape()),
+        },
         ExternalDeclaration::Literal(literal) => format!("{{:value {}}}", literal.edn),
         ExternalDeclaration::Spec(spec) => {
             let result = spec

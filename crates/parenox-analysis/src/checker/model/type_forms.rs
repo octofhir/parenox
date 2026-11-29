@@ -186,6 +186,8 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
         }
         match &form.without_metadata().kind {
             Kind::Symbol(s) if self.literal_shapes && s == "t/any" => Type::Any,
+            Kind::Symbol(s) if self.literal_shapes && s == "java.lang.Class" => Type::JvmClass,
+            Kind::Symbol(s) if self.literal_shapes && s == "clojure.lang.Atom" => Type::JvmAtom,
             Kind::Symbol(s)
                 if self.literal_shapes
                     && (s == "java.util.Iterator"
@@ -444,18 +446,25 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
             || pairs.iter().any(|[key, _]| {
                 !matches!(
                     key.keyword(),
-                    Some(":kind" | ":gen-max" | ":min-count" | ":max-count")
-                ) && !(sampled
-                    && matches!(
-                        key.keyword(),
-                        Some(":count" | ":distinct" | ":gen" | ":into")
-                    ))
+                    Some(":kind" | ":gen-max" | ":count" | ":min-count" | ":max-count")
+                ) && !(sampled && matches!(key.keyword(), Some(":distinct" | ":gen" | ":into")))
             })
         {
             self.error("PNX9001", form.span, "Unsupported type form");
             return Type::Unknown;
         }
-        let Some(bounds) = self.collection_bounds(pairs, form.span) else {
+        let kind = pairs
+            .iter()
+            .rfind(|[key, _]| key.keyword() == Some(":kind"))
+            .map(|[_, kind]| kind);
+        let counted = kind.and_then(Form::symbol).is_some_and(|symbol| {
+            !self.names.spec_core_shadows.contains(symbol)
+                && matches!(
+                    self.names.resolve_parts(symbol),
+                    ("clojure.core", "vector?" | "set?" | "map?")
+                )
+        });
+        let Some(bounds) = self.collection_bounds(pairs, form.span, counted) else {
             return Type::Unknown;
         };
         let element_type = |reader: &mut Self| {
@@ -483,10 +492,7 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
                 Type::BoundedCollection(Box::new(ty), bounds)
             }
         };
-        let Some([_, kind]) = pairs
-            .iter()
-            .rfind(|[key, _]| key.keyword() == Some(":kind"))
-        else {
+        let Some(kind) = kind else {
             let element = element_type(self);
             if collection_element(&element) {
                 return constrain(Type::SpecCollection(Box::new(element)));
@@ -542,15 +548,24 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
         }
     }
 
-    fn collection_bounds(&mut self, pairs: &[[Form; 2]], span: Span) -> Option<LengthBounds> {
+    fn collection_bounds(
+        &mut self,
+        pairs: &[[Form; 2]],
+        span: Span,
+        counted: bool,
+    ) -> Option<LengthBounds> {
         let mut minimum = None;
         let mut maximum = None;
         let mut exact = None;
+        let mut exact_span = span;
         for [key, value] in pairs {
             let limit = match key.keyword() {
                 Some(":min-count") => &mut minimum,
                 Some(":max-count") => &mut maximum,
-                Some(":count") => &mut exact,
+                Some(":count") => {
+                    exact_span = value.span;
+                    &mut exact
+                }
                 _ => continue,
             };
             let Some(count) = Type::integer_literal(value, self.source)
@@ -566,20 +581,22 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
             };
             *limit = Some(count);
         }
-        let min = minimum.unwrap_or(0);
-        if let Some(count) = exact
-            && count >= min
-            && maximum.is_none_or(|max| count <= max)
-        {
-            return Some(LengthBounds::exact(count));
-        }
-        if exact.is_some() {
-            self.error(
-                "PNX9001",
-                span,
-                "Collection count conflicts with its length bounds",
-            );
-            return None;
+        let mut min = minimum.unwrap_or(0);
+        if let Some(count) = exact {
+            if counted {
+                if count >= min && maximum.is_none_or(|max| count <= max) {
+                    return Some(LengthBounds::exact(count));
+                }
+                self.error(
+                    "PNX9001",
+                    exact_span,
+                    "Collection count conflicts with its length bounds",
+                );
+                return None;
+            }
+            // Spec calls bounded-count with this value as the traversal limit.
+            // An uncounted collection can satisfy it by reaching the limit.
+            min = min.max(count);
         }
         if maximum.is_some_and(|max| max < min) {
             self.error(
@@ -588,6 +605,15 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
                 "Collection maximum is smaller than its minimum",
             );
             return None;
+        }
+        if let Some(count) = exact
+            && maximum != Some(count)
+        {
+            self.partial_input = true;
+            self.diagnostics.push(Diagnostic::analysis_gap(
+                "PNX9001", exact_span,
+                "Spec :count is exact only for counted inputs; this check retains the guaranteed length bounds",
+            ));
         }
         Some(LengthBounds { min, max: maximum })
     }

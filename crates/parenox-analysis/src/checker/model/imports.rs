@@ -142,6 +142,28 @@ fn implicit_java_class(name: &str) -> Option<&'static str> {
     IMPORTS.get(name).map(Box::as_ref)
 }
 
+fn shipped_java_class_name(name: &str) -> bool {
+    matches!(
+        name,
+        "clojure.lang.Atom"
+            | "clojure.lang.IDeref"
+            | "clojure.lang.IFn"
+            | "clojure.lang.ILookup"
+            | "clojure.lang.IPersistentMap"
+            | "clojure.lang.IPersistentSet"
+            | "clojure.lang.IPersistentVector"
+            | "clojure.lang.IRecord"
+            | "clojure.lang.ISeq"
+            | "clojure.lang.MultiFn"
+            | "java.util.Date"
+            | "java.io.InputStream"
+            | "java.util.Iterator"
+    ) || name
+        .rsplit_once('.')
+        .and_then(|(_, short)| implicit_java_class(short))
+        == Some(name)
+}
+
 impl Model {
     pub(in crate::checker) fn known_java_member(&self, symbol: &str, globals: &Globals) -> bool {
         let Some((qualifier, _)) = symbol.split_once('/') else {
@@ -169,17 +191,23 @@ impl Model {
     }
 
     pub(in crate::checker) fn known_java_class(&self, name: &str) -> bool {
-        let short = name.rsplit('.').next().unwrap();
-        matches!(
-            name,
-            "java.util.Date" | "java.io.InputStream" | "java.util.Iterator"
-        ) || implicit_java_class(short).is_some_and(|qualified| name == short || name == qualified)
+        self.shipped_java_class(name)
             || self.names.imports.contains_key(name)
             || self
                 .names
                 .imports
                 .values()
                 .any(|qualified| qualified == name)
+    }
+
+    pub(in crate::checker) fn shipped_java_class(&self, name: &str) -> bool {
+        if name.contains('.') {
+            shipped_java_class_name(name)
+        } else if let Some(class) = self.names.imports.get(name) {
+            shipped_java_class_name(class)
+        } else {
+            implicit_java_class(name).is_some()
+        }
     }
 
     pub(in crate::checker) fn possible_java_class(name: &str) -> bool {

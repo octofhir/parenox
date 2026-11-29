@@ -295,6 +295,8 @@ impl SnapshotWriter {
             Type::Pattern => "java.util.regex.Pattern",
             Type::Uuid => "clojure.core/uuid?",
             Type::JvmIterator => "java.util.Iterator",
+            Type::JvmClass => "java.lang.Class",
+            Type::JvmAtom => "clojure.lang.Atom",
             Type::JvmArray(JvmArrayClass::Byte) => "clojure.core/bytes?",
             Type::Character => "clojure.core/char?",
             Type::Keyword => "clojure.core/keyword?",

@@ -3,18 +3,19 @@
 mod conform;
 mod projection;
 
-use crate::Diagnostic;
 use crate::checker::{
     Checker, Env, Value,
     calls::{call_returns, iteration_may_throw, vector_predicate},
     maps::{map_predicate, narrow_map_predicate},
     model::{SpecConversion, SpecProvider, StructuredConversion},
+    nil_part,
 };
 use crate::reader::{Form, Span};
 use crate::types::{
     Compatibility, ExtraFields, Field, IntegerRange, IntegerType, MapSlot, MapType, SPEC_INVALID,
     Type,
 };
+use crate::{ContractOrigin, Diagnostic};
 
 const SPEC_LOAD_GAP: &str = "Cannot prove the named spec and its registrations are loaded";
 
@@ -55,6 +56,63 @@ impl SpecOperation {
 }
 
 impl Checker<'_> {
+    pub(in crate::checker) fn spec_assertion_flag(
+        &mut self,
+        operands: &[Form],
+        head: Span,
+        span: Span,
+        env: &Env,
+    ) -> Value {
+        let name = "clojure.spec.alpha/check-asserts";
+        let args: Vec<_> = self.eval_args(operands, env, true).collect();
+        if !call_returns(&args) {
+            return Value::new(Type::Never);
+        }
+        let [(flag, argument_span)] = args.as_slice() else {
+            self.error(
+                "PNX2554",
+                span,
+                format!("{name} expects 1 argument, got {}", operands.len()),
+            );
+            self.arity_error();
+            return Value::new(Type::Never);
+        };
+        let origin = ContractOrigin::builtin(name);
+        let compatibility = flag.known.compatibility(&Type::Boolean);
+        if compatibility != Compatibility::Proven {
+            if compatibility == Compatibility::Mismatch {
+                self.expect_contract(flag, &Type::Boolean, *argument_span, name, Some(&origin));
+            } else {
+                let mut diagnostic = Diagnostic::analysis_gap(
+                    "PNX9001",
+                    *argument_span,
+                    format!(
+                        "{name} requires a Boolean flag; cannot prove {} is Boolean",
+                        flag.ty
+                    ),
+                );
+                diagnostic.contract = Some(origin);
+                self.diagnostics.push(diagnostic);
+            }
+            if nil_part(&flag.known) != Type::Never {
+                self.null_pointer();
+            }
+            let non_nil = flag.known.without_nil();
+            if !non_nil.subtype_of(&Type::Boolean) {
+                self.class_cast();
+            }
+            return Value::new(super::narrow_by_type(&flag.known, &Type::Boolean, true));
+        }
+        let mut diagnostic = Diagnostic::analysis_gap(
+            "PNX9001",
+            head,
+            "Changes to the global spec assertion flag are unchecked",
+        );
+        diagnostic.contract = Some(origin);
+        self.diagnostics.push(diagnostic);
+        flag.clone()
+    }
+
     pub(in crate::checker) fn is_spec_validation(&self, name: &str) -> bool {
         matches!(self.spec_operation(name), Some(SpecOperation::Valid))
     }

@@ -4,34 +4,58 @@ use std::collections::BTreeMap;
 use super::super::super::exact_set_member;
 use super::super::type_forms::literal_union_member;
 use super::initializers::MAX_SUBSTITUTED_BYTES;
-use super::{Declarations, inert, prior_initializer};
-use crate::reader::{Form, Kind};
+use super::{Declarations, Model, inert, prior_initializer};
+use crate::reader::{Form, Kind, classify_number_with_class};
 use crate::types::{MAX_TUPLE_ITEMS, Type};
+
+const MAX_UNION_MEMBERS: usize = 256;
 
 pub(super) fn union_members<'a>(
     declarations: &'a Declarations,
     forms: &'a [Form],
     source: &str,
-    [left, right]: [&'a Form; 2],
+    inputs: &'a [Form],
     before: usize,
+    model: &Model,
 ) -> Option<Vec<&'a Form>> {
-    let mut left = literal_members(declarations, forms, source, left, before, MAX_TUPLE_ITEMS)?;
-    let mut right = literal_members(
-        declarations,
-        forms,
-        source,
-        right,
-        before,
-        MAX_TUPLE_ITEMS - left.len(),
-    )?;
-    // The two-argument union conjoins into the larger set, keeping the left on ties.
-    if left.len() < right.len() {
-        std::mem::swap(&mut left, &mut right);
+    if inputs.len() > MAX_TUPLE_ITEMS {
+        return None;
     }
-    for (key, value) in right {
-        left.entry(key).or_insert(value);
+    let mut remaining = MAX_UNION_MEMBERS;
+    let mut sets = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let members =
+            literal_members(declarations, forms, source, input, before, remaining, model)?;
+        remaining -= members.len();
+        sets.push(members);
     }
-    Some(left.into_values().collect())
+    let seed = match sets.as_slice() {
+        [] => return Some(Vec::new()),
+        // The binary arity keeps the left set on a tie.
+        [left, right] => usize::from(left.len() < right.len()),
+        // bubble-max-key promotes the last largest set. All other sets keep their input order.
+        _ => (0..sets.len()).max_by_key(|&index| sets[index].len())?,
+    };
+    let mut merged = std::mem::take(&mut sets[seed]);
+    let variadic = inputs.len() > 2;
+    for members in sets {
+        for (key, value) in members {
+            let stored = merged.entry(key).or_insert(value);
+            if variadic
+                && matches!(value.kind, Kind::Number)
+                && member_class(source, stored) != member_class(source, value)
+            {
+                // Variadic union uses transient into. The key used by seq and the value
+                // returned by get can have different classes, which literal EDN cannot encode.
+                return None;
+            }
+        }
+    }
+    Some(merged.into_values().collect())
+}
+
+fn member_class(source: &str, form: &Form) -> Option<crate::reader::IntegerLiteralClass> {
+    classify_number_with_class(&source[form.span.start.offset..form.span.end.offset]).1
 }
 
 fn literal_members<'a>(
@@ -41,10 +65,17 @@ fn literal_members<'a>(
     input: &'a Form,
     before: usize,
     max_members: usize,
+    model: &Model,
 ) -> Option<BTreeMap<Type, &'a Form>> {
     let input = match &input.kind {
-        Kind::Symbol(local) if !local.contains('/') => {
-            prior_initializer(declarations, forms, local, before)?
+        Kind::Symbol(local)
+            if !local.contains('/') && !declarations.forward_vars.contains_key(local) =>
+        {
+            let qualified = format!("{}/{local}", declarations.namespace());
+            match model.literal_root_type(&qualified)? {
+                Type::Set(_) => prior_initializer(declarations, forms, local, before)?,
+                _ => return None,
+            }
         }
         _ => input,
     };

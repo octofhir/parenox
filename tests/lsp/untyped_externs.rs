@@ -230,3 +230,253 @@ fn extern_locations_follow_the_saved_contract_and_hide_in_dirty_buffers() {
     assert_eq!(&without_location, *dirty);
     assert_eq!(fs::read_to_string(externs).unwrap(), saved);
 }
+#[test]
+fn calls_to_factory_initialized_vars_report_the_extern_origin_in_editor_overlays() {
+    let fixture = Fixture::new("factory extern");
+    let path = fixture.0.join("src/consumer.clj");
+    let document = uri(&path);
+    let source = r#"(ns consumer (:require [demo.factory :as f]))
+(def render (f/build 42))
+(defn use-render {:t/sig '[:-> number?]} [] (render "ready"))"#;
+    let edited = source.replace("\"ready\"", "false");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        fixture.0.join("parenox.edn"),
+        r#"{:externs ["factory.edn"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("factory.edn"),
+        "{demo.factory/build [number? :-> (clojure.spec.alpha/fspec :args (clojure.spec.alpha/cat :name string?) :ret number?)]}",
+    )
+    .unwrap();
+    let change = |version, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":document,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":document,"version":1,"languageId":"clojure","text":source
+        }}}),
+        change(2, &edited),
+        change(3, source),
+        json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    for (version, expected) in [(1, 0), (2, 1), (3, 0)] {
+        let document = messages
+            .iter()
+            .find(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["version"] == version
+                    && message["params"]["uri"] == uri(&path)
+            })
+            .unwrap();
+        let errors = document["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["severity"] == 1)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), expected, "{document}");
+        if let [error] = errors.as_slice() {
+            let line = edited.lines().nth(2).unwrap();
+            let start = line.find("false").unwrap();
+            assert_eq!(error["code"], "PNX2322");
+            assert_eq!(
+                error["range"],
+                json!({
+                    "start":{"line":2,"character":start},
+                    "end":{"line":2,"character":start+5}
+                })
+            );
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("expected String, got false"), "{message}");
+            assert!(message.contains("demo.factory/build"));
+            assert!(message.contains("factory.edn"));
+        }
+    }
+}
+
+#[test]
+fn top_level_source_call_arguments_are_checked_in_editor_overlays() {
+    let fixture = Fixture::new("top level source call");
+    let path = fixture.0.join("src/consumer.clj");
+    let document = uri(&path);
+    let source = "(ns consumer (:require [registry :as r]))\n(r/install (inc 1))";
+    let edited = source.replace("inc 1", "inc \"wrong\"");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        fixture.0.join("src/registry.clj"),
+        "(ns registry) (defn install [value] (identity value))",
+    )
+    .unwrap();
+    let change = |version, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":document,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":document,"version":1,"languageId":"clojure","text":source
+        }}}),
+        change(2, &edited),
+        change(3, source),
+        json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    for version in [1, 2, 3] {
+        let diagnostics = messages
+            .iter()
+            .find(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["version"] == version
+                    && message["params"]["uri"] == document
+            })
+            .unwrap()["params"]["diagnostics"]
+            .as_array()
+            .unwrap();
+        let [finding] = diagnostics.as_slice() else {
+            panic!("{diagnostics:?}");
+        };
+        if version == 2 {
+            assert_eq!(finding["code"], "PNX2322");
+            assert_eq!(finding["severity"], 1);
+            assert_eq!(
+                finding["range"],
+                json!({"start":{"line":1,"character":16},"end":{"line":1,"character":23}})
+            );
+        } else {
+            assert_eq!(finding["code"], "PNX9001");
+            assert_eq!(finding["severity"], 2);
+        }
+    }
+}
+
+#[test]
+fn editor_explains_map_fields_inferred_from_a_source_initializer_contract() {
+    let fixture = Fixture::new("initializer return map");
+    let path = fixture.0.join("src/consumer.clj");
+    let document = uri(&path);
+    let source = r#"(ns consumer (:require [settings :as s]))
+(def ui (s/fetch 42))
+(defn enabled {:t/sig '[:-> #{false}]} [] (:enabled ui))"#;
+    let edited = source.replace("#{false}", "#{true}");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        fixture.0.join("src/settings.clj"),
+        r#"(ns settings) (defn fetch {:t/sig '[number? :-> {:enabled #{false}}]} [_] {:enabled false})"#,
+    )
+    .unwrap();
+    let change = |version, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":document,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":document,"version":1,"languageId":"clojure","text":source
+        }}}),
+        change(2, &edited),
+        change(3, source),
+        json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    for version in [1, 2, 3] {
+        let diagnostics = messages
+            .iter()
+            .find(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["version"] == version
+                    && message["params"]["uri"] == document
+            })
+            .unwrap()["params"]["diagnostics"]
+            .as_array()
+            .unwrap();
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .filter(|finding| finding["severity"] == 1)
+            .collect();
+        if version == 2 {
+            let [finding] = errors.as_slice() else {
+                panic!("{diagnostics:?}");
+            };
+            let line = edited.lines().nth(2).unwrap();
+            let start = line.find("(:enabled ui)").unwrap();
+            assert_eq!(finding["code"], "PNX2322");
+            assert_eq!(
+                finding["range"],
+                json!({"start":{"line":2,"character":start},"end":{"line":2,"character":line.len()-1}})
+            );
+            let message = finding["message"].as_str().unwrap();
+            assert!(message.contains("expected true, got false"), "{message}");
+            assert!(message.contains("settings/fetch"), "{message}");
+        } else {
+            assert!(errors.is_empty(), "{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_inferred_types_survive_editor_changes_and_point_to_the_provider() {
+    let fixture = Fixture::new("nested inferred result");
+    let path = fixture.0.join("src/consumer.clj");
+    let document = uri(&path);
+    let source = r#"(ns consumer (:require [payload :as p]))
+(defn enabled {:t/sig '[:-> #{true}]} [] (first (:flags (first (p/wrap true)))))"#;
+    let edited = source.replace("wrap true", "wrap false");
+    fs::write(&path, source).unwrap();
+    fs::write(
+        fixture.0.join("src/payload.clj"),
+        "(ns payload) (defn wrap [enabled] [{:flags [enabled :stable]}])",
+    )
+    .unwrap();
+    let change = |version, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":document,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":document,"version":1,"languageId":"clojure","text":source
+        }}}),
+        change(2, &edited),
+        change(3, source),
+        json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    for version in [1, 2, 3] {
+        let diagnostics = messages
+            .iter()
+            .find(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["version"] == version
+                    && message["params"]["uri"] == document
+            })
+            .unwrap()["params"]["diagnostics"]
+            .as_array()
+            .unwrap();
+        if version == 2 {
+            let [error] = diagnostics.as_slice() else {
+                panic!("{diagnostics:?}");
+            };
+            let line = edited.lines().nth(1).unwrap();
+            let start = line.find("(first (:flags").unwrap();
+            assert_eq!(error["code"], "PNX2322");
+            assert_eq!(
+                error["range"],
+                json!({"start":{"line":1,"character":start},"end":{"line":1,"character":line.len()-1}})
+            );
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("expected true, got false"), "{message}");
+            assert!(message.contains("payload/wrap"), "{message}");
+        } else {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        }
+    }
+}

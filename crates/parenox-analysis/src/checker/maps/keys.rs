@@ -2,14 +2,103 @@
 use std::sync::Arc;
 
 use super::super::{
-    Checker, Env, LiteralContainer, Value, calls::call_returns, model::DeclaredValue,
+    Checker, Env, LiteralContainer, Value, calls::call_returns, flow::has_closed_scalar_class,
+    model::DeclaredValue,
 };
 use super::{Lookup, key_presence, literal_key_type, narrow_key_presence, scalar_without_lookup};
-use crate::Diagnostic;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{ExtraFields, IndexedItem, Type};
+use crate::{ContractOrigin, Diagnostic};
+
+#[derive(Default)]
+struct EntryAccess {
+    rejected: bool,
+    unchecked: bool,
+}
 
 impl Checker<'_> {
+    pub(in crate::checker) fn map_entry_item(
+        &mut self,
+        name: &str,
+        (entry, span): &(Value, Span),
+    ) -> Value {
+        let index = usize::from(name == "clojure.core/val");
+        let mut access = EntryAccess::default();
+        let item = self.map_entry_item_type(
+            &entry.known,
+            entry.literal_container.as_ref(),
+            index,
+            &mut access,
+        );
+        if access.unchecked {
+            let mut diagnostic = Diagnostic::analysis_gap(
+                "PNX9001",
+                *span,
+                format!(
+                    "Argument 1 of {name}: cannot verify {} against java.util.Map.Entry",
+                    entry.ty
+                ),
+            );
+            diagnostic.contract = Some(ContractOrigin::builtin(name));
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Unknown);
+        }
+        if access.rejected {
+            let mut diagnostic =
+                Diagnostic::type_mismatch(*span, name, "MapEntry".into(), entry.ty.to_string());
+            diagnostic.notes = entry.notes.clone();
+            diagnostic.help = Some(
+                "Pass a java.util.Map.Entry, such as an entry from a map or a successful find."
+                    .into(),
+            );
+            self.diagnostics.push(diagnostic);
+        }
+        entry.position_value(item, index)
+    }
+
+    fn map_entry_item_type(
+        &mut self,
+        ty: &Type,
+        proof: Option<&LiteralContainer>,
+        index: usize,
+        access: &mut EntryAccess,
+    ) -> Type {
+        match ty {
+            Type::Never => Type::Never,
+            Type::MapEntry(items) => {
+                // An implementation may execute arbitrary code in getKey/getValue.
+                self.may_throw();
+                items[index].clone()
+            }
+            Type::Nil => {
+                access.rejected = true;
+                self.null_pointer();
+                Type::Never
+            }
+            Type::Union(parts) => Type::union(
+                parts
+                    .iter()
+                    .map(|part| self.map_entry_item_type(part, proof, index, access)),
+            ),
+            Type::Parameter(parameter) if let Some(upper) = &parameter.upper => {
+                self.map_entry_item_type(upper, proof, index, access)
+            }
+            ty if has_closed_scalar_class(ty)
+                || matches!(ty, Type::Uuid | Type::JvmArray(_))
+                || proof.is_some_and(|proof| proof.proves_ordinary_collection_class(ty)) =>
+            {
+                access.rejected = true;
+                self.class_cast();
+                Type::Never
+            }
+            _ => {
+                access.unchecked = true;
+                self.may_throw();
+                Type::Unknown
+            }
+        }
+    }
+
     pub(super) fn symbol_map_key(
         &mut self,
         form: &Form,

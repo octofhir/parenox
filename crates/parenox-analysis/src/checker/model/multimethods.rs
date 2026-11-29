@@ -4,12 +4,13 @@ use super::vars::literal;
 use super::{Contract, Declarations, Globals, Model};
 use crate::checker::{
     Checker, Env, Value,
+    flow::has_closed_scalar_class,
     function_forms::{function_clauses, split_method_name},
-    has_evaluated_metadata, signature_bindings,
+    has_evaluated_metadata, nil_part, signature_bindings,
 };
-use crate::reader::{Form, Kind};
+use crate::reader::{Form, Kind, Span};
 use crate::types::{Arity, Type};
-use crate::{ContractKind, Diagnostic};
+use crate::{ContractKind, ContractOrigin, Diagnostic};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
@@ -20,6 +21,49 @@ pub(crate) struct CheckedMethodBodies {
 }
 
 impl Model {
+    pub(super) fn multimethod_var_type(
+        &mut self,
+        declarations: &Declarations,
+        forms: &[Form],
+        name: &Form,
+        globals: &Globals,
+    ) -> Type {
+        let Some(symbol) = name.symbol() else {
+            return Type::Unknown;
+        };
+        let dynamic = name.metadata(":dynamic").is_some_and(|value| {
+            !matches!(value.without_metadata().kind, Kind::Nil | Kind::Bool(false))
+        });
+        if !dynamic
+            && !self.root_writes.contains(symbol)
+            && declarations.first_unchecked_dispatch().is_none()
+            && declarations.is_source_multimethod(forms, symbol, name.without_metadata().span)
+            && !self.check_project_core(globals)
+        {
+            Type::JvmMultiFn
+        } else {
+            Type::Unknown
+        }
+    }
+
+    pub(in crate::checker) fn standard_multimethod(
+        &self,
+        name: &str,
+        resolved: &str,
+        globals: &Globals,
+    ) -> bool {
+        match resolved {
+            "clojure.core/print-method" | "clojure.core/print-dup" => {
+                self.known_standard_core_function(name, resolved, globals)
+            }
+            "clojure.pprint/simple-dispatch" | "clojure.pprint/code-dispatch" => {
+                self.names.loads_library("clojure.pprint")
+                    && !globals.project_namespaces.contains("clojure.pprint")
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn read_multimethod_contract(
         &mut self,
         declarations: &Declarations,
@@ -139,6 +183,53 @@ impl Model {
             }
         }
         checked
+    }
+}
+
+impl Checker<'_> {
+    pub(in crate::checker) fn prefer_method(&mut self, (target, span): &(Value, Span)) -> Value {
+        let name = "clojure.core/prefer-method";
+        let ty = &target.known;
+        if has_closed_scalar_class(ty)
+            || matches!(ty, Type::Uuid | Type::JvmArray(_))
+            || target
+                .literal_container
+                .as_ref()
+                .is_some_and(|proof| proof.proves_ordinary_collection_class(ty))
+        {
+            if nil_part(ty) != Type::Never {
+                self.null_pointer();
+            }
+            if !ty.subtype_of(&Type::Nil) {
+                self.class_cast();
+            }
+            let mut diagnostic = Diagnostic::type_mismatch(
+                *span,
+                "Argument 1 of clojure.core/prefer-method",
+                Type::JvmMultiFn.to_string(),
+                target.ty.to_string(),
+            );
+            diagnostic.notes = target.notes.clone();
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Never);
+        }
+        self.may_throw();
+        let message = if *ty == Type::JvmMultiFn {
+            "Multimethod dispatch preferences are unchecked".into()
+        } else {
+            format!(
+                "Argument 1 of {name}: cannot verify {} is a clojure.lang.MultiFn",
+                target.ty
+            )
+        };
+        let mut diagnostic = Diagnostic::analysis_gap("PNX9001", *span, message);
+        diagnostic.contract = Some(ContractOrigin::builtin(name));
+        self.diagnostics.push(diagnostic);
+        if *ty == Type::JvmMultiFn {
+            target.clone()
+        } else {
+            Value::new(Type::Unknown)
+        }
     }
 }
 

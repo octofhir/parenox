@@ -9,6 +9,31 @@ use crate::types::{ExtraFields, MapSlot, MapType, Type};
 
 const MAX_MERGE_ALTERNATIVES: usize = 64;
 
+pub(in crate::checker) fn copy_map_fields(args: &[(Value, Span)]) -> Option<Value> {
+    let [(left, _), (right, _)] = args else {
+        return None;
+    };
+    if !left.is_literal_map() || !right.is_literal_map() {
+        return None;
+    }
+    let (Type::Map(left), Type::Map(right)) = (&left.known, &right.known) else {
+        return None;
+    };
+    if !right
+        .fields
+        .keys()
+        .all(|key| key.is_literal_map_key() && !key.subtype_of(&Type::Number))
+    {
+        return None;
+    }
+    let merged = left.merge(right);
+    let container = literal_merge_proof(&merged, args)?;
+    Some(Value {
+        literal_container: Some(container),
+        ..Value::new(Type::Map(merged))
+    })
+}
+
 struct MergeCall<'a, 'form, 'model> {
     callable: &'a PreparedCallable<'form, 'model>,
     span: Span,

@@ -1,4 +1,4 @@
-use parenox::{Report, Session};
+use parenox::{Report, Session, Source};
 
 fn check(expression: &str, result: &str) -> Report {
     Session::default().check(
@@ -202,4 +202,104 @@ fn vector_and_string_reads_distinguish_the_accepted_jvm_index_classes() {
     assert!(report.diagnostics.iter().all(|finding| {
         finding.code == "PNX2322" && finding.actual.as_deref().unwrap().contains(":missing")
     }));
+}
+#[test]
+fn count_guards_tighten_existing_collection_bounds_on_both_paths() {
+    let source = r#"(ns indexed (:require [clojure.spec.alpha :as s]))
+(s/def ::items (s/coll-of string? :kind vector? :max-count 3))
+(defn second-or-empty {:t/sig '[::items :-> string?]} [items]
+  (if (>= (count items) 2) (get items 1) ""))
+(defn missing {:t/sig '[::items :-> string?]} [items]
+  (if (not= 1 (count items)) "" (nth items 1)))
+(defn empty-text {:t/sig '[string? :-> #{""}]} [text]
+  (if (= (count text) 0) text ""))"#;
+    let report = Session::default().check("indexed.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2801");
+    assert_eq!(finding.span.start.line, 6);
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "1"
+    );
+}
+
+#[test]
+fn count_guards_use_a_minimum_without_an_explicit_maximum_for_counted_kinds() {
+    let source = r#"(ns indexed (:require [clojure.spec.alpha :as s]))
+(defn nonempty {:t/sig '[(s/coll-of number? :kind vector? :min-count 1) :-> #{:ready}]} [items]
+  (if (= 0 (count items)) (inc "unreachable") :ready))
+(defn enough {:t/sig '[(s/coll-of number? :kind set? :min-count 2) :-> #{true}]} [items]
+  (if (< (count items) 2) (inc "unreachable") true))
+(defn invalid {:t/sig '[(s/coll-of number? :kind vector? :min-count 1) :-> any?]} [items]
+  (when (>= (count items) 1) (inc "reachable")))"#;
+    let report = Session::default().check("min-count.clj", source);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "\"reachable\""
+    );
+    assert!(report.complete);
+}
+
+#[test]
+fn count_guards_recheck_a_branch_when_an_imported_minimum_changes() {
+    let thresholds = Source {
+        path: "thresholds.clj",
+        source: r#"(ns thresholds (:require [clojure.spec.alpha :as s]))
+(s/def ::items (s/coll-of number? :kind vector? :min-count 1))"#,
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [thresholds :as t]))
+(defn classify {:t/sig '[::t/items :-> any?]} [items]
+  (if (= (count items) 0) (inc "reached when empty") :present))
+(defn independent {:t/sig '[:-> #{false}]} [] false)"#,
+    };
+    let source = thresholds.source.replace(":min-count 1", ":min-count 0");
+    let relaxed = Source {
+        source: &source,
+        ..thresholds
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app, thresholds], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let changed = session.check_project(&[app, relaxed], None);
+    let [error] = changed.files[0].diagnostics.as_slice() else {
+        panic!("{changed:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(
+        &app.source[error.span.start.offset..error.span.end.offset],
+        "\"reached when empty\""
+    );
+    let restored = session.check_project(&[app, thresholds], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn direct_count_comparisons_return_exact_booleans_from_local_length_bounds() {
+    let source = r#"(ns indexed (:require [clojure.spec.alpha :as s]))
+(defn enough {:t/sig '[(s/coll-of int? :kind vector? :min-count 3) :-> #{true}]} [items]
+  (<= 3 (count items)))
+(defn excluded {:t/sig '[(s/coll-of int? :kind vector? :max-count 2) :-> #{true}]} [items]
+  (not= (count items) 3))
+(defn wrong {:t/sig '[(s/coll-of int? :kind vector? :min-count 1) :-> #{true}]} [items]
+  (= (count items) 0))
+(defn open {:t/sig '[(s/coll-of int? :kind vector?) :-> boolean?]} [items]
+  (= 0 (count items)))
+(defn shadowed {:t/sig '[(s/coll-of int? :kind vector? :min-count 1) :-> #{true}]} [items]
+  (let [count (constantly 0)] (= (count items) 0)))"#;
+    let report = Session::default().check("count-comparison.clj", source);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("false"));
+    assert_eq!(error.span.start.line, 7);
+    assert!(report.complete);
 }

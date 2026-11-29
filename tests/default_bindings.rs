@@ -52,6 +52,38 @@ fn shorthand_reports_failures_at_the_operand_or_required_key() {
 }
 
 #[test]
+fn a_nil_destructured_binding_explains_a_later_type_mismatch() {
+    let source = r#"(ns demo)
+(defn valid {:t/sig '[:-> number?]} []
+  (let [{:keys [amount] :or {amount 2}} nil] (+ amount 1)))
+(defn invalid {:t/sig '[:-> number?]} []
+  (loop [record nil]
+    (let [{:keys [amount]} record] (+ amount 1))))
+(defn opaque {:t/sig '[t/any :-> number?]} [record]
+  (let [{:keys [amount]} record] (+ amount 1)))"#;
+    let report = Session::default().check("demo.clj", source);
+    let [mismatch, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(mismatch.code, "PNX2322");
+    assert_eq!(mismatch.actual.as_deref(), Some("Nil"));
+    assert_eq!(mismatch.span.start.line, 6);
+    assert_eq!(
+        &source[mismatch.span.start.offset..mismatch.span.end.offset],
+        "amount"
+    );
+    assert_eq!(
+        mismatch.notes,
+        [
+            "Map destructuring on line 6 binds amount to Nil because the input is Nil and :amount has no default."
+        ]
+    );
+    assert_eq!(gap.code, "PNX9004");
+    assert_eq!(gap.span.start.line, 8);
+    assert!(gap.notes.is_empty());
+}
+
+#[test]
 fn select_binds_the_projected_keys_and_preserves_nil_input() {
     let source = r#"
 (ns demo.selected (:require [clojure.spec.alpha :as s]))

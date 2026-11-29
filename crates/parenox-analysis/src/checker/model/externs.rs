@@ -17,6 +17,7 @@ use std::sync::Arc;
 use super::{Contract, Globals, Model, Names};
 use crate::checker::calls::{is_modeled_call, is_string_parser, is_string_search};
 use crate::reader::{Form, Kind, Span};
+use crate::types::Signature;
 use crate::{ContractKind, ContractOrigin, Diagnostic};
 
 fn reserves_extern_name(name: &str) -> bool {
@@ -69,12 +70,30 @@ impl ExternalDeclaration {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum MacroScope {
     LetLike(Box<ContractOrigin>),
+    FnLike {
+        origin: Box<ContractOrigin>,
+        signatures: Option<Arc<[Signature]>>,
+    },
 }
 
 impl MacroScope {
     pub fn origin(&self) -> &ContractOrigin {
         match self {
-            Self::LetLike(origin) => origin,
+            Self::LetLike(origin) | Self::FnLike { origin, .. } => origin,
+        }
+    }
+
+    fn shape(&self) -> &'static str {
+        match self {
+            Self::LetLike(_) => ":let-like",
+            Self::FnLike { .. } => ":fn-like",
+        }
+    }
+
+    pub(crate) fn signatures(&self) -> Option<&Arc<[Signature]>> {
+        match self {
+            Self::FnLike { signatures, .. } => signatures.as_ref(),
+            Self::LetLike(_) => None,
         }
     }
 }
@@ -156,17 +175,18 @@ impl Model {
                     [kind, value] if kind.keyword() == Some(":value") => {
                         model.read_extern_literal(value, name_string, path, source, globals)
                     }
-                    [kind, shape]
-                        if kind.keyword() == Some(":macro")
-                            && shape.keyword() == Some(":let-like") =>
+                    entries
+                        if entries
+                            .iter()
+                            .step_by(2)
+                            .any(|key| key.keyword() == Some(":macro")) =>
                     {
-                        Some(ExternalDeclaration::Macro(MacroScope::LetLike(Box::new(
-                            ContractOrigin {
-                                name: name_string.into(),
-                                kind: ContractKind::MacroScope,
-                                path: Some(path.into()),
-                            },
-                        ))))
+                        let origin = ContractOrigin {
+                            name: name_string.into(),
+                            kind: ContractKind::MacroScope,
+                            path: Some(path.into()),
+                        };
+                        model.read_macro_scope(entries, declaration.span, origin, source, globals)
                     }
                     entries
                         if entries
@@ -187,7 +207,7 @@ impl Model {
                         model.error(
                             "PNX9001",
                             declaration.span,
-                            "Expected {:value <EDN data>}, {:macro :let-like}, or {:sig [...] :guard [...]}",
+                            "Expected {:value <EDN data>}, {:macro :let-like or :fn-like}, or {:sig [...] :guard [...]}",
                         );
                         None
                     }
@@ -225,6 +245,47 @@ impl Model {
 
     pub fn extern_file(&self) -> Option<&Arc<ExternFile>> {
         self.externs.as_ref()
+    }
+
+    fn read_macro_scope(
+        &mut self,
+        entries: &[Form],
+        span: Span,
+        origin: ContractOrigin,
+        source: &str,
+        globals: &Globals,
+    ) -> Option<ExternalDeclaration> {
+        let field = |name| {
+            entries
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find_map(|[key, value]| (key.keyword() == Some(name)).then_some(value))
+        };
+        let shape = field(":macro").and_then(Form::keyword);
+        let scope = match (entries.len(), shape, field(":sig")) {
+            (2, Some(":let-like"), None) => MacroScope::LetLike(Box::new(origin)),
+            (2, Some(":fn-like"), None) => MacroScope::FnLike {
+                origin: Box::new(origin),
+                signatures: None,
+            },
+            (4, Some(":fn-like"), Some(form)) => {
+                let signatures = self.parse_signatures(form, source, &origin.name, globals)?;
+                MacroScope::FnLike {
+                    origin: Box::new(origin),
+                    signatures: Some(signatures.into()),
+                }
+            }
+            _ => {
+                self.error(
+                    "PNX9001",
+                    span,
+                    "Expected a :let-like or :fn-like macro scope. Only :fn-like accepts :sig",
+                );
+                return None;
+            }
+        };
+        Some(ExternalDeclaration::Macro(scope))
     }
 }
 

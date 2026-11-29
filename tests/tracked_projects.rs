@@ -199,13 +199,19 @@ fn agent_hover_reads_the_current_overlay_and_reports_untyped_vars() {
     assert_eq!(first["error"]["code"], "invalid_request");
     client.result(json!({"op":"open","files":[
         {"path":"app.cljc","source":app},
-        {"path":"store.clj","source":"(ns store) (defn label [] \"a\")"}
+        {"path":"store.clj","source":"(ns store) (defn label [] (str \"a\"))"}
     ]}));
     let untyped = client.result(hover());
     assert_eq!(
         untyped,
         json!({"name":"store/label","signatures":[],"arglists":["[]"]})
     );
+    client.result(json!({"op":"update","changes":[
+        {"path":"store.clj","source":"(ns store) (defn label [] \"a\")"}
+    ]}));
+    let inferred = client.result(hover());
+    assert_eq!(inferred["contract"]["kind"], "inferred");
+    assert_eq!(inferred["signatures"], json!(["[ -> \"a\"]"]));
     client.result(json!({"op":"update","changes":[
         {"path":"store.clj","source":"(ns store) (defn label {:t/sig '[:-> string?]} [] \"a\")"}
     ]}));

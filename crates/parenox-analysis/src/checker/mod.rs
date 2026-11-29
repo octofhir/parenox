@@ -172,6 +172,13 @@ impl LiteralContainer {
         }
     }
 
+    fn proves_ordinary_collection_class(&self, ty: &Type) -> bool {
+        matches!(
+            self,
+            Self::Map(_) | Self::Set(_) | Self::Vector(_) | Self::NonemptyVector | Self::List(_)
+        ) && self.matches_type(ty)
+    }
+
     fn join(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Set(left), Self::Set(right)) => {
@@ -1124,7 +1131,11 @@ impl Checker<'_> {
                 DeclaredValue::Literal(literal) => Value {
                     literal_container: literal.container.clone(),
                     pattern_captures: literal.pattern_captures,
-                    ..Value::new(literal.ty.clone())
+                    contract: literal.contract.clone(),
+                    ..Value::with_notes(
+                        literal.ty.clone(),
+                        literal.initializer_note().into_iter().collect(),
+                    )
                 },
                 DeclaredValue::ExternLiteral(literal)
                     if self.partial_contract_visible(&literal.origin) =>
@@ -1176,12 +1187,22 @@ impl Checker<'_> {
             Value::new(Type::Unknown)
         } else {
             let resolved = self.model.resolve(name);
+            if self.globals.has_modeled_root_write(&resolved) {
+                return self.unchecked_runtime_var(&resolved, span);
+            }
+            if self
+                .model
+                .standard_multimethod(name, &resolved, self.globals)
+            {
+                return Value::new(Type::JvmMultiFn);
+            }
             match self
                 .model
                 .standard_core_binding(name, &resolved, self.globals)
             {
                 Some(crate::core_names::CoreBinding::Var) => {
-                    return self.unchecked_core_function(&resolved, span);
+                    return calls::first_class_builtin(&resolved)
+                        .unwrap_or_else(|| self.unchecked_core_function(&resolved, span));
                 }
                 Some(crate::core_names::CoreBinding::Macro) => {
                     self.error(
@@ -1192,6 +1213,14 @@ impl Checker<'_> {
                     return Value::new(Type::Unknown);
                 }
                 None => {}
+            }
+            if self.model.shipped_java_class(name)
+                || self
+                    .model
+                    .local_record_factory(name, span.start.offset)
+                    .is_some()
+            {
+                return Value::new(Type::JvmClass);
             }
             if self.model.known_java_class(name)
                 || self.model.known_java_array_class(name, self.globals)
@@ -1218,6 +1247,22 @@ impl Checker<'_> {
             );
             Value::new(Type::Unknown)
         }
+    }
+
+    fn unchecked_runtime_var(&mut self, name: &str, span: Span) -> Value {
+        if let Some(local) = name.strip_prefix("clojure.core/")
+            && !self.globals.has_root_write("clojure.core", local)
+            && let Some(helper) = self.globals.changed_collection_helper(local)
+        {
+            return self.unchecked_form(
+                span,
+                &format!("{name} is unchecked after a root write to clojure.core/{helper}"),
+            );
+        }
+        self.unchecked_form(
+            span,
+            &format!("Var {name} has an explicit root write; its type is unchecked"),
+        )
     }
 }
 

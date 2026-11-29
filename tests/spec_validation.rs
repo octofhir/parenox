@@ -219,3 +219,78 @@ fn the_optional_form_still_allows_refinement_by_a_literal_named_spec() {
     let report = Session::default().check("demo.clj", &source);
     assert!(report.ok && report.complete, "{report:#?}");
 }
+#[test]
+fn spec_assertion_flag_checks_booleans_and_preserves_the_written_value() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s :refer [check-asserts]]))
+(s/check-asserts true)
+(s/check-asserts "false")
+(s/check-asserts)
+(defn disabled {:t/sig '[:-> #{false}]} [] (check-asserts false))
+(defn nil-flag {:t/sig '[:-> nil?]} []
+  (try (s/check-asserts nil) (catch NullPointerException _ nil)))
+(defn unknown {:t/sig '[t/any :-> boolean?]} [value] (s/check-asserts value))
+(defn shadowed {:t/sig '[:-> string?]} []
+  (let [check-asserts (fn [flag] flag)] (check-asserts "local")))"#;
+    let report = parenox::Session::default().check("demo.clj", source);
+    let sites = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            let span = finding.span;
+            (
+                finding.code.as_str(),
+                &source[span.start.offset..span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sites,
+        [
+            ("PNX9001", "s/check-asserts"),
+            ("PNX2322", "\"false\""),
+            ("PNX2554", "(s/check-asserts)"),
+            ("PNX9001", "check-asserts"),
+            ("PNX2322", "nil"),
+            ("PNX9001", "value"),
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics[1].expected.as_deref(), Some("Boolean"));
+}
+
+#[test]
+fn spec_assertion_flag_model_respects_loading_and_source_replacement() {
+    let consumer = Source {
+        path: "consumer.clj",
+        source: r#"(ns consumer (:require [clojure.spec.alpha :as s]))
+(defn toggle {:t/sig '[:-> #{false}]} [] (s/check-asserts false))"#,
+    };
+    let unavailable = Source {
+        source: r#"(ns consumer (:require [clojure.spec.alpha :as-alias s]))
+(defn toggle {:t/sig '[:-> #{false}]} [] (s/check-asserts false))"#,
+        ..consumer
+    };
+    let replacement = Source {
+        path: "fake_spec.clj",
+        source: r#"(ns clojure.spec.alpha)
+(defn check-asserts {:t/sig '[boolean? :-> #{true}]} [_] true)"#,
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[consumer], None);
+    assert_eq!(original.files[0].diagnostics[0].code, "PNX9001");
+    let alias_only = session.check_project(&[unavailable], None);
+    assert_eq!(alias_only.files[0].diagnostics[0].code, "PNX9003");
+    let sources = [consumer, replacement];
+    let edited = session.check_project(&sources, None);
+    let cold = Session::default().check_project(&sources, None);
+    assert_eq!(edited.files[0].diagnostics[0].code, "PNX2322");
+    assert_eq!(
+        serde_json::to_value(&edited.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+    let restored = session.check_project(&[consumer], None);
+    assert_eq!(
+        serde_json::to_value(&restored.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&original.files[0].diagnostics).unwrap()
+    );
+}

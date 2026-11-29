@@ -59,7 +59,10 @@ impl<'a> ContractLocations<'a> {
     ) -> Option<RelatedInformation> {
         let buffers = self.buffers?;
         let (source, span, uri) = match origin.kind {
-            ContractKind::TSig | ContractKind::SFdef => {
+            ContractKind::TSig
+            | ContractKind::SFdef
+            | ContractKind::RecordFactory
+            | ContractKind::Inferred => {
                 let (source, span) = self.session.source_contract_declaration(origin)?;
                 (source, span, source_uri(source.path))
             }

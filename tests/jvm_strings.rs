@@ -3,6 +3,308 @@ use parenox::{DocumentHover, Session, Source};
 const SOURCE: &str = include_str!("../examples/jvm_strings.cljc");
 
 #[test]
+fn symbol_distinguishes_interning_from_name_to_namespace_assembly() {
+    let source = r#"(ns labels (:require [clojure.spec.alpha :as s]))
+(defn precise {:t/sig '[:-> (s/tuple #{:stage/ready} #{"ready"} #{"stage"} nil?)]} []
+  [(keyword (symbol "stage" "ready")) (name (symbol :stage/ready))
+   (namespace (apply symbol ["stage/ready"])) (namespace (symbol nil "stage/ready"))])
+(defn alias {:t/sig '[:-> #{"ready"}]} [] (let [intern symbol] (name (intern 'ready))))
+(defn error {:t/sig '[:-> #{:invalid}]} []
+  (try (symbol false) (catch IllegalArgumentException _ :invalid)))
+(defn cast-error {:t/sig '[:-> #{:cast}]} []
+  (try (symbol nil 42) (catch ClassCastException _ :cast)))
+(defn unchecked {:t/sig '[t/any :-> t/any]} [input] (symbol input))
+(defn unknown-text {:t/sig '[:-> t/any]} [] (symbol "stage" nil))
+(defn shadow {:t/sig '[:-> #{false}]} [] (let [symbol identity] (symbol false)))"#;
+    let report = Session::default().check("symbols.clj", source);
+    let results: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                &source[d.span.start.offset..d.span.end.offset],
+                d.contract.as_ref().map(|o| o.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("PNX2322", "false", Some("clojure.core/symbol")),
+            ("PNX2322", "42", Some("clojure.core/symbol")),
+            ("PNX9001", "input", Some("clojure.core/symbol")),
+            ("PNX9001", "nil", Some("clojure.core/symbol")),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn keyword_constructor_preserves_runtime_keys_and_nullable_conversion() {
+    let source = r#"(ns labels (:require [clojure.spec.alpha :as s]))
+(defn literal {:t/sig '[:-> #{:found}]} []
+  (get {:stage/ready :found} (keyword "stage/ready")))
+(defn overloaded {:t/sig '[:-> (s/tuple #{:stage/ready} #{:ready} #{:/})]} []
+  [(apply keyword ["stage" "ready"]) (keyword nil "ready") (keyword "/")])
+(defn alias {:t/sig '[:-> #{:stage/ready}]} []
+  (let [convert keyword] (convert 'stage/ready)))
+(defn alternatives {:t/sig '[boolean? :-> #{:stage/ready :ready}]} [qualified]
+  (keyword (if qualified "stage" nil) "ready"))
+(defn invalid-input {:t/sig '[:-> (s/tuple nil? nil? nil?)]} []
+  [(keyword true) (keyword []) (keyword nil)])
+(defn open {:t/sig '[t/any :-> (s/nilable keyword?)]} [raw] (keyword raw))
+(defn open-namespace {:t/sig '[t/any :-> keyword?]} [scope] (keyword scope "ready"))
+(defn distinct-spelling {:t/sig '[:-> keyword?]} [] (keyword nil "stage/ready"))
+(defn shadowed {:t/sig '[:-> #{false}]} [] (let [keyword identity] (keyword false)))
+(defn wrong-name {:t/sig '[:-> #{:missing}]} []
+  (try (keyword "stage" nil) (catch NullPointerException _ :missing)))
+(defn wrong-namespace {:t/sig '[:-> #{:type}]} []
+  (try (keyword false nil) (catch ClassCastException _ :type)))
+(defn wrong-arity {:t/sig '[:-> t/any]} [] (keyword))"#;
+    let report = Session::default().check("labels.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                &source[d.span.start.offset..d.span.end.offset],
+                d.contract.as_ref().map(|origin| origin.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX9004", "scope", Some("clojure.core/keyword")),
+            ("PNX2322", "nil", Some("clojure.core/keyword")),
+            ("PNX2322", "false", Some("clojure.core/keyword")),
+            ("PNX2554", "(keyword)", Some("clojure.core/keyword")),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn keyword_root_mutation_withholds_cached_conversions() {
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app)
+(defn convert {:t/sig '[:-> #{:label}]} [] (let [as-key keyword] (as-key "label")))
+(defn other {:t/sig '[:-> #{:other}]} [] :other)"#,
+    };
+    let mutation = Source {
+        path: "mutation.clj",
+        source: "(ns mutation) (alter-var-root #'clojure.core/keyword (constantly (constantly nil)))",
+    };
+    let mut session = Session::default();
+    assert!(session.check_project(&[app], None).complete);
+    let warm = session.check_project(&[app, mutation], None);
+    assert_eq!(warm.files[0].stats.checked_functions, 1);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    let [gap] = warm.files[0].diagnostics.as_slice() else {
+        panic!("{warm:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert!(gap.message.contains("root write"));
+    assert_eq!(
+        &app.source[gap.span.start.offset..gap.span.end.offset],
+        "keyword"
+    );
+    assert!(session.check_project(&[app], None).complete);
+}
+
+#[test]
+fn name_checks_the_argument_and_preserves_known_jvm_results() {
+    let source = r#"
+(ns labels)
+(defn literal {:t/sig '[:-> #{"start"}]} [] (name :stage/start))
+(defn string-label {:t/sig '[string? :-> string?]} [label] (name label))
+(defn symbol-label {:t/sig '[:-> #{"start"}]} [] (name 'stage/start))
+(defn nullable-symbol {:t/sig '[symbol? :-> string?]} [label] (name label))
+(defn guarded {:t/sig '[keyword? :-> string?]} [label] (subs (name label) 1))
+(defn shadowed {:t/sig '[:-> number?]} [] (let [name (fn [x] x)] (name 42)))
+(defn bad-number [] (name 42))
+(defn bad-nil {:t/sig '[:-> #{:missing}]} []
+  (try (name nil) (catch NullPointerException _ :missing)))
+(defn bad-branch {:t/sig '[boolean? :-> string?]} [flag]
+  (name (if flag :stage/start false)))
+(defn bad-vector [] (name [:stage/start]))
+(defn unknown-label [label] (subs (name label) 1))
+(defn optional-label [row] (name (:label row)))
+"#;
+    let report = Session::default()
+        .with_unannotated_bodies(true)
+        .check("labels.clj", source);
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .map(|finding| {
+            let span = finding.span;
+            (
+                span.start.line,
+                &source[span.start.offset..span.end.offset],
+                finding.contract.as_ref().unwrap().name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (6, "(name label)", "labels/nullable-symbol"),
+            (9, "42", "clojure.core/name"),
+            (11, "nil", "clojure.core/name"),
+            (13, "(if flag :stage/start false)", "clojure.core/name"),
+            (14, "[:stage/start]", "clojure.core/name"),
+        ],
+        "{report:#?}"
+    );
+    let gap = report
+        .diagnostics
+        .iter()
+        .find(|finding| finding.code == "PNX9001" && finding.span.start.line == 15)
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "label");
+    assert_eq!(gap.severity, "warning");
+}
+
+#[test]
+fn namespace_preserves_identifier_literals_and_its_nil_branch() {
+    let source = r#"
+(ns labels)
+(defn literal {:t/sig '[:-> #{"stage"}]} [] (namespace :stage/start))
+(defn slash {:t/sig '[:-> nil?]} [] (namespace '/))
+(defn qualified-slash {:t/sig '[:-> #{"stage"}]} [] (apply namespace ['stage//]))
+(defn simple {:t/sig '[simple-symbol? :-> nil?]} [label] (namespace label))
+(defn qualified {:t/sig '[qualified-symbol? :-> string?]} [label] (namespace label))
+(defn maybe {:t/sig '[keyword? :-> string?]} [label]
+  (if-some [prefix (namespace label)] prefix "local"))
+(defn shadowed {:t/sig '[:-> string?]} []
+  (let [namespace (fn [x] x)] (namespace "local")))
+(defn bad-string [] (namespace "stage/start"))
+(defn bad-nil {:t/sig '[:-> #{:missing}]} []
+  (try (namespace nil) (catch NullPointerException _ :missing)))
+(defn maybe-bad {:t/sig '[number? :-> any?]} [label] (namespace label))
+"#;
+    let report = Session::default().check("labels.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code != "PNX9002")
+        .map(|finding| {
+            let span = finding.span;
+            (
+                span.start.line,
+                &source[span.start.offset..span.end.offset],
+                finding.code.as_str(),
+                finding.contract.as_ref().map(|origin| origin.name.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            (
+                12,
+                r#""stage/start""#,
+                "PNX2322",
+                Some("clojure.core/namespace")
+            ),
+            (14, "nil", "PNX2322", Some("clojure.core/namespace")),
+            (15, "label", "PNX9001", Some("clojure.core/namespace")),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn proved_string_bounds_keep_inactive_catches_out_of_result_types() {
+    let source = r#"(ns demo)
+(defn safe {:t/sig '[:-> #{:ok}]} []
+  (try
+    (.charAt "fixed" 0)
+    :ok
+    (catch IndexOutOfBoundsException _ :failed)))
+(defn guarded {:t/sig '[string? :-> #{:ok}]} [text]
+  (if (> (count text) 0)
+    (try
+      (.charAt text 0)
+      :ok
+      (catch IndexOutOfBoundsException _ :failed))
+    :ok))
+(defn open {:t/sig '[string? :-> #{:ok :failed}]} [text]
+  (try
+    (.charAt text 0)
+    :ok
+    (catch IndexOutOfBoundsException _ :failed)))"#;
+    let report = Session::default().check("jvm.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn string_count_comparisons_track_utf16_bounds_in_both_branches() {
+    let source = r#"(ns demo)
+(defn first-unit {:t/sig '[string? :-> (clojure.spec.alpha/nilable char?)]} [text]
+  (when (> (count text) 0)
+    (let [unit (get text 0)]
+      (if (char? unit) unit "unreachable"))))
+(defn empty-text {:t/sig '[string? :-> #{""}]} [text]
+  (if (< (count text) 1) text ""))
+(defn known-size {:t/sig '[string? :-> #{nil :ready}]} [text]
+  (when (= 2 (count text))
+    (if (= 2 (.length text)) :ready :wrong)))
+(defn wrong {:t/sig '[string? :-> t/any]} [text]
+  (when (<= (count text) 1) (.charAt text 1)))
+(defn still-open {:t/sig '[string? :-> t/any]} [text]
+  (when (>= (count text) 1) (.charAt text 1)))"#;
+    let report = Session::default().check("jvm.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2801");
+    assert_eq!(finding.span.start.line, 12);
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "1"
+    );
+}
+
+#[test]
+fn count_guards_select_known_lengths_without_assuming_shadowed_counts() {
+    let source = r#"(ns checks (:require [clojure.spec.alpha :as s]))
+(s/def ::text (s/or :none nil? :one #{"A"} :two #{"AB"}))
+(defn slice {:t/sig '[::text :-> #{"" "B"}]} [text]
+  (if (< 1 (count text)) (subs text 1) ""))
+(defn matching {:t/sig '[::text :-> #{"" "A"}]} [text]
+  (if (= (count text) 1) (subs text 0 1) ""))
+(defn bad-bound {:t/sig '[::text :-> string?]} [text]
+  (if (= 1 (count text)) (subs text 2) ""))
+(defn shadowed {:t/sig '[::text :-> string?]} [text]
+  (let [count (fn [_] 2)]
+    (if (> (count text) 1) (subs text 0) "")))"#;
+    let report = Session::default().check("checks.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            let span = finding.span;
+            (
+                finding.code.as_str(),
+                span.start.line,
+                &source[span.start.offset..span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [("PNX2801", 8, "2"), ("PNX2322", 11, "text")],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn core_parsers_preserve_literal_failures_and_jvm_result_types() {
     let source = r#"
 (ns decimal)
@@ -208,7 +510,7 @@ fn a_resolved_macro_takes_precedence_over_dotted_member_syntax() {
 fn imported_class_values_follow_lexical_resolution_and_import_edits() {
     let source = r#"(ns demo (:import [java.io File]))
 (defn imported {:t/sig '[:-> t/any]} [] File)
-(defn implicit {:t/sig '[:-> t/any]} [] String)
+(defn implicit {:t/sig '[:-> java.lang.Class]} [] String)
 (defn defaults {:t/sig '[:-> t/any]} []
   [ExceptionInfo java.lang.ArithmeticException AutoCloseable])
 (defn shadowed {:t/sig '[:-> number?]} [] (let [File 1] File))
@@ -231,10 +533,6 @@ fn imported_class_values_follow_lexical_resolution_and_import_edits() {
         findings,
         [
             ("PNX9001", "File"),
-            ("PNX9001", "String"),
-            ("PNX9001", "ExceptionInfo"),
-            ("PNX9001", "java.lang.ArithmeticException"),
-            ("PNX9001", "AutoCloseable"),
             ("PNX2304", "Fiel"),
             ("PNX2304", "Record"),
         ],

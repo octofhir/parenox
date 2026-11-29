@@ -42,12 +42,17 @@ impl ProjectCall {
         name: &str,
     ) -> Self {
         if let Self::Function {
-            ordinary_dotted, ..
+            expected_arity,
+            ordinary_dotted,
         } = &mut self
-            && bare_dotted_name(name)
+            && let Some(globals) = globals
         {
-            *ordinary_dotted = globals
-                .is_some_and(|globals| globals.proves_ordinary_dotted_function(namespace, name));
+            if globals.has_root_write(namespace, name) {
+                *expected_arity = None;
+            }
+            if bare_dotted_name(name) {
+                *ordinary_dotted = globals.proves_ordinary_dotted_function(namespace, name);
+            }
         }
         self
     }

@@ -41,6 +41,10 @@ or element. Literal maps and vectors can locate the exact value in source.
 Computed arguments retain their range and report the failing path in a note.
 A call with a definite argument mismatch has an unknown result type.
 Signature help shows the expected arguments and declared result for that call.
+A call target that can be nil because no `cond` test matched reports the
+fallthrough alongside the error at the call site.
+The standard `identity` function keeps its argument type when used through a
+local alias, including fixed `apply` spreads and collection callbacks.
 Top-level calls use available function contracts to check arguments and
 arity. Calls to an earlier local function without a contract report partial
 coverage, and a checked call still reports a gap for its load-time effects.
@@ -50,8 +54,11 @@ Top-level `letfn` groups whose body registers specs expose those spec keys.
 Specs that capture a local function retain an unchecked type. A registration
 that does not capture a local can use the normal spec type rules.
 A direct spec predicate backed by an earlier unary function in the same file
-can register a spec with an unchecked input type. Anonymous predicates and
-the standard `inst?` and `fn?` predicates also report input coverage gaps.
+can register a spec with an unchecked input type. A qualified predicate from
+a loaded source namespace follows the same rule if its public declaration
+accepts one argument. A proved arity mismatch is reported on the predicate
+symbol. Anonymous predicates and the standard `inst?` and `fn?` predicates
+also report input coverage gaps.
 `fn?` and `ifn?` refine branches for known JVM values. Keywords and
 ordinary map literals implement `IFn`; `fn?` checks the distinct `Fn`
 interface. A structural function contract supplies invocation types for
@@ -185,6 +192,9 @@ checked read behavior and proven standard `comment` forms can appear between
 the definitions. Possible reader effects, opaque intervening expressions,
 dynamic roots, evaluated metadata, and reads in map keys or set members leave
 an analysis gap.
+In a stable namespace scope, vector elements and map values can also read
+proved earlier local roots across inert declarations. Those roots can be
+captured collections themselves.
 Consecutive bare aliases can forward the same captured literal data. Each
 public alias can export that value to EDN. A proven bare read keeps later
 initializers eligible for folding. An unchecked effect ends that proof.
@@ -192,13 +202,23 @@ An explicit top-level `alter-var-root` with a Var operand, including one
 inside a top-level `do` in another namespace, withholds the target `def`'s
 initializer type from project checks. The checker reports the resulting gap
 at the definition.
-An initializer can also fold a two-argument call to standard
-`clojure.set/union` over inline sets or earlier local literal sets in a
-stable scope. The call supports up to 64 written members and 64 KiB per
-set literal. Supported members include symbols, keywords, strings,
-characters, Boolean values, nil, and exact integers in the signed long
-range. For equal members it keeps the object from the larger set, or
-from the left set when the sizes tie. Other members leave a coverage gap.
+In a stable scope, an initializer can fold standard `str` over string,
+keyword and nil literals and proven earlier local roots of those types.
+It also accepts fixed integer arithmetic and `count` over a proven string
+or nil. String lengths use JVM UTF-16 code units. The result stays exact up
+to 1024 UTF-8 bytes and is available in public extern snapshots. A root
+that may have changed leaves a coverage gap.
+
+An initializer can also fold standard `clojure.set/union` over inline sets
+or earlier local literal sets in a stable scope. It accepts up to 32 sets,
+256 written members in total and 64 KiB per set literal. Supported members
+include symbols, keywords, strings, characters, booleans, nil and exact
+integers in the signed long range. The largest set supplies the initial
+members. A two-set tie chooses the left set. With three or more sets a tie
+chooses the last largest set, then adds the original remaining inputs in
+order. Equivalent numbers with different JVM classes leave a coverage gap
+for variadic calls because iteration and lookup can return different classes.
+Unknown roots and unsupported members also leave a coverage gap.
 
 `def` initializers can also fold standard `+`, `-`, `*`, `inc`, and `dec`
 over fixed integer literals and nested calls in a stable namespace scope.
@@ -274,6 +294,10 @@ Exporting the regex object as an EDN literal value is unsupported.
 - `s/every` checks the supported collection kind and length options,
   including `:count`, `:min-count`, and `:max-count`. The report marks
   element types as unchecked because the runtime samples elements.
+- `:count` in `s/coll-of` and `s/every` is exact for counted kinds such as
+  vectors and sets. Spec checks uncounted sequences with `bounded-count`.
+  When the kind can admit those inputs, Parenox retains the guaranteed
+  bounds and marks the remaining count constraint as unchecked.
 - A `some?` spec accepts non-nil values, including `false`, subject to
   Spec's reserved invalid value.
 - `s/fspec` uses `s/cat` and `:ret` for callback contracts. Direct
@@ -286,8 +310,8 @@ Exporting the regex object as an EDN literal value is unsupported.
   the function signature from `(s/nilable (s/fspec ...))`.
   A nilable map supplies field types when the argument is a map literal.
   General callback and variadic inference remain limited.
-- `t/all` supports a fixed generic arity with up to two input type
-  parameters and one immediate callback result parameter. Inference uses
+- `t/all` supports a fixed generic arity with up to three type parameters.
+  At most one parameter can come from an immediate callback result. Inference uses
   arguments, not the expected return. Use `(a :< number?)` for a supported
   scalar bound. Empty collections alone do not establish an element type.
   A later argument or required field can supply evidence when an earlier
@@ -312,6 +336,8 @@ Exporting the regex object as an EDN literal value is unsupported.
 
 A successful `s/valid?` narrows supported scalars, open maps and
 collection element shapes in the true branch.
+The standard `s/check-asserts` requires a Boolean flag and returns the
+input. Changes to the global assertion setting report a coverage gap.
 For a named `s/coll-of` of modeled `s/keys :req-un` maps, `s/conform`
 can convert fields recursively in a vector of known elements.
 It preserves extra unqualified fields, returns `::s/invalid` when an
@@ -380,6 +406,13 @@ known value or range. When overflow is possible, the checker accounts
 for `ArithmeticException` without assuming the compiler's unchecked
 math setting. [JVM fixture](../tests/fixtures/fixed-arithmetic.clj)
 
+Unary `+` and `*` preserve nil. A direct variadic arithmetic call can
+throw during an inlined step before computing later operands. A call
+through `apply` or a local arithmetic function alias computes its operands
+before invoking the function. `+`, `-`, and `*` keep their types when
+passed as callbacks. A root write leaves the JVM's compiler-inlined
+arities available and makes calls through the changed Var unchecked.
+
 For `(s/and integer? (s/conformer int))` with the core functions,
 `integer?` accepts Clojure integers, including BigInt. A successful input
 must fit a signed 32-bit integer and can have any integral storage class.
@@ -390,11 +423,17 @@ true, false, and an exception. Arbitrary conformers and user predicates
 remain outside the modeled cases. See the
 [JVM fixture](../tests/fixtures/spec-int-conformer.clj).
 
-`(s/conformer name)` and the core `name` call preserve String values and
-extract the name of an exact keyword. A `Symbol` can return String or nil.
-A general JVM `Named` implementation can return either value or throw.
-For a loaded registration, `s/valid?` returns true on a normal result and
-propagates exceptions, including `NullPointerException` for nil input.
+`name` preserves strings and extracts the exact name of literal keywords
+and symbols. A general symbol can return a string or nil. `namespace`
+extracts the exact namespace of a qualified literal and returns nil for an
+unqualified identifier. A general keyword or symbol can return either.
+Both calls diagnose a proved argument mismatch at the argument span. An
+unverified argument leaves a coverage gap and an unknown result. A custom
+JVM `Named` implementation can return a string or nil or throw.
+
+For a loaded `(s/conformer name)` registration, `s/valid?` returns true on a
+normal result and propagates exceptions, including `NullPointerException`
+for nil input.
 The unrestricted conformer has no static input projection. Function
 contracts and extern snapshots can declare an explicit supported input
 domain such as `(s/or :text string? :key keyword?)`.
@@ -439,7 +478,8 @@ implementations:
  vendor.text/has-prefix? {:sig [t/any t/any :-> boolean?]
                           :guard [:then 1 string?]}
  vendor.store/default-limit {:value 50}
- vendor.bindings/with-bindings {:macro :let-like}}
+ vendor.bindings/with-bindings {:macro :let-like}
+ vendor.service/operation {:macro :fn-like}}
 ```
 
 A checked source declaration takes precedence. Built-in string search and
@@ -449,9 +489,61 @@ Duplicate externs or attempts to replace other modeled built-ins report
 initializer, not later runtime changes. A `:let-like` description supplies
 lexical scope for sequential bindings, not the macro's result, effects, or
 tail positions; such calls still report `PNX9009`.
+Bindings can use symbols and ordinary map or vector destructuring.
 Known source macros with unknown scope report `PNX9001` at the call.
 Their arguments are treated as syntax until a supported scope describes
 how the macro binds them.
+A `:fn-like` description checks names in a function-shaped body. Supply a
+literal keyword or symbol, optional docstring and attribute map, a parameter
+vector, and the body. The checker resolves destructured parameters and local
+uses. `PNX9009` marks the remaining gap for inferred types, generated
+definitions and expansion effects.
+Add `:sig` to a `:fn-like` extern to check the body against declared
+parameter and return types. The signature describes the function body.
+The report still marks generated definitions and expansion effects as
+unchecked.
+
+A `def` initialized by a qualified call to a loaded function can retain
+the declared result type. Arguments can be literals, earlier local vars, or
+qualified Vars with known initialized types in loaded namespaces.
+Map lookups preserve declared field types. Calls to a returned function
+report mismatches with the factory contract as their source. Load-time
+effects remain unchecked.
+Stable `def` initializers that call standard `constantly` with inert data
+also preserve the returned function's result type across namespaces.
+A qualified Var read such as `(def defaults catalog/options)` carries
+the loaded source or extern's type into the new definition. Literal map
+fields, fixed vector positions, and function contracts remain available at
+later uses. A proven read leaves other eligible function bodies available
+for inference. An unproved root value leaves a gap at the initializer.
+The standard `set` applied to a fixed ordinary vector of exact scalars can
+also preserve membership across definitions, including when the vector comes
+from another loaded namespace.
+
+A stable public `defn` with one fixed arity can infer a signature for a
+single literal scalar, vector, or keyword-keyed map. It can also return an
+unhinted parameter directly or copy up to three parameters into required map
+fields and fixed vector positions, including in nested structures.
+One standard `let` with plain sequential bindings can name intermediate
+data values. Each initializer and the final expression must be in this data
+subset.
+Calls preserve the supplied types and ordinary collection evidence across
+namespaces, including for fields copied from arguments. Explicit source and
+extern signatures take precedence. A pure `if`, `when`, or `when-not` can
+infer a finite union, including nil for an omitted branch. When it tests a
+parameter directly or via the standard `nil?` or `some?`, callers select the
+literal branch if they can prove the test. Exported signatures retain the union.
+A root write leaves the direct compiler inline of standard `nil?` intact.
+Calls through its Var value retain a coverage gap after the write.
+Computed bodies outside these forms and destructured parameters still require
+a signature.
+
+A top-level call to a loaded source function can check its argument expressions
+and known arities without a `:t/sig` annotation. `PNX9001` marks unchecked
+parameter types and load-time effects. If an argument provably stops evaluation,
+the call's runtime arity is unreachable. When the call is reached, a proven
+arity mismatch terminates it with `clojure.lang.ArityException`. A detected
+write to the Var root removes the arity proof.
 
 Use `(t/nil-preserving [Arg :-> Result])` in an extern for a unary function
 whose result is Nil exactly when its input is Nil. Write the non-Nil input
@@ -673,6 +765,14 @@ Clojure truthiness distinguishes nil and false from zero and empty
 collections. Core `boolean` converts nil and boxed Boolean values with
 the JVM's Boolean conversion. A separately boxed false can pass an `if`
 test while `boolean` returns false for that value.
+A comparison of standard `count` with an integer literal can narrow a
+union of inputs with known lengths. Both branches keep only the alternatives
+whose count can satisfy the test. For a local collection with a proven
+length bound, the comparison itself can also return an exact boolean.
+For JVM strings, these comparisons can also constrain the UTF-16 length.
+The bounds apply to indexed reads and to the supported String methods.
+A proved in-bounds `charAt` adds no bounds exception to its enclosing
+`try`.
 A missing key is not a present nil or false. `get` and map
 destructuring defaults apply only to absence, and their default expressions
 are evaluated eagerly. Clojure 1.13 checked lookups such as `req!`,
@@ -745,6 +845,12 @@ gap and withholds exact callback types. Indexed reads retain the tuple contract.
 After a static `ns` declaration, Parenox can infer the exact string for a
 top-level `def` that calls standard `str` with literal strings, keywords and nil.
 Auto-resolved keywords use the initializer's namespace and its declared aliases.
+In the same stable scope, `(into #{} (keys table))` preserves the keys of
+an ordinary literal map. An empty vector destination preserves positions
+when the map's iteration order is proved.
+For a small literal vector, `into {}` with a standard `map`
+transducer can build a literal map in a `def` initializer. An entry can
+contain the callback argument and literal values.
 The expression `(->> input (map name) vec)` can also produce an exact string
 vector when `input` is a literal vector of keywords and strings or names an
 adjacent literal definition of that vector. The participating core operators
@@ -806,6 +912,11 @@ Vector invocation retains the evidence for a stored collection at a proven
 index. A vector `find` preserves the original queried key in its entry.
 Map `find` uses the stored key domain because numeric equality and
 comparators can match a different key.
+`key` and `val` preserve the selected field of a known map entry, including
+a false or nil value. A proved nil argument throws `NullPointerException`.
+A proved non-entry argument throws `ClassCastException`. The checker reports
+either mismatch at the argument. An input that might implement
+`java.util.Map.Entry` leaves a coverage gap if the implementation is unknown.
 For a dictionary contract with an unknown comparator, a disjoint key type
 alone cannot establish that `get`, `contains?` or `req!` will miss.
 Ordinary map lookups use the original key's value. The separate `nth`
@@ -821,6 +932,34 @@ On a proven ordinary map, `assoc` can write an exact fixed-precision
 integer key and replace a modeled stored key through an equivalent `BigInt`.
 Creating a `BigInt` key or updating an equivalent key with an unproved
 stored class reports a coverage gap.
+When passed to `reduce-kv`, invoked through `apply`, or saved in a
+local, the standard `assoc` keeps the same map and vector update rules.
+The standard `vector` also preserves its positions through local aliases
+and fixed spreads. Lazy `map` with standard `identity` or `vector`
+preserves positions from fixed ordinary vectors. Traversal remains
+deferred. `into` can use these positions to place known pairs or map
+entries in an ordinary map. A supported `map` transducer checks each
+produced entry before advancing to the next callback invocation.
+Two-argument `into` keeps the initial value for a proven empty source.
+A nil target builds a list in reverse order when the source is a fixed
+sequence. A false target with a proved nonempty source reports a type
+error at the target.
+Explicit top-level `alter-var-root` writes to modeled vars such as
+`assoc` and `identity` withhold the built-in rule. Only checks that
+reference the modified var need reconsideration after an edit.
+`reduce-kv` can also traverse a fixed ordinary list of JVM map entries.
+It checks each entry before invoking the reducer and honors an early
+`reduced` result. An open input or an unproved entry reports a coverage gap.
+For a vector with length bounds, the initial value is a normal result
+only when the vector may be empty. Small exact lengths also preserve the
+indices supplied to the reducer. For open lengths the indices retain their
+JVM integer type. An empty vector still casts the reducer
+to a callable without invoking it.
+The fallback for a proven empty JVM array returns the initial value.
+A nonempty primitive array fails on its first boxed element. A reference
+array without element evidence leaves an entry-type gap.
+An empty string likewise returns the initial value. On the nonempty path,
+its first character fails the map-entry cast before the reducer runs.
 Ratio literals use exact arithmetic to establish integral values and their JVM
 class, including when the operands exceed 128 bits.
 [JVM fixture](../tests/fixtures/numeric-map-key-classes.clj)
@@ -854,6 +993,11 @@ the expression. When the compiler class cannot be established, the checker
 reports incomplete analysis.
 [Clojure Java interop](https://clojure.org/reference/java_interop)
 
+`conj` preserves fields when adding known map entries, pairs, or proven
+ordinary maps to an ordinary map. A fixed sequence supplied as one item
+must contain `java.util.Map.Entry` values. A two-element vector is a pair
+when supplied directly. Unknown map implementations retain a coverage gap.
+
 Set invocation and lookups through `get`, `get-in` and `req!` use the stored
 element's type. An ordinary literal set can prove that a key is absent.
 Small literal sets with exact scalar
@@ -865,13 +1009,27 @@ remaining members. A one-argument call returns its input. With removal
 keys, `nil` and `false` yield `nil`. A set with an unknown comparator
 keeps lookup and `contains?` open even when the searched spelling differs
 from the known stored values.
-`set` accepts `nil` and proven ordinary vectors, fixed lists, and sets.
-For small collections of exact scalars it preserves membership evidence.
+`set` checks `nil`, strings and proven ordinary vectors, fixed lists, and sets.
+It preserves membership for small collections of exact scalars and for
+short strings whose UTF-16 units can be represented as character literals.
+That behavior carries through local function aliases, fixed `apply` spreads,
+and supported callbacks.
+Known non-seqable scalars report a type error at the argument and can
+reach an `IllegalArgumentException` catch. Open inputs leave a coverage gap.
 If equivalent inputs have different JVM representations, Parenox leaves
 the stored member unresolved because traversal and lookup can return
 different objects. For an ordinary set with exact members, `count` and
 the emptiness checks are exact. `first`, `seq`, `next`, and `rest` can use
 the number of members without assuming an iteration order.
+Two-argument `into` can extend a small ordinary set with a fixed collection
+of exact scalars. A stable `def` can preserve the resulting membership for
+other namespaces. When different JVM numeric classes represent equivalent
+members, traversal and lookup can expose different objects and the checker
+reports a coverage gap.
+`into` with the standard `cat` transducer flattens one level of fixed
+ordinary vectors and lists into a proven vector or small set. `nil` supplies
+no elements. A reached non-seqable input is an `IllegalArgumentException`,
+while open input shapes or hashing effects leave a coverage gap.
 Exact members of a small ordinary literal set remain available through
 source vars and EDN extern values. Changing membership can invalidate a
 dependent check even when the set's inferred element type stays the same.
@@ -879,6 +1037,9 @@ In a direct map destructuring binding, Clojure 1.13 evaluates the `:or`
 defaults before the value to destructure. A default can run even when its
 key is present or unused. A proven runtime failure in a default or initializer
 leaves later bindings and the body subject to compiler checks.
+After those expressions return, a known nil input with only ordinary
+optional keys binds nil or the default without introducing an exception path.
+A required key in the same shorthand patterns raises `IllegalArgumentException`.
 Variadic bindings such as `[x & {:keys [limit] :as opts}]` can use known
 keyword/value pairs, a single options map, or pairs followed by a literal map.
 With an open rest sequence, Parenox reports partial coverage for the map conversion.
@@ -887,6 +1048,40 @@ on the written binding. Dots in destructuring keys are allowed when the local
 name is valid. A named `fn` can use dots in its own name.
 An explicit `:import` can name a JVM class in the default package, such as
 `(:import SampleParser)`. The JVM resolves the class on the runtime classpath.
+Default JVM classes and supported Clojure interfaces such as
+`clojure.lang.IRecord` and `clojure.lang.IDeref` have type `java.lang.Class`
+when used as values. Class values from other imports may require the
+runtime classpath and report incomplete analysis.
+The standard `prefer-method` requires a JVM multimethod as its first
+argument and returns that multimethod. The checker recognizes stable
+source `defmulti` definitions and built-in multimethods such as
+`print-method`. Dispatch preferences and conflicts with existing
+preferences still report incomplete analysis.
+One-argument `atom` returns a JVM Atom. A stable `def` with an inert
+initializer retains that reference type across namespaces. The stored
+value can change independently. For `add-watch`, Parenox
+checks the reference and callback. A known Atom calls its watch with
+four arguments on update. A nil callback is skipped. The returned
+reference stays an Atom even when the callback will throw on update.
+Callback execution and the watch state report incomplete analysis.
+`reset!` on a known Atom returns the written value, preserving its exact
+type. Updates of shared atoms still report unchecked validators and watch
+callbacks. A direct update of a fresh one-argument `atom` has no such gap.
+For a plain `defrecord` with unhinted fields, the generated positional
+factory `->Record` preserves each field's input type, including nil
+and false. The check follows a loaded namespace and fixed spreads
+through `apply`. For a literal map, a fixed sequence of known entries,
+or nil, `map->Record` retains extra fields and supplies nil for absent
+record fields. A root write to `clojure.core/into` leaves the conversion
+from entries unchecked. Other input shapes, hinted fields and custom
+record implementations report incomplete analysis.
+In the defining file, the field-only JVM overloads `(Record. ...)`
+and `(new Record ...)` preserve the same field types. The checker
+recognizes the generated constructor arities. Metadata and extension
+arguments leave a coverage gap.
+The JVM `ns-unmap` requires a namespace or namespace symbol and an
+unqualified mapping name. It returns nil on success. Changes to the
+namespace mappings report a coverage gap.
 An unqualified name such as `step.next` can denote a JVM class. When Parenox
 can verify an ordinary function with that name in the current file or in a
 unique source namespace reached through `:refer`, it reports `PNX9001` at the
@@ -1079,6 +1274,17 @@ whether a literal matches the JVM's decimal or hexadecimal floating-point syntax
 `parse-uuid` returns a `UUID` or nil, and `uuid?` can refine that result.
 ASCII literals follow the JVM's UUID syntax, including short groups.
 Non-ASCII literals of plausible length retain both possible outcomes.
+
+`keyword` preserves exact keys for ordinary literal names, including small
+unions of namespace and name strings. This lets map lookups keep the type of
+the selected field. A single unsupported input type produces nil at runtime.
+The two-argument form expects a string or nil namespace and a non-nil string
+name. Constructor spellings that need separate JVM namespace and name values
+retain the general keyword type.
+`symbol` preserves ordinary literal names through string and keyword conversions.
+Its two-argument form keeps the namespace separate, so `(symbol nil "a/b")`
+has no namespace. Symbols constructed with a JVM null name report incomplete
+analysis of their behavior.
 
 A literal Boolean assignment to the core `*warn-on-reflection*` var in
 the opening block after a statically resolved `ns` is supported. The

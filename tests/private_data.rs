@@ -103,9 +103,9 @@ fn unused_private_bodies_outside_the_data_subset_keep_a_contract_gap() {
 }
 
 #[test]
-fn public_and_first_class_functions_still_need_contracts() {
+fn computed_public_and_first_class_private_functions_still_need_contracts() {
     for body in [
-        "(defn packet [x] {:value x})",
+        "(defn packet [x] {:value (identity x)})",
         r#"(defn- packet [x] {:value x})
            (defn uses-value {:t/sig '[:-> any?]} []
              (let [f packet] (f :ready)))"#,

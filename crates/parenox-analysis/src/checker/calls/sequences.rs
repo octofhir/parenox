@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use super::super::{
     Checker, Env, LiteralContainer, Value, exact_set_member, flow::has_closed_scalar_class,
-    literal_vector_value, nil_part,
+    literal_vector_value, maps::copy_map_fields, nil_part,
 };
-use super::{arrays::boxed_array_element, literal_equality, vectors::element_type};
-use crate::Diagnostic;
-use crate::reader::{Form, Span};
+use super::{WrittenBuiltin, arrays::boxed_array_element, literal_equality, vectors::element_type};
+use crate::reader::{Form, Kind, Span};
 use crate::types::{
     Compatibility, ExtraFields, IntegerClass, IntegerType, LengthBounds, MAX_TUPLE_ITEMS, MapType,
     Type,
 };
+use crate::{ContractOrigin, Diagnostic};
 
 #[derive(Clone, Copy)]
 enum ReadSequence {
@@ -226,6 +226,15 @@ fn exact_drop_count(count: &Type) -> Option<usize> {
         .then(|| usize::try_from(value.max(0)).unwrap_or(usize::MAX))
 }
 
+fn fixed_string_items(text: &str) -> Option<Vec<Type>> {
+    let items: Vec<_> = text
+        .encode_utf16()
+        .take(MAX_TUPLE_ITEMS + 1)
+        .map(|unit| char::from_u32(u32::from(unit)).map_or(Type::Character, Type::Char))
+        .collect();
+    (items.len() <= MAX_TUPLE_ITEMS).then_some(items)
+}
+
 fn slice_sequence_type(sequence: Type, slice: SequenceSlice) -> Type {
     match sequence {
         Type::Nil => slice.empty(),
@@ -428,6 +437,24 @@ fn conj_exact_set(collection: &Value, items: &[(Value, Span)]) -> Option<Value> 
     let mut result = Value::literal_set(members);
     result.notes.clone_from(&collection.notes);
     Some(result)
+}
+
+fn transient_set_members(previous: &[Type], items: &[Type]) -> Option<Vec<Type>> {
+    let mut members = previous.to_vec();
+    for item in items {
+        if let Some(previous) = members
+            .iter()
+            .find(|previous| literal_equality(previous, item) == Some(true))
+        {
+            if previous != item {
+                // Transient construction can keep different objects for seq and lookup.
+                return None;
+            }
+        } else {
+            members.push(item.clone());
+        }
+    }
+    Some(members)
 }
 
 fn disj_exact_set(collection: &Value, keys: &[(Value, Span)]) -> Option<Value> {
@@ -1366,12 +1393,19 @@ impl Checker<'_> {
         )
     }
 
-    pub(super) fn conj(&mut self, args: &[(Value, Span)]) -> Value {
+    pub(super) fn conj(
+        &mut self,
+        args: &[(Value, Span)],
+        written: Option<WrittenBuiltin<'_>>,
+    ) -> Value {
         let Some(((collection, span), items)) = args.split_first() else {
             return literal_vector_value(std::iter::empty(), 0, true);
         };
         if items.is_empty() {
             return collection.clone();
+        }
+        if collection.is_literal_map() && matches!(collection.known, Type::Map(_)) {
+            return self.conj_map(collection, items, written);
         }
         if let Some(result) = conj_exact_set(collection, items) {
             return result;
@@ -1401,7 +1435,99 @@ impl Checker<'_> {
         result
     }
 
+    fn conj_map(
+        &mut self,
+        initial: &Value,
+        items: &[(Value, Span)],
+        written: Option<WrittenBuiltin<'_>>,
+    ) -> Value {
+        let origin = ContractOrigin::builtin("clojure.core/conj");
+        let mut result = initial.clone();
+        for (index, (item, span)) in items.iter().enumerate() {
+            result = if matches!(item.known, Type::Map(_)) {
+                let Some(mut copied) = copy_map_fields(&[(result, *span), (item.clone(), *span)])
+                else {
+                    return self
+                        .unchecked_form(*span, "Cannot prove the map entries supplied to conj");
+                };
+                copied.notes.clone_from(&initial.notes);
+                copied
+            } else if let (Type::ListTuple(entries), Some(LiteralContainer::List(_)))
+            | (Type::SeqTuple(entries), Some(LiteralContainer::Positions(_))) =
+                (&item.known, &item.literal_container)
+            {
+                let written = written.and_then(|call| {
+                    let Kind::List(forms) = &call.operands.get(index + 1)?.kind else {
+                        return None;
+                    };
+                    let [head, elements @ ..] = forms.as_slice() else {
+                        return None;
+                    };
+                    (elements.len() == entries.len()
+                        && self.standard_core_name(head, call.env).as_deref()
+                            == Some("clojure.core/list"))
+                    .then_some(elements)
+                });
+                self.conj_map_sequence(result, (item, *span), entries, written, &origin)
+            } else {
+                self.append_map_entry(&result, item, *span, Some(&origin))
+            };
+            if result.stops_evaluation() || result.known == Type::Unknown {
+                break;
+            }
+        }
+        result
+    }
+
+    fn conj_map_sequence(
+        &mut self,
+        mut map: Value,
+        (source, source_span): (&Value, Span),
+        entries: &[Type],
+        written: Option<&[Form]>,
+        origin: &ContractOrigin,
+    ) -> Value {
+        for (index, ty) in entries.iter().enumerate() {
+            let entry = source.position_value(ty.clone(), index);
+            let span = written.map_or(source_span, |forms| forms[index].span);
+            if matches!(ty, Type::MapEntry(_)) {
+                map = self.append_map_entry(&map, &entry, span, Some(origin));
+                if map.stops_evaluation() || map.known == Type::Unknown {
+                    break;
+                }
+                continue;
+            }
+            if *ty == Type::Nil {
+                self.null_pointer();
+            } else if has_closed_scalar_class(ty)
+                || entry
+                    .literal_container
+                    .as_ref()
+                    .is_some_and(|proof| proof.proves_ordinary_collection_class(ty))
+            {
+                self.class_cast();
+            } else {
+                return self.unchecked_form(
+                    span,
+                    "Cannot prove this sequence element is a map entry for conj",
+                );
+            }
+            let mut diagnostic = Diagnostic::type_mismatch(
+                span,
+                "Element of a sequence supplied to conj",
+                "java.util.Map.Entry".into(),
+                entry.ty.to_string(),
+            );
+            diagnostic.contract = Some(origin.clone());
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Never);
+        }
+        map
+    }
+
     pub(super) fn set_from_collection(&mut self, (input, span): &(Value, Span)) -> Value {
+        const NAME: &str = "clojure.core/set";
+        let characters;
         let items = match &input.known {
             Type::Set(_) if input.is_literal_set() => return input.clone(),
             Type::Nil => &[],
@@ -1415,41 +1541,94 @@ impl Checker<'_> {
             {
                 items.as_ref()
             }
+            Type::String | Type::Str(_) => {
+                characters = match &input.known {
+                    Type::Str(text) => fixed_string_items(text),
+                    _ => None,
+                }
+                .unwrap_or_else(|| vec![Type::Character]);
+                characters.as_slice()
+            }
             Type::Unknown | Type::Never => return input.clone(),
-            _ => {
-                return self.unsupported(
+            ty if definitely_not_seqable(ty) => {
+                self.illegal_argument();
+                let mut diagnostic = Diagnostic::type_mismatch(
                     *span,
-                    "set analysis currently requires an ordinary vector, a fixed ordinary list, an ordinary set, or Nil",
+                    NAME,
+                    "Reducible, Seqable or Nil".into(),
+                    input.ty.to_string(),
+                );
+                diagnostic.contract = Some(ContractOrigin::builtin(NAME));
+                self.diagnostics.push(diagnostic);
+                return Value::new(Type::Never);
+            }
+            _ => {
+                return self.unchecked_form(
+                    *span,
+                    "set analysis needs a string, an ordinary vector, a fixed ordinary list, an ordinary set, or Nil",
                 );
             }
         };
         if items.len() > MAX_TUPLE_ITEMS
             || items.iter().any(|item| exact_set_member(item).is_none())
         {
-            self.may_throw();
+            if !matches!(input.known, Type::String | Type::Str(_)) {
+                self.may_throw();
+            }
             let mut result = Value::literal_set(items.to_vec());
             result.notes.clone_from(&input.notes);
             return result;
         }
-        let mut members = Vec::new();
-        for item in items {
-            if let Some(previous) = members
-                .iter()
-                .find(|previous| literal_equality(previous, item) == Some(true))
-            {
-                if previous != item {
-                    // Transient construction can keep different objects for seq and lookup.
-                    return self.unsupported(
-                        *span,
-                        "set analysis cannot represent different stored classes for equivalent members",
-                    );
-                }
-            } else {
-                members.push(item.clone());
-            }
-        }
+        let Some(members) = transient_set_members(&[], items) else {
+            return self.unchecked_form(
+                *span,
+                "set analysis cannot represent different stored classes for equivalent members",
+            );
+        };
         let mut result = Value::literal_set(members);
         result.notes.clone_from(&input.notes);
+        result
+    }
+
+    pub(super) fn append_set_inputs(
+        &mut self,
+        (target, target_span): &(Value, Span),
+        (source, source_span): &(Value, Span),
+        source_items: Option<&[Type]>,
+    ) -> Value {
+        if definitely_not_seqable(&source.known) {
+            self.illegal_argument();
+            let mut diagnostic = Diagnostic::type_mismatch(
+                *source_span,
+                "Source of into",
+                "Reducible, Seqable or Nil".into(),
+                source.ty.to_string(),
+            );
+            diagnostic.contract = Some(ContractOrigin::builtin("clojure.core/into"));
+            self.diagnostics.push(diagnostic);
+            return Value::new(Type::Never);
+        }
+        let Some(previous) = target.exact_set_members() else {
+            return self
+                .unchecked_form(*target_span, "into needs the ordinary set's exact members");
+        };
+        let Some(items) = source_items.filter(|items| {
+            items.len().saturating_add(previous.len()) <= MAX_TUPLE_ITEMS
+                && items.iter().all(|item| exact_set_member(item).is_some())
+        }) else {
+            return self.unchecked_form(
+                *source_span,
+                "into needs a small fixed source of exact scalar members for this set",
+            );
+        };
+        let Some(members) = transient_set_members(previous, items) else {
+            return self.unchecked_form(
+                *source_span,
+                "into cannot represent different stored classes for equivalent set members",
+            );
+        };
+        let mut result = Value::literal_set(members);
+        result.notes.clone_from(&target.notes);
         result
     }
 
@@ -1559,7 +1738,7 @@ impl Checker<'_> {
                 Type::union(parts.iter().map(|part| self.conj_type(part, items, span)))
             }
             Type::Map(_) => {
-                self.unsupported(span, "conj analysis for maps is not supported yet")
+                self.unchecked_form(span, "conj needs a proven ordinary map destination")
                     .known
             }
             Type::SpecCollection(_) => {
@@ -1852,18 +2031,8 @@ impl Checker<'_> {
                     result
                 }
             }
-            Type::Str(text) => {
-                let items: Vec<_> = text
-                    .encode_utf16()
-                    .take(MAX_TUPLE_ITEMS + 1)
-                    .map(|unit| char::from_u32(u32::from(unit)).map_or(Type::Character, Type::Char))
-                    .collect();
-                if items.len() <= MAX_TUPLE_ITEMS {
-                    op.fixed(&items)
-                } else {
-                    op.open(&Type::Character, 2)
-                }
-            }
+            Type::Str(text) => fixed_string_items(text)
+                .map_or_else(|| op.open(&Type::Character, 2), |items| op.fixed(&items)),
             Type::String => op.open(&Type::Character, 0),
             Type::JvmArray(class) if reads_array(name) => op.open(&boxed_array_element(*class), 0),
             Type::Map(map) => self.read_map_sequence(op, map, name, span),
@@ -2067,7 +2236,7 @@ pub(in crate::checker) fn narrow_seq_emptiness(ty: &Type, empty: bool) -> Type {
     }
 }
 
-fn counted_type(ty: &Type) -> Option<Type> {
+pub(in crate::checker) fn counted_type(ty: &Type) -> Option<Type> {
     const JVM_COUNT: Type = Type::Integral(IntegerType::FIXED_INT32);
     let size = match ty {
         Type::Nil => 0,

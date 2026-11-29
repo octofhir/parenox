@@ -1,4 +1,6 @@
 //! Function resolution, call-site inference and built-in calls.
+use std::sync::{Arc, OnceLock};
+
 mod apply;
 mod arithmetic;
 pub(super) use arithmetic::fold_fixed_integers;
@@ -16,17 +18,21 @@ mod interop;
 pub(super) use interop::{dot_form, is_modeled_string_member, new_arguments};
 mod lazy_map;
 mod macro_scopes;
+mod namespaces;
 mod parsing;
+mod records;
 mod reduction;
+mod references;
 mod search;
 mod sequences;
 mod strings;
 mod vectors;
 pub(super) use vectors::{element_type, narrow_vector_predicate, vector_predicate};
 
+use identifiers::IdentifierPart;
 pub(super) use identifiers::identifier_name;
 pub(super) use sequences::{
-    iteration_may_throw, narrow_emptiness, narrow_seq_emptiness, sequence_lengths,
+    counted_type, iteration_may_throw, narrow_emptiness, narrow_seq_emptiness, sequence_lengths,
 };
 pub(super) use strings::{concatenate_literal_strings, is_string_search};
 
@@ -43,15 +49,161 @@ use super::{
 };
 use crate::reader::{Form, Kind, Span};
 use crate::types::{
-    Arity, Compatibility, IntegerClass, IntegerType, JvmArrayClass, Signature, Type,
+    Arity, Compatibility, IntegerClass, IntegerType, JvmArrayClass, Parameter, Parameters,
+    Signature, Type,
 };
-use crate::{ContractOrigin, Diagnostic};
+use crate::{ContractKind, ContractOrigin, Diagnostic};
 use arrays::{array_constructor, primitive_array_setter};
 use combinators::CombinedCallable;
 use forms::CoreForm;
 use inline::{CallbackReturn, Fnil, InlineFunction, Partial, PreparedChoice};
 use interop::QualifiedJvmMember;
 use parsing::Parser;
+use references::RESET_ATOM;
+
+const CORE_IDENTITY: &str = "clojure.core/identity";
+const CORE_ASSOC: &str = "clojure.core/assoc";
+const CORE_CONJ: &str = "clojure.core/conj";
+const CORE_VECTOR: &str = "clojure.core/vector";
+const CORE_SET: &str = "clojure.core/set";
+const CORE_KEYWORD: &str = "clojure.core/keyword";
+const CORE_SYMBOL: &str = "clojure.core/symbol";
+
+fn inferred_function_result(
+    mut result: Value,
+    origin: &ContractOrigin,
+    container: Option<LiteralContainer>,
+) -> Value {
+    let note = match &origin.path {
+        Some(path) => format!(
+            "The result type was inferred from {} in {path}.",
+            origin.name
+        ),
+        None => format!("The result type was inferred from {}.", origin.name),
+    };
+    result.notes.push(note);
+    if result.literal_container.is_none() {
+        result.literal_container = container.filter(|proof| proof.matches_type(&result.known));
+    }
+    result
+}
+
+pub(super) fn first_class_builtin(name: &str) -> Option<Value> {
+    static ASSOC: OnceLock<Value> = OnceLock::new();
+    static CONJ: OnceLock<Value> = OnceLock::new();
+    static VECTOR: OnceLock<Value> = OnceLock::new();
+    static SET: OnceLock<Value> = OnceLock::new();
+    static KEYWORD: OnceLock<Value> = OnceLock::new();
+    static SYMBOL: OnceLock<Value> = OnceLock::new();
+    if name == CORE_SET {
+        return Some(
+            SET.get_or_init(|| Value {
+                contract: Some(Arc::new(ContractOrigin::builtin(CORE_SET))),
+                ..Value::new(Type::Function(
+                    [Signature {
+                        args: vec![Type::Unknown],
+                        rest: None,
+                        ret: Type::Set(Box::new(Type::Any)),
+                        parameters: None,
+                        nil_preserving: false,
+                    }]
+                    .into(),
+                ))
+            })
+            .clone(),
+        );
+    }
+    if let Some(constructor) = match name {
+        CORE_KEYWORD => Some(&KEYWORD),
+        CORE_SYMBOL => Some(&SYMBOL),
+        _ => None,
+    } {
+        return Some(
+            constructor
+                .get_or_init(|| {
+                    let (one_result, two_name, two_result) = if name == CORE_KEYWORD {
+                        (Type::Keyword.nilable(), Type::String, Type::Keyword)
+                    } else {
+                        (Type::Symbol, Type::String.nilable(), Type::Symbol)
+                    };
+                    let signatures = [
+                        (vec![Type::Any], one_result),
+                        (vec![Type::String.nilable(), two_name], two_result),
+                    ]
+                    .map(|(args, ret)| Signature {
+                        args,
+                        rest: None,
+                        ret,
+                        parameters: None,
+                        nil_preserving: false,
+                    });
+                    Value {
+                        contract: Some(Arc::new(ContractOrigin::builtin(name))),
+                        ..Value::new(Type::Function(signatures.into()))
+                    }
+                })
+                .clone(),
+        );
+    }
+    if let Some((entry, minimum)) = match name {
+        CORE_ASSOC => Some((&ASSOC, 3)),
+        CORE_CONJ => Some((&CONJ, 0)),
+        CORE_VECTOR => Some((&VECTOR, 0)),
+        _ => None,
+    } {
+        return Some(
+            entry
+                .get_or_init(|| Value {
+                    contract: Some(Arc::new(ContractOrigin::builtin(name))),
+                    ..Value::new(Type::Function(
+                        [Signature {
+                            args: vec![Type::Any; minimum],
+                            rest: Some(Type::Any),
+                            ret: if name == CORE_VECTOR {
+                                Type::Vector(Box::new(Type::Any))
+                            } else {
+                                Type::Any
+                            },
+                            parameters: None,
+                            nil_preserving: false,
+                        }]
+                        .into(),
+                    ))
+                })
+                .clone(),
+        );
+    }
+    if name != CORE_IDENTITY {
+        return arithmetic::arithmetic_value(name);
+    }
+    static IDENTITY: OnceLock<Value> = OnceLock::new();
+    Some(
+        IDENTITY
+            .get_or_init(|| {
+                let parameter = Arc::new(Parameter {
+                    owner: CORE_IDENTITY.into(),
+                    name: "a".into(),
+                    upper: None,
+                });
+                let ty = Type::Parameter(parameter.clone());
+                let signature = Signature {
+                    args: vec![ty.clone()],
+                    ret: ty,
+                    rest: None,
+                    parameters: Some(Arc::new(Parameters {
+                        binders: Box::new([parameter]),
+                        output: None,
+                    })),
+                    nil_preserving: false,
+                };
+                Value {
+                    contract: Some(Arc::new(ContractOrigin::builtin(CORE_IDENTITY))),
+                    ..Value::new(Type::Function([signature].into()))
+                }
+            })
+            .clone(),
+    )
+}
 
 enum Callable<'form, 'model> {
     Inline(InlineFunction<'form>),
@@ -527,6 +679,24 @@ impl<'model> Checker<'model> {
                         return self.unchecked_external_operator(&xs[0], env);
                     }
                     let resolved = self.model.resolve(name);
+                    if resolved == "clojure.core/into"
+                        && let Some(result) = self.collect_into(xs, span, env)
+                    {
+                        return result;
+                    }
+                    if self.globals.has_modeled_root_write(&resolved)
+                        && !(self.is_inlined_nil(name, &resolved)
+                            || (arithmetic::is_inlined_arithmetic(&resolved, xs.len() - 1)
+                                && self.model.can_use_standard_core(name, self.globals)))
+                    {
+                        self.eval_args(&xs[1..], env, false).for_each(drop);
+                        return self.unchecked_runtime_var(&resolved, xs[0].span);
+                    }
+                    if resolved == "clojure.spec.alpha/check-asserts"
+                        && self.model.standard_spec_assertion_flag(name, self.globals)
+                    {
+                        return self.spec_assertion_flag(&xs[1..], xs[0].span, span, env);
+                    }
                     if let Some(value) = self.spec_operation_call(&resolved, &xs[1..], span, env) {
                         return value;
                     }
@@ -534,20 +704,31 @@ impl<'model> Checker<'model> {
                         let stock = self.model.can_use_standard_core(name, self.globals);
                         return self.deref_call(&xs[1..], span, env, stock);
                     }
-                    if resolved == "clojure.core/into"
-                        && let Some(result) = self.collect_vector(xs, span, env)
+                    if resolved == "clojure.core/add-watch"
+                        && self.model.can_use_standard_core(name, self.globals)
                     {
-                        return result;
+                        return self.add_watch(&xs[1..], xs[0].span, span, env);
+                    }
+                    if resolved == "clojure.core/ns-unmap"
+                        && self.model.can_use_standard_core(name, self.globals)
+                    {
+                        return self.ns_unmap(&xs[1..], xs[0].span, span, env);
                     }
                     if let Some(form) = CoreForm::resolve(&resolved) {
                         return self.core_form(form, &resolved, xs, span, env, tail);
                     }
                     if self.is_available_builtin(name, &resolved) {
-                        if matches!(resolved.as_str(), "clojure.core/min" | "clojure.core/max") {
-                            return self.direct_extremum(&resolved, &xs[1..], span, env);
+                        if matches!(resolved.as_str(), "clojure.core/min" | "clojure.core/max")
+                            || (xs.len() > 3
+                                && matches!(
+                                    resolved.as_str(),
+                                    "clojure.core/+" | "clojure.core/-" | "clojure.core/*"
+                                ))
+                        {
+                            return self.direct_numeric_fold(&resolved, &xs[1..], span, env);
                         }
                         let args = self.typed_args(&xs[1..], env);
-                        return self.builtin(
+                        let mut result = self.builtin(
                             &resolved,
                             &args,
                             span,
@@ -557,6 +738,13 @@ impl<'model> Checker<'model> {
                                 env,
                             }),
                         );
+                        if result.known == Type::Boolean
+                            && let Some(truth) =
+                                self.count_comparison_result(name, &resolved, &xs[1..], env)
+                        {
+                            result.narrow(Type::Bool(truth));
+                        }
+                        return result;
                     }
                     if self
                         .model
@@ -716,7 +904,7 @@ impl<'model> Checker<'model> {
         {
             // A direct invocation casts the evaluated operator to IFn before
             // evaluating the operands. Its operands still have to compile.
-            let rejected = self.reject_call_target(&function.known, head.span);
+            let rejected = self.reject_call_target(function, head.span);
             self.eval_args(written, env, false).for_each(drop);
             return rejected;
         }
@@ -770,6 +958,9 @@ impl<'model> Checker<'model> {
         count: usize,
         span: Span,
     ) -> Value {
+        if !self.path_reachable {
+            return Value::new(Type::Never);
+        }
         if arities.iter().any(|arity| arity.accepts(count)) {
             return self.unchecked_function(name, span);
         }
@@ -781,8 +972,8 @@ impl<'model> Checker<'model> {
                 arity_counts(arities.iter().copied())
             ),
         );
-        self.may_throw();
-        Value::new(Type::Unknown)
+        self.arity_error();
+        Value::new(Type::Never)
     }
 
     pub(super) fn unchecked_core_function(&mut self, resolved: &str, span: Span) -> Value {
@@ -971,7 +1162,67 @@ impl<'model> Checker<'model> {
             return Value::new(Type::Never);
         }
         if function.known == Type::Nil || definitely_noncallable(&function.known) {
-            return self.reject_call_target(&function.known, head);
+            return self.reject_call_target(function, head);
+        }
+        if let Type::Function(signatures) = &function.known
+            && let Some(origin) = &function.contract
+            && origin.kind == ContractKind::Builtin
+            && (matches!(
+                origin.name.as_str(),
+                CORE_ASSOC | CORE_CONJ | CORE_VECTOR | CORE_SET | CORE_KEYWORD | CORE_SYMBOL
+            ) || arithmetic::is_variadic_arithmetic(&origin.name))
+        {
+            let result = if origin.name == CORE_ASSOC {
+                self.assoc_arguments(args, span, true)
+            } else {
+                self.builtin(&origin.name, args, span, None)
+            };
+            if self.type_query.is_some()
+                && let Some(original) = signatures
+                    .iter()
+                    .find(|signature| signature.arity().accepts(args.len()))
+            {
+                let signature = Signature {
+                    args: original.args.clone(),
+                    rest: original.rest.clone(),
+                    ret: result.known.clone(),
+                    parameters: None,
+                    nil_preserving: false,
+                };
+                self.observe_call(
+                    span,
+                    arguments,
+                    original,
+                    &signature,
+                    function.contract.as_ref(),
+                );
+            }
+            return result;
+        }
+        if let Type::Function(signatures) = &function.known
+            && function.contract.as_ref().is_some_and(|origin| {
+                origin.kind == ContractKind::Builtin && origin.name == CORE_IDENTITY
+            })
+        {
+            if self.type_query.is_some()
+                && let [(argument, _)] = args
+            {
+                let signature = Signature {
+                    args: vec![argument.known.clone()],
+                    ret: argument.known.clone(),
+                    rest: None,
+                    parameters: None,
+                    nil_preserving: false,
+                };
+                self.observe_call(
+                    span,
+                    arguments,
+                    &signatures[0],
+                    &signature,
+                    function.contract.as_ref(),
+                );
+            }
+            return self.builtin(CORE_IDENTITY, args, span, None);
         }
         let key_callable = key_callable_name(&function.known);
         if let Some(name) = key_callable
@@ -988,10 +1239,17 @@ impl<'model> Checker<'model> {
             self.arity_error();
             return Value::new(Type::Never);
         }
-        if function.known != Type::Never {
+        let inferred = function
+            .contract
+            .as_ref()
+            .filter(|origin| origin.kind == ContractKind::Inferred);
+        if function.known != Type::Never && inferred.is_none() {
             self.may_throw();
         }
         match &function.known {
+            Type::RecordFactory { fields, input } => {
+                self.record_factory(fields, *input, function, arguments, span)
+            }
             Type::Function(signatures) => {
                 let Some(signature) = signatures
                     .iter()
@@ -1022,14 +1280,27 @@ impl<'model> Checker<'model> {
                     );
                     diagnostic.contract = function.contract.as_deref().cloned();
                     self.diagnostics.push(diagnostic);
+                    if inferred.is_some() {
+                        self.arity_error();
+                        return Value::new(Type::Never);
+                    }
                     return Value::new(Type::Unknown);
                 };
                 if signature.parameters.is_some() {
                     return self.call_generic(signature, function, arguments, span);
                 }
+                let (branch, container) = inferred
+                    .and_then(|origin| self.model.inferred_result(self.globals, origin, args))
+                    .unwrap_or_default();
                 let specialized = args
                     .first()
-                    .and_then(|(value, _)| signature.specialize_nil_result(&value.known));
+                    .and_then(|(value, _)| signature.specialize_nil_result(&value.known))
+                    .or_else(|| {
+                        let ret = branch?;
+                        let mut signature = signature.clone();
+                        signature.ret = ret;
+                        Some(signature)
+                    });
                 let active = specialized.as_ref().unwrap_or(signature);
                 self.observe_call(
                     span,
@@ -1047,7 +1318,12 @@ impl<'model> Checker<'model> {
                 {
                     return Value::new(Type::Unknown);
                 }
-                Value::new(active.ret.clone())
+                inferred.map_or_else(
+                    || Value::new(active.ret.clone()),
+                    |origin| {
+                        inferred_function_result(Value::new(active.ret.clone()), origin, container)
+                    },
+                )
             }
             Type::Map(_) => {
                 if !(1..=2).contains(&args.len()) {
@@ -1095,22 +1371,25 @@ impl<'model> Checker<'model> {
                 }
             }
             Type::Unknown | Type::Never => Value::new(function.known.clone()),
+            Type::JvmMultiFn => self.unchecked_form(head, "Multimethod dispatch is unchecked"),
             _ => self.unsupported(head, format!("Calling {} is not supported", function.ty)),
         }
     }
 
-    fn reject_call_target(&mut self, target: &Type, span: Span) -> Value {
-        self.diagnostics.push(Diagnostic::type_mismatch(
+    fn reject_call_target(&mut self, target: &Value, span: Span) -> Value {
+        let mut diagnostic = Diagnostic::type_mismatch(
             span,
             "Call target",
             "Callable".into(),
-            target.inferred().to_string(),
-        ));
-        if *target == Type::Nil {
+            target.ty.to_string(),
+        );
+        if target.known == Type::Nil {
+            diagnostic.notes = target.notes.clone();
             self.null_pointer();
         } else {
             self.class_cast();
         }
+        self.diagnostics.push(diagnostic);
         Value::new(Type::Never)
     }
 
@@ -1195,6 +1474,11 @@ impl<'model> Checker<'model> {
                 }
                 None => {
                     let resolved = self.model.resolve(name);
+                    if self.globals.has_modeled_root_write(&resolved) {
+                        return prepare(Callable::Value(
+                            self.unchecked_runtime_var(&resolved, callee.span),
+                        ));
+                    }
                     if self.is_available_builtin(name, &resolved) {
                         return prepare(Callable::Builtin(resolved));
                     }
@@ -1246,6 +1530,9 @@ impl<'model> Checker<'model> {
                     | "clojure.core/not="
                     | "clojure.core/subvec"
                     | "clojure.core/str"
+                    | "clojure.core/+"
+                    | "clojure.core/-"
+                    | "clojure.core/*"
                     | "clojure.core/inc"
                     | "clojure.core/dec"
                     | "clojure.core/conj"
@@ -1254,10 +1541,23 @@ impl<'model> Checker<'model> {
                     | "clojure.core/max"
                     | "clojure.core/fn?"
                     | "clojure.core/ifn?"
+                    | "clojure.core/nil?"
+                    | "clojure.core/some?"
+                    | "clojure.core/atom"
+                    | RESET_ATOM
+                    | CORE_VECTOR
+                    | CORE_SET
+                    | CORE_ASSOC
+                    | CORE_KEYWORD
+                    | CORE_SYMBOL
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
                 && !is_string_parser(resolved))
                 || self.model.can_use_standard_core(spelling, self.globals))
+    }
+
+    pub(super) fn is_inlined_nil(&self, spelling: &str, resolved: &str) -> bool {
+        resolved == "clojure.core/nil?" && self.model.can_use_standard_core(spelling, self.globals)
     }
 
     pub(super) fn standard_core_name(&self, head: &Form, env: &Env) -> Option<String> {
@@ -1265,6 +1565,7 @@ impl<'model> Checker<'model> {
         let resolved = self.model.resolve(name);
         (resolved.starts_with("clojure.core/")
             && self.model.can_use_standard_core(name, self.globals)
+            && !self.globals.has_modeled_root_write(&resolved)
             && !env.contains_key(name)
             && self
                 .model
@@ -1427,7 +1728,10 @@ impl<'model> Checker<'model> {
             if matches!(
                 diagnostic.code.as_str(),
                 "PNX2322" | "PNX2554" | "PNX2801" | "PNX9004"
-            ) {
+            ) || (matches!(name, CORE_CONJ | CORE_SET)
+                && diagnostic.code == "PNX9001"
+                && diagnostic.severity == "warning")
+            {
                 diagnostic
                     .contract
                     .get_or_insert_with(|| ContractOrigin::builtin(name));
@@ -1446,6 +1750,9 @@ impl<'model> Checker<'model> {
             .iter()
             .any(|arity| arity.accepts(args.len()));
         let returns = call_returns(args);
+        if name == CORE_ASSOC {
+            return self.assoc_arguments(args, span, true);
+        }
         if !arity_ok {
             let rejected_at_compile_time = written.is_some_and(|call| {
                 name == "clojure.lang.MapEntry/create"
@@ -1493,23 +1800,53 @@ impl<'model> Checker<'model> {
         if let Some(parser) = Parser::for_name(name) {
             return self.parse_string(name, parser, &args[0]);
         }
-        let arithmetic = arithmetic::fixed_result(name, args);
-        if arithmetic.is_none()
-            && matches!(name, "clojure.core/inc" | "clojure.core/dec")
-            && arithmetic::excludes_number(&args[0].0)
-        {
-            let (argument, span) = &args[0];
-            self.expect(argument, &Type::Number, *span, name);
-            if nil_part(&argument.known) != Type::Never {
-                self.null_pointer();
+        if let Some(part) = IdentifierPart::for_name(name) {
+            if self.globals.project_namespaces.contains("clojure.core") {
+                return self
+                    .unsupported(span, format!("{name} requires the standard JVM function"));
             }
-            if !argument.known.subtype_of(&Type::Nil) {
-                self.class_cast();
+            return self.check_identifier(name, part, &args[0]);
+        }
+        if name == CORE_KEYWORD {
+            return self.make_keyword(args);
+        }
+        if name == CORE_SYMBOL {
+            return self.make_symbol(args);
+        }
+        if matches!(name, "clojure.core/key" | "clojure.core/val") {
+            if self.globals.project_namespaces.contains("clojure.core") {
+                return self
+                    .unsupported(span, format!("{name} requires the standard JVM function"));
             }
-            return Value::new(Type::Never);
+            return self.map_entry_item(name, &args[0]);
+        }
+        if name == "clojure.core/prefer-method" {
+            if self.globals.project_namespaces.contains("clojure.core") {
+                return self.unsupported(span, "prefer-method requires the standard JVM function");
+            }
+            return self.prefer_method(&args[0]);
+        }
+        if name == "clojure.core/atom" {
+            return if args.len() == 1 {
+                Value::new(Type::JvmAtom)
+            } else {
+                self.unchecked_form(span, "Atom options and validator behavior are unchecked")
+            };
+        }
+        if name == RESET_ATOM {
+            return self.reset_atom(args, written);
+        }
+        if name == CORE_VECTOR {
+            return super::literal_vector_value(
+                args.iter().map(|(value, _)| value.clone()),
+                args.len(),
+                true,
+            );
+        }
+        if arithmetic::is_arithmetic(name) {
+            return self.numeric_arithmetic(name, args);
         }
         if self.throws.is_some()
-            && arithmetic.is_none()
             && !matches!(
                 name,
                 "clojure.core/ex-info"
@@ -1524,7 +1861,6 @@ impl<'model> Checker<'model> {
                     | "clojure.core/aset"
                     | "clojure.core/aclone"
                     | "clojure.core/str"
-                    | "clojure.core/name"
                     | "clojure.core/map?"
                     | "clojure.core/vector?"
                     | "clojure.core/any?"
@@ -1535,7 +1871,7 @@ impl<'model> Checker<'model> {
                     | "clojure.core/cons"
                     | "clojure.core/conj"
                     | "clojure.core/peek"
-                    | "clojure.core/set"
+                    | CORE_SET
                     | "clojure.core/seq"
                     | "clojure.core/range"
                     | "clojure.core/take"
@@ -1665,10 +2001,10 @@ impl<'model> Checker<'model> {
             "clojure.core/subvec" => return self.subvec(args),
             "clojure.core/list" => return sequences::list_value(args),
             "clojure.core/cons" => return self.cons(args),
-            "clojure.core/conj" => return self.conj(args),
+            "clojure.core/conj" => return self.conj(args, written),
             "clojure.core/peek" => return self.peek(&args[0]),
             "clojure.core/merge" => return self.merge(args, span),
-            "clojure.core/set" => return self.set_from_collection(&args[0]),
+            CORE_SET => return self.set_from_collection(&args[0]),
             "clojure.core/disj" => return self.disj(args),
             "clojure.core/dissoc" => return self.dissoc(args),
             "clojure.core/find" => return self.find_entry(&args[0], &args[1]),
@@ -1699,20 +2035,6 @@ impl<'model> Checker<'model> {
             }
             "clojure.core/keys" | "clojure.core/vals" => {
                 return self.map_sequence_call(name, &args[0]);
-            }
-            "clojure.core/+" | "clojure.core/-" | "clojure.core/*" | "clojure.core/inc"
-            | "clojure.core/dec" => {
-                for (value, span) in args {
-                    self.expect(value, &Type::Number, *span, name);
-                }
-                if let Some(result) = arithmetic {
-                    if result.may_overflow {
-                        self.arithmetic_exception();
-                    }
-                    result.ty
-                } else {
-                    Type::Number
-                }
             }
             "clojure.core/long" => {
                 self.expect(
@@ -1769,11 +2091,6 @@ impl<'model> Checker<'model> {
                 Type::Vector(Box::new(Type::String))
             }
             "clojure.core/str" => self.str_result(args),
-            "clojure.core/name" if self.globals.project_namespaces.contains("clojure.core") => {
-                self.may_throw();
-                return self.unsupported(span, "name requires the standard clojure.core function");
-            }
-            "clojure.core/name" => self.name_result(&args[0].0.known),
             "clojure.core/map?" if self.globals.project_namespaces.contains("clojure.core") => {
                 self.may_throw();
                 return self.unsupported(span, "map? requires the standard clojure.core predicate");
@@ -1798,18 +2115,6 @@ impl<'model> Checker<'model> {
                 .into(),
             ),
             "clojure.core/any?" => Type::Bool(true),
-            "clojure.core/key" | "clojure.core/val" => {
-                let (entry, span) = &args[0];
-                let index = usize::from(name == "clojure.core/val");
-                if let Some(item) = entry.known.entry_item(index) {
-                    return entry.position_value(item, index);
-                }
-                let mut diagnostic =
-                    Diagnostic::type_mismatch(*span, name, "MapEntry".into(), entry.ty.to_string());
-                diagnostic.notes = entry.notes.clone();
-                self.diagnostics.push(diagnostic);
-                Type::Unknown
-            }
             "clojure.core/count" => return self.count(&args[0]),
             "clojure.core/nil?" => {
                 if args[0].0.ty == Type::Nil {
@@ -1907,6 +2212,7 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/str"
         | "clojure.core/conj"
         | "clojure.core/list"
+        | CORE_VECTOR
         | "clojure.core/merge"
         | "clojure.core/concat"
         | "clojure.core/interleave" => &[Arity::Variadic(0)],
@@ -1915,15 +2221,17 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/not="
         | "clojure.core/disj"
         | "clojure.core/dissoc"
+        | "clojure.core/atom"
         | "clojure.core/min"
         | "clojure.core/max" => &[Arity::Variadic(1)],
+        CORE_ASSOC => &[Arity::Variadic(3)],
         "clojure.core/nth"
         | "clojure.core/subvec"
         | "clojure.core/ex-info"
         | "clojure.string/index-of"
         | "clojure.string/last-index-of"
         | "clojure.string/split" => &[Arity::Fixed(2), Arity::Fixed(3)],
-        "clojure.string/replace" => &[Arity::Fixed(3)],
+        "clojure.string/replace" | "clojure.core/prefer-method" => &[Arity::Fixed(3)],
         "clojure.core/dedupe" | "clojure.core/distinct" => &[Arity::Fixed(0), Arity::Fixed(1)],
         "clojure.core/aget" => &[Arity::Variadic(2)],
         "clojure.core/aset" => &[Arity::Variadic(3)],
@@ -1936,8 +2244,9 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/interpose"
         | "clojure.core/repeat"
         | "clojure.core/take-nth" => &[Arity::Fixed(1), Arity::Fixed(2)],
-        "clojure.string/join" => &[Arity::Fixed(1), Arity::Fixed(2)],
+        "clojure.string/join" | CORE_KEYWORD | CORE_SYMBOL => &[Arity::Fixed(1), Arity::Fixed(2)],
         "clojure.core/cons"
+        | RESET_ATOM
         | "clojure.core/split-at"
         | "clojure.core/take-last"
         | "clojure.lang.MapEntry/create"
@@ -1988,6 +2297,8 @@ pub(super) fn definitely_noncallable(ty: &Type) -> bool {
     // classes whose values cannot implement that interface.
     match ty {
         Type::Pattern
+        | Type::JvmClass
+        | Type::JvmAtom
         | Type::Integer(_)
         | Type::Integral(IntegerType {
             class: IntegerClass::Fixed | IntegerClass::IntOrLong | IntegerClass::BigInt,
@@ -2001,6 +2312,8 @@ pub(super) fn definitely_noncallable(ty: &Type) -> bool {
 pub(super) fn callable_predicate(ty: &Type, proof: Option<&LiteralContainer>, ifn: bool) -> Type {
     match ty {
         Type::Never => Type::Never,
+        Type::JvmMultiFn => Type::Bool(ifn),
+        Type::RecordFactory { .. } => Type::Bool(true),
         Type::Union(parts) => Type::union(
             parts
                 .iter()
@@ -2131,6 +2444,9 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/long"
             | "clojure.core/str"
             | "clojure.core/name"
+            | "clojure.core/namespace"
+            | CORE_KEYWORD
+            | CORE_SYMBOL
             | "clojure.core/map?"
             | "clojure.core/vector?"
             | "clojure.core/identity"
@@ -2148,6 +2464,11 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/not="
             | "clojure.core/key"
             | "clojure.core/val"
+            | "clojure.core/prefer-method"
+            | "clojure.core/atom"
+            | RESET_ATOM
+            | CORE_VECTOR
+            | CORE_ASSOC
             | "clojure.core/count"
             | "clojure.core/range"
             | "clojure.core/take"
@@ -2188,7 +2509,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/vals"
             | "clojure.core/conj"
             | "clojure.core/peek"
-            | "clojure.core/set"
+            | CORE_SET
             | "clojure.core/merge"
             | "clojure.core/disj"
             | "clojure.core/dissoc"

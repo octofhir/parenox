@@ -169,3 +169,27 @@ fn assoc_invalidates_a_child_that_may_be_replaced() {
     assert_eq!(error.code, "PNX2322");
     assert_eq!(error.actual.as_deref(), Some(":hit | :missing"));
 }
+#[test]
+fn truthiness_guards_keep_associative_operations_on_open_values_opaque() {
+    let source = r#"(ns demo)
+(defn correct {:t/sig '[:-> #{"ready"}]} []
+  (when-let [value {:title "ready"}] (get value :title)))
+(defn wrong {:t/sig '[:-> string?]} []
+  (get false :title 42))
+(defn read-open {:t/sig '[t/any :-> t/any]} [input]
+  (when-let [value input] (get value :title)))
+(defn contains-open {:t/sig '[t/any :-> t/any]} [input]
+  (when-let [value input] (contains? value :title)))
+(defn write-open {:t/sig '[t/any :-> t/any]} [input]
+  (when-let [value input] (assoc value :title "ready")))"#;
+    let report = parenox::Session::default().check("demo.clj", source);
+    let [wrong, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(wrong.code, "PNX2322");
+    assert_eq!(wrong.span.start.line, 5);
+    assert_eq!(wrong.actual.as_deref(), Some("Number"));
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.span.start.line, 11);
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "value");
+}

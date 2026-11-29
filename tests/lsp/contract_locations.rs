@@ -15,10 +15,14 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
 (defn cast {:t/sig '[string? :-> string?]} [text] text)
 (defn promote [text] text)
 (s/fdef promote :args (s/cat :text string?) :ret string?)
+(defrecord Label [text enabled])
+(defn defaults [] {:enabled false})
 "#;
     let source = r#"(ns app (:require [provider :as p]))
 (defn cast-bad {:t/sig '[:-> string?]} [] (p/cast 1))
 (defn promote-bad {:t/sig '[:-> string?]} [] (p/promote 2))
+(defn record-bad {:t/sig '[:-> t/any]} [] (p/->Label "text"))
+(defn arity-bad {:t/sig '[:-> t/any]} [] (p/defaults :extra))
 "#;
     let shifted = format!(
         "; new heading\n{}",
@@ -68,12 +72,14 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|finding| finding["code"] == "PNX2322")
+            .filter(|finding| finding["code"] == "PNX2322" || finding["code"] == "PNX2554")
             .collect();
-        assert_eq!(findings.len(), 2, "{params}");
+        assert_eq!(findings.len(), 4, "{params}");
         for (finding, (declaring_form, anchor)) in findings.into_iter().zip([
             ("{:t/sig", "'[string? :-> string?]"),
             ("(s/fdef", "promote"),
+            ("(defrecord", "Label"),
+            ("(defn defaults", "defaults"),
         ]) {
             let (line, row) = text
                 .lines()
@@ -98,10 +104,10 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
             primary.push(primary_finding);
         }
     }
-    let (primary, remainder) = primary.as_chunks::<2>();
+    let (primary, remainder) = primary.as_chunks::<4>();
     assert!(remainder.is_empty());
-    for pair in &primary[1..] {
-        assert_eq!(pair, &primary[0]);
+    for group in &primary[1..] {
+        assert_eq!(group, &primary[0]);
     }
     assert_eq!(fs::read_to_string(provider_file).unwrap(), declaration);
 }

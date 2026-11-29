@@ -1,5 +1,31 @@
 use parenox::{Session, Source};
 
+#[test]
+fn collection_count_checks_exact_counted_lengths_and_open_sequence_lengths() {
+    let source = r#"(ns demo.count (:require [clojure.spec.alpha :as s]))
+(defn pair {:t/sig '[(s/coll-of int? :kind vector? :count 2) :-> int?]} [values]
+  (nth values 1))
+(defn good {:t/sig '[:-> int?]} [] (pair [0 1]))
+(defn wrong {:t/sig '[:-> int?]} [] (pair [0 1 2]))
+(defn lazy-sequence
+  {:t/sig '[(s/coll-of int? :kind seq? :count 2 :min-count 3)
+            :-> (s/coll-of int? :kind seq? :min-count 3)]}
+  [values] values)"#;
+    let report = Session::default().check("counted.clj", source);
+    let [error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "[0 1 2]"
+    );
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "2");
+    assert!(gap.message.contains("counted"));
+}
+
 const MODEL: Source<'_> = Source {
     path: "model.clj",
     source: r#"(ns model (:require [clojure.spec.alpha :as s]))

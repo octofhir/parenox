@@ -717,6 +717,19 @@ impl Session {
                 cache.update_runtime_loads(&runtime_loads);
             }
         }
+        let mut globals = Globals::default();
+        for namespace in namespaces.keys() {
+            globals.register_namespace(namespace);
+        }
+        if !namespaces.contains_key("clojure.core") {
+            for (_, cache) in &entries[..count] {
+                if let Some(declarations) = &cache.declarations {
+                    declarations.collect_root_writes(&cache.forms, |namespace, name| {
+                        globals.register_root_write(namespace, name);
+                    });
+                }
+            }
+        }
         self.specs.update(
             order
                 .iter()
@@ -732,20 +745,40 @@ impl Session {
                 .collect(),
             namespaces.contains_key("clojure.set"),
             namespaces.contains_key("clojure.core"),
-        );
-        let mut globals = Globals::with_specs(&self.specs, runtime_loads);
-        for namespace in namespaces.keys() {
-            globals.register_namespace(namespace);
-        }
-        if !namespaces.contains_key("clojure.core") {
-            for (_, cache) in &entries[..count] {
-                if let Some(declarations) = &cache.declarations {
-                    declarations.collect_root_writes(&cache.forms, |namespace, name| {
-                        globals.register_root_write(namespace, name);
-                    });
+            |namespace, local| {
+                let Some(&index) = namespaces.get(namespace) else {
+                    return ProjectCall::Unknown;
+                };
+                let cache = &entries[index].1;
+                if !built[index]
+                    || ambiguous.contains(namespace)
+                    || cache.snapshot != self.snapshot
+                    || cache.parse_error.is_some()
+                    || globals.has_root_write(namespace, local)
+                {
+                    return ProjectCall::Unknown;
                 }
-            }
-        }
+                cache
+                    .declarations
+                    .as_ref()
+                    .map_or(ProjectCall::Unknown, |declarations| {
+                        let call = declarations.project_call(&cache.forms, local, 1);
+                        if matches!(
+                            call,
+                            ProjectCall::Function {
+                                expected_arity: Some(_),
+                                ..
+                            }
+                        ) && !declarations.has_stable_arity_surface(&cache.forms)
+                        {
+                            ProjectCall::Unknown
+                        } else {
+                            call
+                        }
+                    })
+            },
+        );
+        globals.load_specs(&self.specs, runtime_loads);
         for (source, cache) in &mut entries[count..] {
             if cache.parse_error.is_none()
                 && cache
@@ -879,11 +912,17 @@ impl Session {
                             {
                                 ProjectCall::Unknown
                             } else {
-                                call
+                                call.with_source_proof(Some(&globals), namespace, name)
                             }
                         },
-                        |form, name| {
-                            model.check_top_level_contract_call(form, name, &globals, source.source)
+                        |form, name, source_macro| {
+                            model.check_top_level_contract_call(
+                                form,
+                                name,
+                                &globals,
+                                source.source,
+                                source_macro,
+                            )
                         },
                     );
                     if !calls.is_empty() {

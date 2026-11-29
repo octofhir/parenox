@@ -144,7 +144,7 @@ fn recursion_unused_helpers_and_first_class_uses_require_explicit_contracts() {
         "(defn- f [x] (g x)) (defn- g [x] (f x)) (defn entry {:t/sig '[number? :-> number?]} [x] (f x))",
         "(defn- unused [x] (inc x))",
         "(defn- f [x] x) (defn entry {:t/sig '[:-> number?]} [] (let [g f] (g 1)))",
-        "(defn public [x] x)",
+        "(defn public [x] (inc x))",
     ] {
         let report = check(source);
         assert!(!report.ok && !report.complete, "{source}: {report:#?}");

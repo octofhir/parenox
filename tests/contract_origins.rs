@@ -124,7 +124,8 @@ fn externs_cannot_override_modeled_functions_or_macros() {
             (defn lookup {:t/sig '[:-> number?]} [] (get {:id 1} :id))
             (defn thread {:t/sig '[:-> number?]} [] (-> 1 inc))
             (defn checked-name {:t/sig '[:-> #{\"abc\"}]} [] (name :demo/abc))
-            (defn unmodeled {:t/sig '[:-> string?]} [] (namespace :demo/abc))",
+            (defn checked-namespace {:t/sig '[:-> #{\"demo\"}]} [] (namespace :demo/abc))
+            (defn unmodeled {:t/sig '[:-> symbol?]} [] (gensym \"label-\"))",
     };
     let externs = Source {
         path: "externs.edn",
@@ -133,18 +134,20 @@ fn externs_cannot_override_modeled_functions_or_macros() {
                   clojure.core/-> [number? :-> string?]
                   clojure.string/upper-case [number? :-> number?]
                   clojure.core/name [keyword? :-> string?]
-                  clojure.core/namespace [keyword? :-> string?]}",
+                  clojure.core/namespace [number? :-> number?]
+                  clojure.core/gensym [string? :-> symbol?]}",
     };
     let report = Session::default().check_project(&[app], Some(externs));
     assert_eq!(report.files[0].diagnostics.len(), 1, "{report:#?}");
     assert_eq!(report.files[0].diagnostics[0].code, "PNX2322");
-    assert_eq!(report.files[1].diagnostics.len(), 5, "{report:#?}");
+    assert_eq!(report.files[1].diagnostics.len(), 6, "{report:#?}");
     for (diagnostic, name) in report.files[1].diagnostics.iter().zip([
         "clojure.core/inc",
         "clojure.core/get",
         "clojure.core/->",
         "clojure.string/upper-case",
         "clojure.core/name",
+        "clojure.core/namespace",
     ]) {
         assert_eq!(diagnostic.code, "PNX2790");
         assert_eq!(

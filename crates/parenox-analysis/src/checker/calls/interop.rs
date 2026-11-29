@@ -155,6 +155,11 @@ impl Checker<'_> {
         if let Some(value) = self.jvm_string_call(head, forms, span, env) {
             return Some(value);
         }
+        if let Some(class) = head.strip_suffix('.')
+            && let Some(value) = self.jvm_record_constructor(class, forms, span, env)
+        {
+            return Some(value);
+        }
         let (receiver, member, args) = if head == "." {
             let Some((receiver, member, args)) = dot_form(forms) else {
                 self.error(
@@ -463,6 +468,11 @@ impl Checker<'_> {
             self.error("PNX1001", span, "new requires a JVM class name");
             return Value::new(Type::Unknown);
         };
+        if let Some(class) = forms[0].symbol()
+            && let Some(value) = self.jvm_record_constructor(class, args, span, env)
+        {
+            return value;
+        }
         self.unmodeled_jvm_call(None, args, span, env)
     }
 
@@ -587,6 +597,11 @@ impl Checker<'_> {
                 Type::Str(text) => {
                     i32::try_from(text.encode_utf16().count()).map_or(Type::Number, Type::Integer)
                 }
+                Type::BoundedCollection(collection, bounds)
+                    if collection.subtype_of(&Type::String) && bounds.max == Some(bounds.min) =>
+                {
+                    i32::try_from(bounds.min).map_or(Type::Number, Type::Integer)
+                }
                 _ => Type::Number,
             },
             StringMethod::CharAt => {
@@ -638,20 +653,26 @@ impl Checker<'_> {
 
     fn string_char_at(&mut self, text: &Type, index: &Value, span: Span) -> Type {
         self.expect(index, &Type::Number, span, "String.charAt index");
-        self.may_throw();
         let Some(index) = index.known.exact_integer_value() else {
+            self.may_throw();
             return Type::Character;
         };
         if index >= 0 {
-            if !matches!(text, Type::Str(_)) {
+            if !text.subtype_of(&Type::String) {
+                self.may_throw();
                 return Type::Character;
             }
             match text.indexed_item(index) {
                 Some(IndexedItem::Present(item)) => return item.clone(),
                 Some(IndexedItem::PresentChar(value)) => return Type::Char(value),
-                _ => {}
+                Some(IndexedItem::Absent(_)) => {}
+                _ => {
+                    self.may_throw();
+                    return Type::Character;
+                }
             }
         }
+        self.may_throw();
         self.error(
             "PNX2801",
             span,

@@ -2695,7 +2695,7 @@ fn signature_help_tracks_source_arities_and_unsaved_argument_positions() {
         "(defn execute [] (p/run \"🦀\" (p/inner {:value 9}) 3 4))\n",
         "(run 10)\n",
         "(p/defaults  )\n",
-        "(defn local [] (let [run identity] (run 100)))\n",
+        "(defn local [] (let [run (read-line)] (run 100)))\n",
         "'(p/run 101)\n",
     );
     fs::write(&caller, source).unwrap();
@@ -3429,14 +3429,34 @@ fn checker_diagnostics_match_cli_after_unsaved_portable_edit() {
     let saved = r#"(ns portable (:require [clojure.spec.alpha :as s]))
 (defn label ([] "") ([x] x))
 (s/fdef label :args (s/alt :empty (s/cat) :one (s/cat :x string?)) :ret string?)
-(defn exercise {:t/sig '[:-> boolean?]} []
+(defn exercise {:t/sig '[boolean? :-> boolean?]} [flag]
   #?(:clj (label "ok") :cljrs (label))
   (for [x [1]] (inc x))
+  (name :status/ready)
+  (namespace :status/ready)
+  (val (find {:ready false} :ready))
   (.startsWith "hello" "he"))
+(defn dispatch {:t/sig '[boolean? :-> string?]} [flag]
+  (let [render (cond flag label :else label)]
+    (render)))
+(defn increment {:t/sig '[:-> number?]} []
+  (let [{:keys [amount] :or {amount 0}} nil]
+    (+ amount 1)))
 "#;
     let edited = saved
         .replace("(label \"ok\")", "(label 42)")
         .replace("[x [1]]", "[x [\"bad\"]]")
+        .replace("(name :status/ready)", "(name (if flag :status/ready 42))")
+        .replace(
+            "(namespace :status/ready)",
+            "(namespace (if flag :status/ready \"status/ready\"))",
+        )
+        .replace(
+            "(val (find {:ready false} :ready))",
+            "(val (when flag (find {:ready false} :ready)))",
+        )
+        .replace("(cond flag label :else label)", "(cond flag label)")
+        .replace(":keys [amount] :or {amount 0}", ":keys [amount]")
         .replace("\"hello\" \"he\"", "\"hello\" nil");
     fs::write(&path, saved).unwrap();
     let file = uri(&path);
@@ -3480,12 +3500,26 @@ fn checker_diagnostics_match_cli_after_unsaved_portable_edit() {
     let checked: Value = serde_json::from_slice(&output.stdout).unwrap();
     let cli = checked["diagnostics"].as_array().unwrap();
     let lsp = diagnostics(2);
-    assert_eq!(cli.len(), 3, "{cli:?}");
+    assert_eq!(cli.len(), 8, "{cli:?}");
     assert_eq!(cli.len(), lsp.len(), "{lsp:?}");
     for (cli, lsp) in cli.iter().zip(lsp) {
         assert_eq!(cli["code"], "PNX2322");
         assert_eq!(lsp["code"], cli["code"]);
-        assert_eq!(lsp["message"], cli["message"]);
+        if cli["expected"] == "Callable" || cli["contract"]["name"] == "clojure.core/+" {
+            let explanation = if cli["expected"] == "Callable" {
+                "The cond returns Nil when no test is truthy.".to_owned()
+            } else {
+                let binding_line = cli["span"]["start"]["line"].as_u64().unwrap() - 1;
+                format!(
+                    "Map destructuring on line {binding_line} binds amount to Nil because the input is Nil and :amount has no default."
+                )
+            };
+            assert_eq!(cli["notes"], json!([explanation]));
+            let expected = format!("{}\n{explanation}", cli["message"].as_str().unwrap());
+            assert!(lsp["message"].as_str().unwrap().starts_with(&expected));
+        } else {
+            assert_eq!(lsp["message"], cli["message"]);
+        }
         assert_eq!(lsp["severity"], 1);
         for (lsp_pos, cli_pos) in [("start", "start"), ("end", "end")] {
             let point = &cli["span"][cli_pos];

@@ -5,6 +5,92 @@ fn check(source: &str) -> Report {
 }
 
 #[test]
+fn local_jvm_record_constructors_use_the_written_field_types() {
+    let source = r#"(ns demo)
+(defrecord Label [text enabled])
+(defn literal {:t/sig '[:-> #{"ready"}]} [] (:text (Label. "ready" false)))
+(defn long-form {:t/sig '[:-> #{false}]} [] (:enabled (new Label "ready" false)))
+(defn bad {:t/sig '[:-> t/any]} [] (Label. "too few"))
+(defn extra-arguments {:t/sig '[:-> t/any]} [] (new Label "ready" false nil {}))
+(defn class-value {:t/sig '[:-> java.lang.Class]} [] Label)"#;
+    let report = check(source);
+    let [declaration, error, gap] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(declaration.code, "PNX9001");
+    assert_eq!(error.code, "PNX2554");
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "(Label. \"too few\")"
+    );
+    assert_eq!(error.contract.as_ref().unwrap().name, "demo/->Label");
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.span.start.line, 6);
+    assert!(gap.message.contains("metadata"));
+}
+
+#[test]
+fn jvm_record_constructor_inference_is_withheld_after_a_macro_root_write() {
+    let source = Source {
+        path: "demo.clj",
+        source: r#"(ns demo)
+(defrecord Label [text enabled])
+(defn ready {:t/sig '[:-> #{"ready"}]} [] (:text (Label. "ready" false)))
+(defn independent {:t/sig '[:-> #{false}]} [] false)"#,
+    };
+    let mutation = Source {
+        path: "changed.clj",
+        source: "(ns changed) (alter-var-root #'clojure.core/defrecord (constantly (fn [& _] nil)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[source], None);
+    assert_eq!(original.files[0].diagnostics.len(), 1, "{original:#?}");
+    let sources = [source, mutation];
+    let warm = session.check_project(&sources, None);
+    let cold = Session::default().check_project(&sources, None);
+    assert_eq!(warm.files[0].stats.checked_functions, 1);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    assert!(
+        warm.files[0].diagnostics.iter().any(|finding| {
+            finding.span.start.line == 3
+                && finding.message.contains("outside the supported member set")
+        }),
+        "{warm:#?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&warm.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+}
+
+#[test]
+fn shipped_class_literals_have_the_class_type() {
+    let source = r#"(ns demo (:import [example Loader]))
+(defn dispatch-key {:t/sig '[:-> java.lang.Class]} [] clojure.lang.IRecord)
+(defn java-key {:t/sig '[:-> java.lang.Class]} [] java.lang.String)
+(defn local-wins {:t/sig '[string? :-> string?]} [String] String)
+(defn bad {:t/sig '[:-> java.lang.Class]} [] "IRecord")
+(defn external {:t/sig '[:-> t/any]} [] Loader)"#;
+    let report = check(source);
+    let findings = report.diagnostics.as_slice();
+    let [mismatch, gap] = findings else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(mismatch.code, "PNX2322");
+    assert_eq!(mismatch.expected.as_deref(), Some("java.lang.Class"));
+    assert_eq!(
+        &source[mismatch.span.start.offset..mismatch.span.end.offset],
+        "\"IRecord\""
+    );
+    assert_eq!(gap.code, "PNX9001");
+    assert_eq!(gap.severity, "warning");
+    assert_eq!(
+        &source[gap.span.start.offset..gap.span.end.offset],
+        "Loader"
+    );
+}
+
+#[test]
 fn input_stream_read_supports_direct_overloads_and_callback_uses() {
     let report = check(
         r#"

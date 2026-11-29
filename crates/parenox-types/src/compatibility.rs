@@ -129,6 +129,7 @@ impl Type {
             (Type::Unknown, _) | (_, Type::Unknown) => Unproven,
             (Type::Any, Type::Never) => Mismatch,
             (Type::Any, _) => Unproven,
+            (Type::JvmMultiFn | Type::RecordFactory { .. }, Type::Function(_)) => Unproven,
             (
                 Type::BoundedCollection(actual, actual_bounds),
                 Type::BoundedCollection(expected, bounds),

@@ -14,7 +14,7 @@ pub(super) type Encoded = Result<String, &'static str>;
 
 pub(crate) type SourceLiterals<'a> = BTreeMap<String, (&'a str, Encoded)>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LiteralExtern {
     pub ty: Type,
     pub edn: String,
@@ -80,6 +80,9 @@ impl Model {
             } else {
                 match self.captured_initializers.get(&index) {
                     Some(CapturedInitializer::FixedLong(value)) => Ok(value.to_string()),
+                    Some(CapturedInitializer::InertCall(_)) => {
+                        Err("The initializer returns a runtime object that cannot be exported as EDN data")
+                    }
                     Some(CapturedInitializer::Form(form)) => {
                         encode(form, source, &self.names, Context::Initializer)
                     }

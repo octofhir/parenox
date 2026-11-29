@@ -1,4 +1,5 @@
 //! Control flow, type narrowing and core threading forms.
+mod counts;
 mod selectors;
 mod spec_guards;
 
@@ -621,7 +622,10 @@ impl Checker<'_> {
                 returns && condition.known.falsey() != Type::Never && fallthrough.reachable();
         }
         if reachable {
-            branches.push(Value::new(Type::Nil));
+            branches.push(Value::with_notes(
+                Type::Nil,
+                vec!["The cond returns Nil when no test is truthy.".into()],
+            ));
         }
         Value::union_branches(branches)
     }
@@ -951,12 +955,20 @@ impl Checker<'_> {
         {
             return None;
         }
-        let op = self.model.resolve(op);
-        (op.starts_with("clojure.core/")
-            || op == "clojure.string/blank?"
-            || is_string_search(&op)
-            || self.is_spec_validation(&op))
-        .then_some(op)
+        let resolved = self.model.resolve(op);
+        if (self.globals.has_modeled_root_write(&resolved) && !self.is_inlined_nil(op, &resolved))
+            || (matches!(
+                resolved.as_str(),
+                "clojure.core/nil?" | "clojure.core/some?"
+            ) && !self.model.can_use_standard_core(op, self.globals))
+        {
+            return None;
+        }
+        (resolved.starts_with("clojure.core/")
+            || resolved == "clojure.string/blank?"
+            || is_string_search(&resolved)
+            || self.is_spec_validation(&resolved))
+        .then_some(resolved)
     }
 
     pub(super) fn narrow_completed_string_search(&self, form: &Form, env: &mut Env) {
@@ -1070,6 +1082,9 @@ impl Checker<'_> {
             }
             return;
         };
+        if self.narrow_count_comparison(head, &op, args, truth, env) {
+            return;
+        }
         match (op.as_str(), args) {
             (op, _) if is_string_search(op) => self.narrow_completed_string_search(test, env),
             ("clojure.core/contains?", _) => self.narrow_contains(args, truth, env),

@@ -1,26 +1,21 @@
 //! JVM fixed-precision arithmetic shared by ordinary and prepared calls.
-use super::{Checker, Env, Value, nil_part};
-use crate::reader::{Form, Span};
-use crate::types::{IntegerClass, IntegerType, Type};
+use std::sync::{Arc, OnceLock};
 
-pub(super) struct FixedResult {
-    pub ty: Type,
-    pub may_overflow: bool,
+use super::{Checker, Env, Value, nil_part};
+use crate::ContractOrigin;
+use crate::reader::{Form, Span};
+use crate::types::{IntegerClass, IntegerType, Signature, Type};
+
+struct FixedResult {
+    ty: Type,
+    may_overflow: bool,
 }
 
-pub(super) fn fixed_result(name: &str, args: &[(Value, Span)]) -> Option<FixedResult> {
+fn fixed_result(name: &str, args: &[(Value, Span)]) -> Option<FixedResult> {
     let operation = Operation::core(name)?;
     let fixed = Type::Integral(IntegerType::FIXED);
     if !args.iter().all(|(value, _)| value.known.subtype_of(&fixed)) {
         return None;
-    }
-    if matches!(operation, Operation::Add | Operation::Multiply)
-        && let [(value, _)] = args
-    {
-        return Some(FixedResult {
-            ty: value.known.clone(),
-            may_overflow: false,
-        });
     }
     let exact = args.iter().map(|(value, _)| value.known.exact_long_value());
     match operation.fold(exact) {
@@ -35,6 +30,70 @@ pub(super) fn fixed_result(name: &str, args: &[(Value, Span)]) -> Option<FixedRe
             may_overflow: true,
         }),
     }
+}
+
+pub(super) fn is_arithmetic(name: &str) -> bool {
+    Operation::core(name).is_some()
+}
+
+pub(super) fn is_variadic_arithmetic(name: &str) -> bool {
+    matches!(name, "clojure.core/+" | "clojure.core/-" | "clojure.core/*")
+}
+
+pub(super) fn is_inlined_arithmetic(name: &str, arity: usize) -> bool {
+    match name {
+        "clojure.core/+" | "clojure.core/*" => arity >= 2,
+        "clojure.core/-" => arity >= 1,
+        _ => false,
+    }
+}
+
+pub(super) fn arithmetic_value(name: &str) -> Option<Value> {
+    static ADD: OnceLock<Value> = OnceLock::new();
+    static SUBTRACT: OnceLock<Value> = OnceLock::new();
+    static MULTIPLY: OnceLock<Value> = OnceLock::new();
+    let (cached, identity) = match name {
+        "clojure.core/+" => (&ADD, Some(0)),
+        "clojure.core/-" => (&SUBTRACT, None),
+        "clojure.core/*" => (&MULTIPLY, Some(1)),
+        _ => return None,
+    };
+    Some(
+        cached
+            .get_or_init(|| {
+                let signature = |args, rest, ret| Signature {
+                    args,
+                    rest,
+                    ret,
+                    parameters: None,
+                    nil_preserving: false,
+                };
+                let unary = if identity.is_some() {
+                    Type::Number.nilable()
+                } else {
+                    Type::Number
+                };
+                let mut signatures = vec![
+                    signature(vec![unary.clone()], None, unary),
+                    signature(vec![Type::Number; 2], Some(Type::Number), Type::Number),
+                ];
+                if let Some(identity) = identity {
+                    signatures.insert(
+                        0,
+                        signature(
+                            Vec::new(),
+                            None,
+                            Type::exact_long(identity, IntegerClass::IntOrLong),
+                        ),
+                    );
+                }
+                Value {
+                    contract: Some(Arc::new(ContractOrigin::builtin(name))),
+                    ..Value::new(Type::Function(signatures.into()))
+                }
+            })
+            .clone(),
+    )
 }
 
 pub(in crate::checker) fn fold_fixed_integers(
@@ -97,6 +156,68 @@ pub(super) fn integer_comparison(name: &str) -> Option<fn(i64, i64) -> bool> {
 }
 
 impl Checker<'_> {
+    pub(super) fn numeric_arithmetic(&mut self, name: &str, args: &[(Value, Span)]) -> Value {
+        if matches!(name, "clojure.core/+" | "clojure.core/*")
+            && let [(value, span)] = args
+        {
+            // The unary functions only cast to java.lang.Number. A JVM cast
+            // preserves both the original object and a null reference.
+            let expected = Type::Number.nilable();
+            if value.known.subtype_of(&expected) {
+                return value.clone();
+            }
+            self.expect(value, &expected, *span, name);
+            self.class_cast();
+            return Value::new(
+                if excludes_number(value) && nil_part(&value.known) == Type::Never {
+                    Type::Never
+                } else {
+                    value
+                        .known
+                        .known_intersection(&expected)
+                        .unwrap_or(expected)
+                },
+            );
+        }
+        let [(_, origin), _, remaining @ ..] = args else {
+            return self.arithmetic_step(name, args);
+        };
+        let mut result = self.arithmetic_step(name, &args[..2]);
+        for next in remaining {
+            if result.stops_evaluation() {
+                break;
+            }
+            result = self.arithmetic_step(name, &[(result, *origin), next.clone()]);
+        }
+        result
+    }
+
+    fn arithmetic_step(&mut self, name: &str, args: &[(Value, Span)]) -> Value {
+        for (value, span) in args {
+            self.expect(value, &Type::Number, *span, name);
+        }
+        if args.iter().any(|(value, _)| excludes_number(value)) {
+            if args
+                .iter()
+                .any(|(value, _)| nil_part(&value.known) != Type::Never)
+            {
+                self.null_pointer();
+            }
+            if args.iter().all(|(value, _)| value.known != Type::Nil) {
+                self.class_cast();
+            }
+            return Value::new(Type::Never);
+        }
+        if let Some(result) = fixed_result(name, args) {
+            if result.may_overflow {
+                self.arithmetic_exception();
+            }
+            return Value::new(result.ty);
+        }
+        self.may_throw();
+        Value::new(Type::Number)
+    }
+
     pub(super) fn compare_numbers(
         &mut self,
         name: &str,
@@ -151,30 +272,24 @@ impl Checker<'_> {
         })
     }
 
-    pub(super) fn direct_extremum(
+    pub(super) fn direct_numeric_fold(
         &mut self,
         name: &str,
         forms: &[Form],
         span: Span,
         env: &Env,
     ) -> Value {
-        let Some((first, rest)) = forms.split_first() else {
+        let [first, rest @ ..] = forms else {
             return self.builtin(name, &[], span, None);
         };
-        let mut result = (self.infer(first, env), first.span);
+        let mut result = self.infer(first, env);
         for form in rest {
-            // The JVM compiler inlines direct variadic min/max as nested
-            // comparisons. A failed pair prevents evaluation of later operands.
-            let next = self.infer_path(form, env, result.0.known != Type::Never, false);
-            if next.known == Type::Never {
-                result.0 = next;
-                continue;
-            }
-            let start = self.diagnostics.len();
-            result.0 = self.extremum_pair(name, &result, &(next, form.span));
-            self.note_builtin_contract(start, name);
+            // Variadic arithmetic and min/max inline as nested JVM calls.
+            // A failed pair prevents evaluation of later operands.
+            let next = self.infer_path(form, env, !result.stops_evaluation(), false);
+            result = self.builtin(name, &[(result, first.span), (next, form.span)], span, None);
         }
-        result.0
+        result
     }
 
     pub(super) fn extremum(&mut self, name: &str, args: &[(Value, Span)]) -> Value {

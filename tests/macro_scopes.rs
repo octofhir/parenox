@@ -120,6 +120,37 @@ fn a_binding_is_not_visible_in_its_own_initializer_or_after_the_macro() {
 }
 
 #[test]
+fn let_like_scope_binds_destructured_names_and_resolves_eager_defaults() {
+    let source = Source {
+        path: "scoped.clj",
+        source: r#"(ns scoped (:require [vendor.bindings :as v]))
+(defn render {:t/sig '[:-> nil?]} []
+  (v/with-bindings [[first-label & more] ["one" "two"]
+                    {:keys [label] :or {label first-label}} {:label (first more)}]
+    (str first-label label))
+  (v/with-bindings [{:keys [name] :or {name missing-default}} {:name "ready"}]
+    (str name))
+  nil)"#,
+    };
+    let report = Session::default().check_project(&[source], Some(EXTERNS));
+    let findings = &report.files[0].diagnostics;
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect::<Vec<_>>(),
+        ["PNX9009", "PNX9009", "PNX2304"],
+        "{report:#?}"
+    );
+    assert!(findings[0].message.contains("Only lexical scope"));
+    let span = findings[2].span;
+    assert_eq!(
+        &source.source[span.start.offset..span.end.offset],
+        "missing-default"
+    );
+}
+
+#[test]
 fn lexical_scope_does_not_assume_body_types_or_copy_recur_edges() {
     let app = Source {
         path: "app.clj",
@@ -258,6 +289,158 @@ fn a_public_source_macro_can_use_its_declared_lexical_scope() {
 }
 
 #[test]
+fn fn_like_macro_checks_top_level_destructured_bodies_with_a_scope_contract() {
+    let provider = Source {
+        path: "service.clj",
+        source: "(ns demo.service) (defmacro operation [tag & declarations] nil)",
+    };
+    let external = Source {
+        path: "macros.edn",
+        source: "{demo.service/operation {:macro :fn-like}}",
+    };
+    let consumer = Source {
+        path: "app.clj",
+        source: r#"(ns demo.app (:require [demo.service :as svc]))
+(svc/operation :status
+  "Renders the status."
+  {:group :public}
+  [{:keys [status]}]
+  (str status))
+(svc/operation :error [value] (str vaule))
+(svc/operation :opaque [ignored] (inc "possibly unevaluated"))"#,
+    };
+    let mut session = Session::default();
+    let report = session.check_project(&[consumer, provider], Some(external));
+    let diagnostics = &report.files[0].diagnostics;
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|item| item.code.as_str())
+            .collect::<Vec<_>>(),
+        ["PNX9009", "PNX9009", "PNX2304", "PNX9009"],
+        "{report:#?}"
+    );
+    let typo = &diagnostics[2];
+    assert_eq!(
+        &consumer.source[typo.span.start.offset..typo.span.end.offset],
+        "vaule",
+    );
+    assert_eq!(
+        typo.contract.as_ref().unwrap().name,
+        "demo.service/operation"
+    );
+
+    let missing = session.check_project(&[consumer, provider], None);
+    assert!(
+        missing.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code == "PNX9001"),
+        "{missing:#?}"
+    );
+    let restored = session.check_project(&[consumer, provider], Some(external));
+    assert_eq!(
+        serde_json::to_value(&restored.files[0].diagnostics).unwrap(),
+        serde_json::to_value(diagnostics).unwrap(),
+    );
+
+    let ordinary = Source {
+        source: "(ns demo.service) (defn operation [tag & values] nil)",
+        ..provider
+    };
+    let report = session.check_project(&[consumer, ordinary], Some(external));
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code == "PNX9001"),
+        "{report:#?}"
+    );
+
+    let unavailable = consumer.source.replace(":as svc", ":as-alias svc");
+    let unavailable = Source {
+        source: &unavailable,
+        ..consumer
+    };
+    let report = session.check_project(&[unavailable, provider], Some(external));
+    assert_eq!(report.files[0].diagnostics.len(), 3, "{report:#?}");
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code == "PNX9003"),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn typed_fn_like_macro_checks_the_body_and_keeps_expansion_unchecked() {
+    let provider = Source {
+        path: "typed_service.clj",
+        source: "(ns demo.service)
+                 (defmacro operation [tag params & body] (list* 'fn params body))
+                 (defn run [value] value)",
+    };
+    let external = Source {
+        path: "macro_types.edn",
+        source: "{demo.service/operation {:macro :fn-like :sig [string? :-> string?]}}",
+    };
+    let consumer = Source {
+        path: "typed_use.clj",
+        source: r#"(ns demo.app (:require [demo.service :as svc]))
+(svc/operation :good [label] (subs label 1))
+(svc/operation :bad-use [label] (inc label))
+(svc/operation :bad-return [label] false)
+(svc/operation :bad-arity [label extra] label)
+(svc/operation :opaque [label] (svc/run label))"#,
+    };
+    let report = Session::default().check_project(&[consumer, provider], Some(external));
+    let findings = &report.files[0].diagnostics;
+    assert!(!report.files[0].complete);
+    let errors = findings
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .map(|finding| {
+            let span = finding.span;
+            (
+                finding.code.as_str(),
+                span.start.line,
+                &consumer.source[span.start.offset..span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        [
+            ("PNX2322", 3, "label"),
+            ("PNX2322", 4, "false"),
+            ("PNX2554", 5, "[label extra]"),
+        ],
+        "{report:#?}"
+    );
+    assert!(findings.iter().any(|finding| finding.code == "PNX9002"
+        && finding.span.start.line == 6
+        && finding.severity == "warning"));
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|finding| finding.code == "PNX9009")
+            .count(),
+        5,
+        "{report:#?}"
+    );
+    let reordered = Source {
+        source: "{demo.service/operation {:sig [string? :-> string?] :macro :fn-like}}",
+        ..external
+    };
+    let report = Session::default().check_project(&[consumer, provider], Some(reordered));
+    assert_eq!(
+        serde_json::to_value(&report.files[0].diagnostics).unwrap(),
+        serde_json::to_value(findings).unwrap(),
+    );
+}
+
+#[test]
 fn invalid_descriptions_and_invocations_report_their_own_spans() {
     for (source, code) in [
         ("{vendor/m {:macro :for-like}}", "PNX9001"),
@@ -276,14 +459,14 @@ fn invalid_descriptions_and_invocations_report_their_own_spans() {
     let app = Source {
         path: "app.clj",
         source: "(ns app (:require [vendor.bindings :as v]))
-          (defn f {:t/sig '[:-> string?]} [] (v/with-bindings [[x] []] x))
+          (defn f {:t/sig '[:-> string?]} [] (v/with-bindings [false []] false))
           (defn g {:t/sig '[:-> string?]} [] (v/with-bindings [x] x))
           (defn h {:t/sig '[:-> string?]} [] v/with-bindings)",
     };
     let report = Session::default().check_project(&[app], Some(EXTERNS));
     let diagnostics = &report.files[0].diagnostics;
     assert_eq!(diagnostics.len(), 3, "{report:#?}");
-    for (finding, text) in diagnostics.iter().zip(["[x]", "[x]", "v/with-bindings"]) {
+    for (finding, text) in diagnostics.iter().zip(["false", "[x]", "v/with-bindings"]) {
         assert_eq!(finding.code, "PNX9009");
         assert_eq!(
             &app.source[finding.span.start.offset..finding.span.end.offset],
