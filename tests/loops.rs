@@ -91,6 +91,7 @@ fn checks_tail_position_after_core_macro_expansion() {
         "(loop [i 0] (if true i (some-> i recur)))",
         "(loop [i 0] (cond-> i false recur))",
         "(loop [i 0] (if true i (as-> i n (recur n))))",
+        "(loop [i 0] (if true i (as-> [i] [n] (recur n))))",
         "(loop [i 0] (if true i (-> (recur i))))",
         "(loop [i 0] (let [recur 3] (if true i (recur i))))",
         "(loop [i 0] (let [loop #{0}] (loop i)))",

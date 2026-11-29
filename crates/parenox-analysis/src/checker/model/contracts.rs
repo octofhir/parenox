@@ -1,6 +1,11 @@
 //! Annotated signatures and function declarations.
 use std::collections::BTreeMap;
 
+pub(super) fn has_inline_override(inline: Option<&Form>) -> bool {
+    // The JVM compiler casts a non-nil :inline value to IFn, including false.
+    inline.is_some_and(|form| !matches!(form.without_metadata().kind, Kind::Nil))
+}
+
 fn record_factory_fields(fields: &[Form]) -> Option<Vec<String>> {
     if fields.len() > crate::checker::function_forms::MAX_FIXED_PARAMETERS {
         return None;
@@ -88,6 +93,13 @@ fn callback_map_argument(ty: &Type, callback_slot: &impl Fn(&Type) -> bool, dept
 }
 
 impl Model {
+    pub(crate) fn has_source_arity_origin(&self, origin: &crate::ContractOrigin) -> bool {
+        self.unchecked_functions
+            .get(&origin.name)
+            .and_then(|function| function.arities.as_deref())
+            .is_some_and(|arities| arities.origin == *origin)
+    }
+
     pub(crate) fn has_record_factory_origin(&self, origin: &crate::ContractOrigin) -> bool {
         self.literals
             .get(&origin.name)
@@ -208,11 +220,12 @@ impl Model {
         };
         let metadata = |key| attribute(key).or_else(|| xs[1].metadata(key));
         let opaque_callable = || {
-            [":dynamic", ":inline", ":macro"].iter().any(|key| {
-                metadata(key).is_some_and(|form| {
-                    !matches!(form.without_metadata().kind, Kind::Nil | Kind::Bool(false))
+            has_inline_override(metadata(":inline"))
+                || [":dynamic", ":macro"].iter().any(|key| {
+                    metadata(key).is_some_and(|form| {
+                        !matches!(form.without_metadata().kind, Kind::Nil | Kind::Bool(false))
+                    })
                 })
-            })
         };
         let signature = metadata(":t/sig");
         let guard = metadata(":t/guard").filter(|guard| {
@@ -279,11 +292,7 @@ impl Model {
             };
             let arities = (source_arities_known && !opaque_callable())
                 .then(|| clauses.keys().copied().collect());
-            self.remember_unchecked_function(
-                name,
-                symbol,
-                super::UncheckedFunction { arities, private },
-            );
+            self.remember_unchecked_function(name, symbol, arities, private);
             self.error("PNX9002", span, message);
             return;
         }
@@ -312,11 +321,7 @@ impl Model {
             let Some(spec_signatures) = self.parse_fdef(fdef, source, globals) else {
                 let arities = (source_arities_known && !opaque_callable())
                     .then(|| arities.keys().copied().collect());
-                self.remember_unchecked_function(
-                    name,
-                    symbol,
-                    super::UncheckedFunction { arities, private },
-                );
+                self.remember_unchecked_function(name, symbol, arities, private);
                 return;
             };
             if let Some((signatures, _, _)) = &declared
@@ -403,14 +408,7 @@ impl Model {
     pub(super) fn read_unchecked_function(&mut self, name_form: &Form, op: &str, private: bool) {
         let symbol = name_form.symbol().unwrap();
         if let Some(name) = self.definition_name(symbol, name_form.span, op) {
-            self.remember_unchecked_function(
-                name,
-                symbol,
-                super::UncheckedFunction {
-                    arities: None,
-                    private,
-                },
-            );
+            self.remember_unchecked_function(name, symbol, None, private);
         }
     }
 
@@ -463,10 +461,8 @@ impl Model {
         self.remember_unchecked_function(
             name,
             symbol,
-            super::UncheckedFunction {
-                arities: stable.then(|| Arc::<[Arity]>::from([factory.arity])),
-                private: false,
-            },
+            stable.then(|| Box::<[Arity]>::from([factory.arity])),
+            false,
         );
     }
 
@@ -474,16 +470,29 @@ impl Model {
         &mut self,
         name: String,
         symbol: &str,
-        value: super::UncheckedFunction,
+        arities: Option<Box<[Arity]>>,
+        private: bool,
     ) {
         self.names.refers.remove(symbol);
         self.unchecked_functions
             .entry(name)
             .and_modify(|function| {
                 function.arities = None;
-                function.private |= value.private;
+                function.private |= private;
             })
-            .or_insert(value);
+            .or_insert_with_key(|name| super::UncheckedFunction {
+                arities: arities.map(|counts| {
+                    Arc::new(super::SourceArities {
+                        counts,
+                        origin: crate::ContractOrigin {
+                            name: name.clone(),
+                            kind: ContractKind::SourceArity,
+                            path: Some(self.path.clone()),
+                        },
+                    })
+                }),
+                private,
+            });
     }
 
     pub(super) fn parse_signatures(
@@ -689,7 +698,7 @@ impl Model {
                 self.error(
                     "PNX9001",
                     binder.span,
-                    "Expected a type parameter name or (name :< primitive-type)",
+                    "Expected a type parameter name or (name :< bound)",
                 );
                 return None;
             }
@@ -706,32 +715,30 @@ impl Model {
             return None;
         };
         let upper = if let Some(form) = upper {
-            if form.symbol().is_none() {
+            let ty = if form.symbol().is_some() {
+                let ty = self.contract_type(form, source, None, globals);
+                match ty {
+                    Type::Number
+                    | Type::String
+                    | Type::Boolean
+                    | Type::Character
+                    | Type::Keyword
+                    | Type::Symbol => Some(ty),
+                    Type::Unknown => return None, // contract_type already reported this bound.
+                    _ => None,
+                }
+            } else {
+                super::type_forms::literal_int_in_domain(&self.names, form, source)
+            };
+            let Some(ty) = ty else {
                 self.error(
                     "PNX9001",
                     form.span,
-                    "A type parameter bound must be a primitive predicate",
+                    "A type parameter bound must be a primitive predicate or a literal s/int-in range",
                 );
                 return None;
-            }
-            let ty = self.contract_type(form, source, None, globals);
-            match ty {
-                Type::Number
-                | Type::String
-                | Type::Boolean
-                | Type::Character
-                | Type::Keyword
-                | Type::Symbol => Some(ty),
-                Type::Unknown => return None, // contract_type already reported this bound.
-                _ => {
-                    self.error(
-                        "PNX9001",
-                        form.span,
-                        "A type parameter bound must be a primitive predicate",
-                    );
-                    return None;
-                }
-            }
+            };
+            Some(ty)
         } else {
             None
         };

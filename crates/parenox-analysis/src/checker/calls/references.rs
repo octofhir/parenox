@@ -271,9 +271,12 @@ fn accepts_watch_arity(callback: &PreparedCallable<'_, '_>) -> Option<bool> {
                 .keys()
                 .any(|arity| arity.accepts(WATCH_ARITY)),
         ),
-        Callable::Unchecked { arities, .. } => {
-            Some(arities.iter().any(|arity| arity.accepts(WATCH_ARITY)))
-        }
+        Callable::Unchecked { arities, .. } => Some(
+            arities
+                .counts
+                .iter()
+                .any(|arity| arity.accepts(WATCH_ARITY)),
+        ),
         Callable::Builtin(name) => Some(
             builtin_arities(name)
                 .iter()

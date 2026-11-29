@@ -74,6 +74,132 @@ fn scopes_dynamic_presence_to_both_bindings() {
 }
 
 #[test]
+fn dynamic_presence_follows_the_exact_nested_dictionary_and_key_binding() {
+    for (expression, expected) in [
+        ("(get (:labels owner) k)", None),
+        ("(get-in (:labels owner) [k])", None),
+        ("(get-in owner [:labels k])", None),
+        ("(get-in owner [:labels k] :missing)", None),
+        ("(let [saved (:labels owner)] (get saved k))", None),
+        ("(get (:other owner) k)", Some("PNX2322")),
+        ("(get (:labels owner) other-key)", Some("PNX2322")),
+        (
+            "(let [owner other-owner] (get (:labels owner) k))",
+            Some("PNX2322"),
+        ),
+        (
+            "(let [k other-key] (get (:labels owner) k))",
+            Some("PNX2322"),
+        ),
+    ] {
+        let source = format!(
+            "(s/def ::labels (s/map-of string? string?))
+             (defn f {{:t/sig '[{{:labels ::labels :other ::labels}} string? {{:labels ::labels}} string? :-> string?]}}
+               [owner k other-owner other-key]
+               (if (contains? (:labels owner) k) (subs {expression} 0) \"missing\"))"
+        );
+        let report = check(&source);
+        assert!(report.complete, "{expression}: {report:#?}");
+        let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, expected.as_slice(), "{expression}: {report:#?}");
+    }
+
+    let report = check(
+        r#"(defn f {:t/sig '[{:labels (s/map-of string? (s/nilable string?))} string? :-> string?]}
+  [owner k]
+  (if (contains? (:labels owner) k) (subs (get (:labels owner) k) 0) "missing"))"#,
+    );
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("Nil | String"));
+
+    let report = check(
+        r#"(s/def ::labels (s/map-of string? string?))
+(s/def ::owner (s/keys :opt-un [::labels]))
+(defn f {:t/sig '[::owner string? :-> string?]} [owner k]
+  (if (contains? (get owner :labels {"fallback" "ok"}) k)
+    (subs (get-in owner [:labels k]) 0)
+    "missing"))"#,
+    );
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.actual.as_deref(), Some("Nil | String"));
+}
+
+#[test]
+fn failed_nested_contains_makes_required_lookup_a_proven_error() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn f {:t/sig '[{:labels (s/map-of string? string?)} string? :-> string?]}
+  [owner k]
+  (if (contains? (:labels owner) k)
+    "present"
+    (req! (:labels owner) k)))"#;
+    let report = Session::default().check("demo.clj", source);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert!(report.complete);
+    assert_eq!(error.code, "PNX2741");
+    assert_eq!(&source[error.span.start.offset..error.span.end.offset], "k");
+    assert!(error.message.contains("`k`"));
+    assert!(
+        error
+            .help
+            .as_deref()
+            .is_some_and(|help| help.contains("contains?"))
+    );
+}
+
+#[test]
+fn saved_contains_result_refines_the_same_dictionary_and_key() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn present {:t/sig '[{:labels (s/map-of string? string?)} string? :-> string?]} [owner k]
+  (let [present? (contains? (:labels owner) k) saved present?]
+    (if saved (subs (get-in owner [:labels k]) 0) "missing")))
+(defn absent {:t/sig '[(s/map-of string? number?) string? :-> #{:present :missing}]} [m k]
+  (let [present? (contains? m k)]
+    (if present? :present (get m k :missing))))
+(defn optional {:t/sig '[(t/map {:opt {:title string?}}) :-> string?]} [m]
+  (let [present? (contains? m :title)]
+    (if-not present? "missing" (subs (:title m) 0))))
+(defn explicit-true {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (let [present? (contains? m k)]
+    (if (= true present?) (subs (get m k) 0) "missing")))
+(defn explicit-false {:t/sig '[(s/map-of string? number?) string? :-> #{:present :missing}]} [m k]
+  (let [present? (contains? m k)]
+    (if (false? present?) (get m k :missing) :present)))"#;
+    let report = Session::default().check("map_keys.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_saved_contains_result_requires_a_truth_test_and_the_original_binding() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn non-nil {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (let [present? (contains? m k)]
+    (if (some? present?) (subs (get m k) 0) "missing")))
+(defn rebound {:t/sig '[(s/map-of string? string?) string? string? :-> string?]} [m k other]
+  (let [present? (contains? m k) k other]
+    (if present? (subs (get m k) 0) "missing")))
+(defn shadowed {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (let [contains? (fn [_m _k] true) present? (contains? m k)]
+    (if present? (subs (get m k) 0) "missing")))"#;
+    let report = Session::default().check("map_keys.clj", source);
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(report.diagnostics.len(), 3, "{report:#?}");
+    for finding in report.diagnostics {
+        assert_eq!(finding.code, "PNX2322");
+        assert_eq!(finding.actual.as_deref(), Some("Nil | String"));
+        let span = finding.span;
+        assert_eq!(&source[span.start.offset..span.end.offset], "(get m k)");
+    }
+}
+
+#[test]
 fn preserves_fixed_string_fields_and_tracks_possible_dynamic_overwrites() {
     for (args, params, ret, expression, expected) in [
         ("", "[]", "string?", r#"(get {:x 1 "x" "text"} "x")"#, None),

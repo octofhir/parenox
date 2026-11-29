@@ -187,7 +187,10 @@ impl Checker<'_> {
                 Some((parameter, signature.output_callback(parameter)?))
             });
             let (missing, instantiated) = {
-                let inputs = signature.input_types(binders, |index| &values[index].0.ty);
+                let inputs = signature.input_types_with_known(binders, |index| {
+                    let value = &values[index].0;
+                    (&value.ty, &value.known)
+                });
                 let missing = inputs.missing();
                 let instantiated =
                     signature.with_type_arguments(binders, &inputs, Some(&Type::Unknown));
@@ -287,7 +290,10 @@ impl Checker<'_> {
                 specialize_result_proof(signature, &signature.ret, &result.known, args, container);
             return inferred_function_result(result, origin, container);
         }
-        let mut evidence = signature.input_types(binders, |index| &args[index].0.ty);
+        let mut evidence = signature.input_types_with_known(binders, |index| {
+            let value = &args[index].0;
+            (&value.ty, &value.known)
+        });
         let missing = evidence.missing();
         let mut valid = true;
         for (index, parameter) in binders.inputs() {

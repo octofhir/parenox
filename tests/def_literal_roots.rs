@@ -1751,6 +1751,128 @@ fn qualified_var_initializers_copy_loaded_types_and_follow_provider_changes() {
 }
 
 #[test]
+fn qualified_function_aliases_preserve_arity_and_recheck_provider_edits() {
+    let provider = Source {
+        path: "registry.clj",
+        source: "(ns registry) (defn install [a] (identity a))",
+    };
+    let facade = Source {
+        path: "facade.clj",
+        source: "(ns facade (:require [registry :as r])) (def install r/install)",
+    };
+    let app = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [facade :as f :refer [install]]))
+(defn matches {:t/sig '[:-> any?]} []
+  (let [install (fn [_a _b] false)] (install :one :two) (f/install :ready)))
+(defn wrong {:t/sig '[:-> #{:arity}]} []
+  (try (apply f/install [:one :two])
+       (catch clojure.lang.ArityException _ :arity)))
+(defn independent {:t/sig '[:-> #{false}]} [] false)"#,
+    };
+    let changed = Source {
+        source: "(ns registry) (defn install [a b] (identity [a b]))",
+        ..provider
+    };
+    let writer = Source {
+        path: "startup.clj",
+        source: "(ns startup (:require [registry :as r])) (alter-var-root #'r/install (constantly identity))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app, facade, provider], None);
+    let diagnostics = &original.files[0].diagnostics;
+    assert_eq!(diagnostics.len(), 2, "{original:#?}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|d| matches!(d.code.as_str(), "PNX2554" | "PNX9002")),
+        "{original:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "PNX9002" && d.span.start.line == 3),
+        "{original:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "PNX2554" && d.span.start.line == 5),
+        "{original:#?}"
+    );
+
+    let warm = session.check_project(&[app, facade, changed], None);
+    assert_eq!(warm.files[0].stats.checked_functions, 2);
+    assert_eq!(warm.files[0].stats.reused_functions, 1);
+    let arity_error = warm.files[0]
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "PNX2554")
+        .unwrap();
+    assert_eq!(arity_error.span.start.line, 3);
+    assert_eq!(
+        &app.source[arity_error.span.start.offset..arity_error.span.end.offset],
+        "f/install"
+    );
+    let origin = arity_error.contract.as_ref().unwrap();
+    assert_eq!(origin.kind, parenox::ContractKind::SourceArity);
+    assert_eq!(origin.name, "registry/install");
+    assert_eq!(origin.path.as_deref(), Some("registry.clj"));
+
+    let unknown = session.check_project(&[app, facade, provider, writer], None);
+    assert!(
+        unknown.files[0]
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "PNX2554"),
+        "{unknown:#?}"
+    );
+    let gap = unknown.files[1]
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "PNX9001")
+        .unwrap();
+    assert_eq!(
+        &facade.source[gap.span.start.offset..gap.span.end.offset],
+        "r/install"
+    );
+    let restored = session.check_project(&[app, facade, provider], None);
+    assert!(
+        restored.files[0]
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PNX2554" && d.span.start.line == 5)
+    );
+}
+
+#[test]
+fn inline_function_alias_cannot_use_the_captured_root_arity() {
+    let provider = Source {
+        path: "registry.clj",
+        source: "(ns registry) (defn install [a] (identity a))",
+    };
+    for inline in ["(fn [& _] :expanded)", "false"] {
+        let source = format!(
+            r#"(ns facade (:require [registry :as r]))
+(def ^{{:inline {inline}}} install r/install)
+(defn use-install {{:t/sig '[:-> any?]}} [] (install :one :two))"#,
+        );
+        let facade = Source {
+            path: "facade.clj",
+            source: &source,
+        };
+        let report = Session::default().check_project(&[facade, provider], None);
+        let findings = &report.files[0].diagnostics;
+        assert!(findings.iter().all(|d| d.code != "PNX2554"), "{report:#?}");
+        let gap = findings.iter().find(|d| d.code == "PNX9001").unwrap();
+        assert_eq!(
+            &facade.source[gap.span.start.offset..gap.span.end.offset],
+            "install"
+        );
+    }
+}
+
+#[test]
 fn qualified_var_initializers_track_externs_and_explicit_root_writes() {
     let app = Source {
         path: "app.clj",

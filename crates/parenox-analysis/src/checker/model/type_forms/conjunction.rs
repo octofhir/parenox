@@ -11,7 +11,7 @@ use crate::types::{IntegerClass, Type};
 
 impl<F: FnMut(&str, crate::reader::Span) -> Option<Type>> TypeReader<'_, F> {
     pub(super) fn conjunction(&mut self, form: &Form, stages: &[Form]) -> Type {
-        if let Some(conversion) = source_conversion(self.names, form) {
+        if let Some(conversion) = source_conversion(self.names, form, self.source) {
             // Type positions refer to the original value, and accept only
             // inputs that can conform without throwing. The runtime
             // predicate domain and converted output are tracked separately.
@@ -122,6 +122,7 @@ impl<F: FnMut(&str, crate::reader::Span) -> Option<Type>> TypeReader<'_, F> {
                     return false;
                 };
                 match head.symbol().map(|op| self.names.resolve_parts(op)) {
+                    Some(("clojure.spec.alpha", "int-in")) => args.len() == 2,
                     Some(("clojure.spec.alpha", "and")) => {
                         !args.is_empty() && args.iter().all(|arg| self.preserves_input(arg))
                     }

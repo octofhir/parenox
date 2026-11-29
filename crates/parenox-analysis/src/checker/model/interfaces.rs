@@ -40,7 +40,14 @@ pub(super) struct Exports {
 
 impl Exports {
     pub(super) fn unchecked_arities(&self, qualified: &str) -> Option<&[Arity]> {
-        self.unchecked_functions.get(qualified)?.arities.as_deref()
+        Some(
+            &self
+                .unchecked_functions
+                .get(qualified)?
+                .arities
+                .as_ref()?
+                .counts,
+        )
     }
 
     pub(super) fn public_var_names(&self) -> impl Iterator<Item = &str> {
@@ -154,7 +161,7 @@ pub(super) fn visible_value<'a>(
             });
         }
         if let Some(value) = source.literals.get(name) {
-            return Some(DeclaredValue::Literal(value));
+            return Some(value.declaration());
         }
         if let Some(contract) = source.functions.get(name) {
             return Some(DeclaredValue::Function(contract));

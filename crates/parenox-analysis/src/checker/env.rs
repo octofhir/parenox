@@ -19,8 +19,10 @@ pub(super) struct Env {
     pinned_owners: Vec<BindingId>,
     java_hints: BTreeMap<String, JavaTypeHint<String>>,
     presence: Vec<Presence>,
+    index_bounds: Vec<(Selector, Selector)>,
+    vector_membership: Vec<((Selector, Selector), bool)>,
     selectors: BTreeMap<String, Selector>,
-    non_nil_results: BTreeMap<String, Arc<ResultGuard>>,
+    result_guards: BTreeMap<String, Arc<ResultGuard>>,
     impossible: bool,
 }
 
@@ -53,21 +55,48 @@ pub(super) struct LetFnGroup {
     pub definitions: Box<[(String, Form)]>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SelectorRoot {
     name: Option<String>,
     id: BindingId,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Selector {
     pub root: SelectorRoot,
     pub keys: Vec<Type>,
 }
 
-pub(super) struct ResultGuard {
-    pub subject: Selector,
-    pub ty: Type,
+pub(super) enum ResultGuard {
+    Type {
+        subject: Selector,
+        ty: Type,
+    },
+    IndexRange {
+        index: Selector,
+        domain: Type,
+        vector: Option<Selector>,
+    },
+    Presence {
+        collection: Selector,
+        key: GuardedKey,
+        result: PresenceResult,
+    },
+    VectorMembership {
+        vector: Selector,
+        index: Selector,
+        result: PresenceResult,
+    },
+}
+
+pub(super) enum PresenceResult {
+    Boolean,
+    Entry,
+}
+
+pub(super) enum GuardedKey {
+    Literal(Type),
+    Binding(SelectorRoot),
 }
 
 impl Selector {
@@ -83,8 +112,8 @@ impl Selector {
 
 #[derive(Clone)]
 struct Presence {
-    collection: String,
-    key: String,
+    collection: Selector,
+    key: SelectorRoot,
     present: bool,
 }
 
@@ -146,10 +175,8 @@ impl Env {
 
     pub(super) fn insert_selected(&mut self, name: String, value: Value, source: Option<Selector>) {
         self.inline_functions.remove(&name);
-        self.non_nil_results.remove(&name);
+        self.result_guards.remove(&name);
         self.java_hints.remove(&name);
-        self.presence
-            .retain(|fact| fact.collection != name && fact.key != name);
         let old_selection = match source {
             Some(source) => self.selectors.insert(name.clone(), source),
             None => self.selectors.remove(&name),
@@ -239,23 +266,27 @@ impl Env {
     }
 
     pub(super) fn result_guard(&self, name: &str) -> Option<Arc<ResultGuard>> {
-        self.non_nil_results.get(name).cloned()
+        self.result_guards.get(name).cloned()
     }
 
     pub(super) fn set_result_guard(&mut self, name: &str, guard: Arc<ResultGuard>) {
-        self.non_nil_results.insert(name.into(), guard);
+        self.result_guards.insert(name.into(), guard);
     }
 
     pub(super) fn selector_for(&self, name: &str) -> Option<Selector> {
-        self.selectors.get(name).cloned().or_else(|| {
-            let binding = self.bindings.get(name)?;
-            Some(Selector {
-                root: SelectorRoot {
-                    name: Some(name.into()),
-                    id: binding.id,
-                },
-                keys: Vec::new(),
-            })
+        self.selectors
+            .get(name)
+            .cloned()
+            .or_else(|| self.direct_selector(name))
+    }
+
+    pub(super) fn direct_selector(&self, name: &str) -> Option<Selector> {
+        Some(Selector {
+            root: SelectorRoot {
+                name: Some(name.into()),
+                id: self.bindings.get(name)?.id,
+            },
+            keys: Vec::new(),
         })
     }
 
@@ -329,22 +360,88 @@ impl Env {
         self.impossible = true;
     }
 
-    pub(super) fn presence(&self, collection: &Form, key: &Form) -> Option<bool> {
+    pub(super) fn has_presence_facts(&self) -> bool {
+        !self.presence.is_empty() || !self.vector_membership.is_empty()
+    }
+
+    pub(super) fn presence(
+        &self,
+        key: &Form,
+        collection: impl FnOnce() -> Option<Selector>,
+    ) -> Option<bool> {
         if self.presence.is_empty() {
             return None;
         }
-        let (collection, key) = (collection.symbol()?, key.symbol()?);
+        let key = self.direct_selector(key.symbol()?)?.root;
+        let collection = collection()?;
         self.presence.iter().rev().find_map(|fact| {
             (fact.collection == collection && fact.key == key).then_some(fact.present)
         })
     }
 
-    pub(super) fn set_presence(&mut self, collection: &str, key: &str, present: bool) {
+    pub(super) fn set_presence(&mut self, collection: Selector, key: SelectorRoot, present: bool) {
         self.presence.push(Presence {
-            collection: collection.into(),
-            key: key.into(),
+            collection,
+            key,
             present,
         });
+    }
+
+    pub(super) fn set_index_bound(&mut self, vector: Selector, index: Selector) {
+        let bound = (vector, index);
+        if !self.index_bounds.contains(&bound) {
+            self.index_bounds.push(bound);
+        }
+    }
+
+    pub(super) fn has_index_check(&self, vector: &Form, index: &Form) -> bool {
+        if self.index_bounds.is_empty() && self.vector_membership.is_empty() {
+            return false;
+        }
+        self.index_pair(vector, index).is_some_and(|pair| {
+            self.index_bounds.contains(&pair) || self.membership_for(&pair) == Some(true)
+        })
+    }
+
+    pub(super) fn set_vector_membership(
+        &mut self,
+        vector: Selector,
+        index: Selector,
+        present: bool,
+    ) {
+        let pair = (vector, index);
+        if self.membership_for(&pair) != Some(present) {
+            self.vector_membership.push((pair, present));
+        }
+    }
+
+    pub(super) fn vector_membership(&self, vector: &Form, index: &Form) -> Option<bool> {
+        if self.vector_membership.is_empty() {
+            return None;
+        }
+        self.membership_for(&self.index_pair(vector, index)?)
+    }
+
+    fn membership_for(&self, pair: &(Selector, Selector)) -> Option<bool> {
+        self.vector_membership
+            .iter()
+            .rev()
+            .find_map(|(members, present)| (members == pair).then_some(*present))
+    }
+
+    fn index_pair(&self, vector: &Form, index: &Form) -> Option<(Selector, Selector)> {
+        self.stable_local(vector.symbol())
+            .zip(self.stable_local(index.symbol()))
+    }
+
+    pub(super) fn stable_local(&self, name: Option<&str>) -> Option<Selector> {
+        let name = name?;
+        // A lexical alias shares the value. Separate lookups can call user code.
+        self.selectors
+            .get(name)
+            .filter(|selector| selector.keys.is_empty())
+            .cloned()
+            .or_else(|| self.direct_selector(name))
     }
 }
 

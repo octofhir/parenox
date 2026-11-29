@@ -1121,7 +1121,7 @@ impl Checker<'_> {
                     // The compiler collects absence and binds Nil in place of its sentinel.
                     self.lookup_default(input.value, &key, None, span)
                 } else {
-                    self.checked_lookup(input.value, &key, mode, span)
+                    self.checked_lookup(input.value, &key, mode, span, None)
                 }
             }
         };

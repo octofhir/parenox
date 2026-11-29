@@ -9,7 +9,7 @@ mod parameters;
 
 pub use collections::LengthBounds;
 pub use compatibility::{Compatibility, extern_drift};
-pub use indexing::IndexedItem;
+pub use indexing::{IndexedItem, IndexedRange};
 pub use integers::{IntegerClass, IntegerRange, IntegerType};
 pub use maps::{ExtraFields, Field, MapSlot, MapType};
 pub use mismatch::{ExternMismatch, ExternMismatchReason, ExternPathStep};

@@ -13,8 +13,8 @@ use super::calls::{
     callable_predicate, definitely_noncallable, is_builtin, is_string_search, narrow_emptiness,
     narrow_vector_predicate, predicate_type,
 };
-use super::env::ResultGuard;
-use super::maps::narrow_map_predicate;
+use super::env::{GuardedKey, PresenceResult, ResultGuard};
+use super::maps::{narrow_key_presence, narrow_map_predicate};
 use super::model::{DeclaredValue, GuardMode, VerifiedGuard};
 use super::recur::bounded_state;
 use super::{Checker, Env, Value, has_evaluated_metadata, nil_part};
@@ -92,6 +92,28 @@ struct LetScope {
     local: Env,
     reachable: bool,
     dedup_from: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum ResultTest {
+    Truthy(bool),
+    NonNil(bool),
+    Boolean(bool),
+}
+
+impl ResultTest {
+    fn proves_non_nil(self) -> bool {
+        matches!(self, Self::Truthy(true) | Self::NonNil(true))
+    }
+
+    fn presence(self, result: &PresenceResult) -> Option<bool> {
+        match (result, self) {
+            (_, Self::Truthy(value))
+            | (PresenceResult::Entry, Self::NonNil(value))
+            | (PresenceResult::Boolean, Self::Boolean(value)) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 impl Checker<'_> {
@@ -391,54 +413,51 @@ impl Checker<'_> {
     }
 
     pub(super) fn named_thread(&mut self, xs: &[Form], span: Span, env: &Env, tail: bool) -> Value {
-        if xs.len() < 3 {
+        let [_, input, pattern, steps @ ..] = xs else {
             self.error(
                 "PNX2554",
                 span,
-                "clojure.core/as-> requires an expression and binding name",
+                "clojure.core/as-> requires an expression and binding pattern",
             );
-            return Value::new(Type::Unknown);
-        }
-        let Some(binding) = xs[2].symbol() else {
-            if matches!(
-                xs[2].without_metadata().kind,
-                Kind::Map(_) | Kind::Vector(_)
-            ) {
-                return self.unsupported(
-                    xs[2].span,
-                    "as-> destructuring bindings are not supported yet",
-                );
-            }
-            self.error("PNX1001", xs[2].span, "as-> requires a local binding name");
             return Value::new(Type::Unknown);
         };
-        if binding == "&" || binding.contains('/') {
+        if let Some(binding) = pattern.symbol() {
+            if binding == "&" || binding.contains('/') {
+                self.error(
+                    "PNX1001",
+                    pattern.span,
+                    "as-> requires an unqualified local binding name",
+                );
+                return Value::new(Type::Unknown);
+            }
+            if let Some(diagnostic) = dotted_binding_error(binding, pattern.without_metadata().span)
+            {
+                self.diagnostics.push(diagnostic);
+                return Value::new(Type::Unknown);
+            }
+        } else if !matches!(
+            pattern.without_metadata().kind,
+            Kind::Map(_) | Kind::Vector(_)
+        ) {
             self.error(
                 "PNX1001",
-                xs[2].span,
-                "as-> requires an unqualified local binding name",
+                pattern.span,
+                "as-> requires a local symbol, vector or map binding pattern",
             );
-            return Value::new(Type::Unknown);
-        }
-        if let Some(diagnostic) = dotted_binding_error(binding, xs[2].without_metadata().span) {
-            self.diagnostics.push(diagnostic);
             return Value::new(Type::Unknown);
         }
         self.with_thread_expansion(span, 1, |checker| {
-            if xs.len() == 3 {
-                return checker.infer(&xs[1], env);
-            }
-            let mut current = checker.infer(&xs[1], env);
-            let mut local = env.clone();
-            for (index, step) in xs[3..].iter().enumerate() {
-                let reachable = current.known != Type::Never;
-                local.insert(binding.to_owned(), current);
-                let start = checker.diagnostics.len();
-                current =
-                    checker.infer_path(step, &local, reachable, tail && index + 4 == xs.len());
-                checker.expansion_origin(start, "clojure.core/as->", span, false);
-            }
-            current
+            // With no steps, the macro uses the written pattern as the let body.
+            let (body, intermediate) = steps.split_last().unwrap_or((pattern, &[]));
+            let bindings = std::iter::once(input)
+                .chain(intermediate)
+                .map(|value| (pattern, value));
+            let start = checker.diagnostics.len();
+            let scope = checker.prepare_let_bindings(bindings, env);
+            let result = checker.infer_path(body, &scope.local, scope.reachable, tail);
+            checker.dedup_diagnostics(start);
+            checker.expansion_origin(start, "clojure.core/as->", span, false);
+            result
         })
     }
 
@@ -516,24 +535,33 @@ impl Checker<'_> {
             );
             return None;
         }
+        Some(self.prepare_let_bindings(pairs.iter().map(|[pattern, init]| (pattern, init)), env))
+    }
+
+    #[inline(never)]
+    fn prepare_let_bindings<'a>(
+        &mut self,
+        bindings: impl Iterator<Item = (&'a Form, &'a Form)>,
+        env: &Env,
+    ) -> LetScope {
         let mut local = env.clone();
         let mut reachable = true;
         let start = self.diagnostics.len();
         let mut checked_inline = false;
-        for pair in pairs {
+        for (pattern, init) in bindings {
             if self.inspect_path(reachable && local.reachable(), |checker| {
-                checker.bind_inline(&pair[0], &pair[1], &mut local)
+                checker.bind_inline(pattern, init, &mut local)
             }) {
                 checked_inline = true;
                 continue;
             }
-            reachable = self.let_binding(&pair[0], &pair[1], &mut local, reachable);
+            reachable = self.let_binding(pattern, init, &mut local, reachable);
         }
-        Some(LetScope {
+        LetScope {
             reachable: reachable && local.reachable(),
             local,
             dedup_from: checked_inline.then_some(start),
-        })
+        }
     }
 
     pub(super) fn if_form(
@@ -853,9 +881,7 @@ impl Checker<'_> {
                 }
             } else if non_nil {
                 self.narrow_completed_string_search(init, scope);
-                if truth {
-                    self.narrow_non_nil_result(init, scope);
-                }
+                self.narrow_result(init, ResultTest::NonNil(truth), scope);
                 self.narrow_subject(init, scope, |ty| {
                     if truth {
                         ty.without_nil()
@@ -1034,20 +1060,76 @@ impl Checker<'_> {
         if let Some(name) = form.symbol() {
             return env.result_guard(name);
         }
+        if let Some(guard) = self
+            .presence_result_guard(form, env)
+            .or_else(|| self.int_range_result_guard(form, env))
+        {
+            return Some(Arc::new(guard));
+        }
         let (guard, argument) = self.non_nil_guarded_call(form, env)?;
-        Some(Arc::new(ResultGuard {
+        Some(Arc::new(ResultGuard::Type {
             subject: self.selector(argument, env)?,
             ty: guard.ty.clone(),
         }))
     }
 
-    fn narrow_non_nil_result(&self, form: &Form, env: &mut Env) {
+    fn narrow_result(&self, form: &Form, test: ResultTest, env: &mut Env) {
         if let Some(guard) = form.symbol().and_then(|name| env.result_guard(name)) {
-            refine_owner(&guard.subject, env, |ty| {
-                narrow_by_type(ty, &guard.ty, true)
-            });
-        } else if let Some((guard, argument)) = self.non_nil_guarded_call(form, env) {
+            Self::apply_result_guard(&guard, test, env);
+        } else if let Some(guard) = self
+            .presence_result_guard(form, env)
+            .or_else(|| self.int_range_result_guard(form, env))
+        {
+            Self::apply_result_guard(&guard, test, env);
+        } else if test.proves_non_nil()
+            && let Some((guard, argument)) = self.non_nil_guarded_call(form, env)
+        {
             self.narrow_subject(argument, env, |ty| narrow_by_type(ty, &guard.ty, true));
+        }
+    }
+
+    fn apply_result_guard(guard: &ResultGuard, test: ResultTest, env: &mut Env) {
+        match guard {
+            ResultGuard::Type { subject, ty } if test.proves_non_nil() => {
+                refine_owner(subject, env, |actual| narrow_by_type(actual, ty, true));
+            }
+            ResultGuard::IndexRange {
+                index,
+                domain,
+                vector,
+            } if matches!(test, ResultTest::Truthy(true) | ResultTest::Boolean(true)) => {
+                refine_owner(index, env, |actual| spec_guards::refine(actual, domain));
+                if let Some(vector) = vector {
+                    env.set_index_bound(vector.clone(), index.clone());
+                }
+            }
+            ResultGuard::Presence {
+                collection,
+                key,
+                result,
+            } => {
+                let Some(present) = test.presence(result) else {
+                    return;
+                };
+                match key {
+                    GuardedKey::Literal(key) => {
+                        refine_owner(collection, env, |ty| narrow_key_presence(ty, key, present));
+                    }
+                    GuardedKey::Binding(key) => {
+                        env.set_presence(collection.clone(), key.clone(), present);
+                    }
+                }
+            }
+            ResultGuard::VectorMembership {
+                vector,
+                index,
+                result,
+            } => {
+                if let Some(present) = test.presence(result) {
+                    env.set_vector_membership(vector.clone(), index.clone(), present);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1057,9 +1139,7 @@ impl Checker<'_> {
         }
         let truthy = |ty: &Type| if truth { ty.truthy() } else { ty.falsey() };
         if test.symbol().is_some() {
-            if truth {
-                self.narrow_non_nil_result(test, env);
-            }
+            self.narrow_result(test, ResultTest::Truthy(truth), env);
             self.narrow_subject(test, env, truthy);
             return;
         }
@@ -1087,7 +1167,17 @@ impl Checker<'_> {
         }
         match (op.as_str(), args) {
             (op, _) if is_string_search(op) => self.narrow_completed_string_search(test, env),
-            ("clojure.core/contains?", _) => self.narrow_contains(args, truth, env),
+            ("clojure.core/contains?", _) => {
+                if let Some(guard @ ResultGuard::VectorMembership { .. }) =
+                    self.presence_result_guard(test, env)
+                {
+                    Self::apply_result_guard(&guard, ResultTest::Truthy(truth), env);
+                }
+                self.narrow_contains(args, truth, env);
+            }
+            ("clojure.core/find", [_, _]) => {
+                self.narrow_result(test, ResultTest::Truthy(truth), env);
+            }
             ("clojure.core/get" | "clojure.core/get-in", [_, _]) => {
                 self.narrow_subject(test, env, truthy);
             }
@@ -1103,8 +1193,14 @@ impl Checker<'_> {
                     .map(|ty| (right, ty, true))
                     .or_else(|| self.guard_literal(right).map(|ty| (left, ty, false)));
                 if let Some((subject, literal, literal_first)) = pair {
-                    if literal == Type::Nil && !truth {
-                        self.narrow_non_nil_result(subject, env);
+                    match literal {
+                        Type::Nil if !truth => {
+                            self.narrow_result(subject, ResultTest::NonNil(true), env);
+                        }
+                        Type::Bool(value) => {
+                            self.narrow_result(subject, ResultTest::Boolean(truth == value), env);
+                        }
+                        _ => {}
                     }
                     self.narrow_subject(subject, env, |ty| {
                         if literal_first && literal == Type::Nil {
@@ -1144,21 +1240,24 @@ impl Checker<'_> {
                 self.narrow_sequence_subject(operand, env, !truth);
             }
             ("clojure.core/nil?", [operand]) => {
-                if !truth {
-                    self.narrow_non_nil_result(operand, env);
-                }
+                self.narrow_result(operand, ResultTest::NonNil(!truth), env);
                 self.narrow_subject(operand, env, |ty| narrow_by_type(ty, &Type::Nil, truth));
             }
             ("clojure.core/some?", [operand]) => {
-                if truth {
-                    self.narrow_non_nil_result(operand, env);
-                }
+                self.narrow_result(operand, ResultTest::NonNil(truth), env);
                 self.narrow_subject(operand, env, |ty| {
                     if truth {
                         ty.without_nil()
                     } else {
                         nil_part(ty)
                     }
+                });
+            }
+            ("clojure.core/true?" | "clojure.core/false?", [operand]) => {
+                let value = op == "clojure.core/true?";
+                self.narrow_result(operand, ResultTest::Boolean(truth == value), env);
+                self.narrow_subject(operand, env, |ty| {
+                    narrow_by_type(ty, &Type::Bool(value), truth)
                 });
             }
             ("clojure.core/fn?" | "clojure.core/ifn?", [operand])
@@ -1197,6 +1296,9 @@ impl Checker<'_> {
                 if let Some(projection) = self.validation_projection(spec) {
                     self.narrow_subject(operand, env, |ty| spec_guards::refine(ty, projection));
                 }
+            }
+            ("clojure.spec.alpha/int-in-range?", [lower, upper, operand]) if truth => {
+                self.narrow_int_range(lower, upper, operand, env);
             }
             (_, [operand]) => {
                 if let Some(wanted) = predicate_type(&op) {

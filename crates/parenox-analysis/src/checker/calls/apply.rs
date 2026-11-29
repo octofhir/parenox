@@ -8,6 +8,8 @@ use super::{
     arity_counts, builtin_arities, call_returns, key_callable_name, vectors::CollectionError,
     vectors::element_type,
 };
+use crate::Diagnostic;
+use crate::checker::model::SourceArities;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{Arity, IntegerType, LengthBounds, MAX_TUPLE_ITEMS, Signature, Type};
 
@@ -423,6 +425,15 @@ impl Checker<'_> {
                 let arguments: Vec<_> = wrapper.prefix.iter().chain(prefix).cloned().collect();
                 return self.apply_open(&wrapper.target, &arguments, spread, span);
             }
+            Callable::Unchecked { name, arities } => {
+                return self.apply_source_arities(
+                    name,
+                    arities,
+                    lengths,
+                    callable.span,
+                    spread.span,
+                );
+            }
             Callable::Value(function) => match &function.known {
                 Type::Function(signatures)
                     if signatures.iter().any(|sig| sig.parameters.is_some()) =>
@@ -544,21 +555,7 @@ impl Checker<'_> {
     }
 
     fn check_spread_arities(&mut self, arities: &[Arity], lengths: LengthBounds, span: Span) {
-        // One count above the largest fixed arity represents the unbounded tail.
-        // For a variadic arm all counts at or above its required count are covered.
-        let boundary = arities
-            .iter()
-            .map(|arity| match *arity {
-                Arity::Fixed(count) => count + 1,
-                Arity::Variadic(required) => required,
-            })
-            .max()
-            .unwrap_or(lengths.min)
-            .max(lengths.min);
-        let end = lengths.max.map_or(boundary, |max| max.min(boundary));
-        if let Some(missing) =
-            (lengths.min..=end).find(|&count| !arities.iter().any(|arity| arity.accepts(count)))
-        {
+        if let Some(missing) = first_unsupported_count(arities, lengths) {
             self.error(
                 "PNX2554",
                 span,
@@ -568,6 +565,59 @@ impl Checker<'_> {
                 ),
             );
         }
+    }
+
+    fn apply_source_arities(
+        &mut self,
+        name: &str,
+        arities: &SourceArities,
+        lengths: LengthBounds,
+        callee_span: Span,
+        spread_span: Span,
+    ) -> Value {
+        if !self.path_reachable {
+            return Value::new(Type::Never);
+        }
+        let Some(missing) = first_unsupported_count(&arities.counts, lengths) else {
+            return self.unchecked_function(name, callee_span);
+        };
+        let accepts_some = arities.counts.iter().any(|arity| match *arity {
+            Arity::Fixed(count) => lengths.includes(count),
+            Arity::Variadic(required) => lengths.max.is_none_or(|max| max >= required),
+        });
+        let expected = arity_counts(arities.counts.iter().copied());
+        let (mut diagnostic, result) = if accepts_some {
+            self.may_throw();
+            (
+                Diagnostic::analysis_gap(
+                    "PNX9001",
+                    spread_span,
+                    format!(
+                        "Cannot prove the argument count for {name}: apply may pass {missing}, expected {expected}"
+                    ),
+                ),
+                Type::Unknown,
+            )
+        } else {
+            self.arity_error();
+            let min = lengths.min;
+            let actual = match lengths.max {
+                Some(max) if min == max => min.to_string(),
+                Some(max) => format!("between {min} and {max}"),
+                None => format!("at least {min}"),
+            };
+            (
+                Diagnostic::new(
+                    "PNX2554",
+                    spread_span,
+                    format!("apply passes {actual} arguments to {name}, which expects {expected}"),
+                ),
+                Type::Never,
+            )
+        };
+        diagnostic.contract = Some(arities.origin.clone());
+        self.diagnostics.push(diagnostic);
+        Value::new(result)
     }
 
     fn check_spread_signatures(
@@ -634,6 +684,22 @@ impl Checker<'_> {
             }
         }
     }
+}
+
+fn first_unsupported_count(arities: &[Arity], lengths: LengthBounds) -> Option<usize> {
+    // One count above the largest fixed arity represents the unbounded tail.
+    // For a variadic arm all counts at or above its required count are covered.
+    let boundary = arities
+        .iter()
+        .map(|arity| match *arity {
+            Arity::Fixed(count) => count + 1,
+            Arity::Variadic(required) => required,
+        })
+        .max()
+        .unwrap_or(lengths.min)
+        .max(lengths.min);
+    let end = lengths.max.map_or(boundary, |max| max.min(boundary));
+    (lengths.min..=end).find(|&count| !arities.iter().any(|arity| arity.accepts(count)))
 }
 
 fn append_concat_arguments<'form>(

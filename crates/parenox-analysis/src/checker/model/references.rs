@@ -1557,15 +1557,24 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
         if self.template_scope.is_some() {
             return;
         }
-        let Some(name) = binding
-            .symbol()
-            .filter(|name| !name.contains('/') || *name == "/")
-        else {
-            return;
+        let valid_binding = match binding.symbol() {
+            Some(name) => name != "&" && !name.contains('/'),
+            None => matches!(
+                binding.without_metadata().kind,
+                Kind::Vector(_) | Kind::Map(_)
+            ),
         };
+        if !valid_binding {
+            return;
+        }
+        // A default shared by several bindings can resolve differently at
+        // each evaluation. A single written use has no unique editor target.
+        if steps.len() <= 1 && self.tracks_binding_references() {
+            self.direct_map_defaults(binding);
+        }
         self.forms(std::slice::from_ref(input));
         let scope = self.locals.len();
-        self.bind_runtime_name(name, binding.without_metadata().span);
+        self.bind_pattern(binding);
         self.forms(steps);
         self.locals.truncate(scope);
     }

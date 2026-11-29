@@ -16,6 +16,84 @@ fn export(sources: &[Source<'_>]) -> String {
 }
 
 #[test]
+fn exported_integer_ranges_keep_the_exclusive_upper_bound() {
+    let provider = Source {
+        path: "route.clj",
+        source: r#"(ns route (:require [clojure.spec.alpha :as s]))
+(defn select {:t/sig '(t/all [(i :< (s/int-in 0 2))] [i :-> #{:first :second}])} [index]
+  (nth [:first :second] index))
+(defn preserve {:t/sig '(t/all [(i :< (s/int-in 0 2))] [i :-> i])} [index] index)
+(defn cached {:t/sig '[(s/int-in -128 128) :-> int?]} [value] value)"#,
+    };
+    let edn = export(&[provider]);
+    assert!(edn.contains("(clojure.spec.alpha/int-in 0 2)"), "{edn}");
+    assert!(
+        edn.contains("(clojure.spec.alpha/int-in -128 128)"),
+        "{edn}"
+    );
+    let externs = Source {
+        path: "route.edn",
+        source: &edn,
+    };
+    let client = Source {
+        path: "client.clj",
+        source: r#"(ns client (:require [route :as r] [clojure.spec.alpha :as s]))
+(defn verified {:t/sig '[:-> #{:first :second}]} [] (r/select 1))
+(defn exact {:t/sig '[:-> (s/and int? #{1})]} [] (r/preserve 1))"#,
+    };
+    let mut session = Session::default();
+    let checked = session.check_project(&[client], Some(externs));
+    assert!(checked.ok && checked.complete, "{checked:#?}");
+    let edited = client.source.replace("(r/select 1)", "(r/select 2)");
+    let checked = session.check_project(
+        &[Source {
+            source: &edited,
+            ..client
+        }],
+        Some(externs),
+    );
+    let [finding] = checked.files[0].diagnostics.as_slice() else {
+        panic!("{checked:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &edited[finding.span.start.offset..finding.span.end.offset],
+        "2"
+    );
+}
+
+#[test]
+fn exported_numeric_set_contracts_keep_members_and_integer_equivalence() {
+    let provider = Source {
+        path: "channels.clj",
+        source: r#"(ns channels)
+(defn accept {:t/sig '[#{0 2 4294967296N :auto} :-> #{:accepted}]} [_] :accepted)"#,
+    };
+    let edn = export(&[provider]);
+    let externs = Source {
+        path: "channels.edn",
+        source: &edn,
+    };
+    let client = Source {
+        path: "client.clj",
+        source: r#"(ns client (:require [channels :as c]))
+(defn wide {:t/sig '[:-> #{:accepted}]} [] (c/accept 4294967296))
+(defn equivalent {:t/sig '[:-> #{:accepted}]} [] (c/accept 2N))
+(defn different {:t/sig '[:-> #{:accepted}]} [] (c/accept 1))"#,
+    };
+    let report = Session::default().check_project(&[client], Some(externs));
+    assert!(report.complete && !report.ok, "{report:#?}");
+    let [finding] = report.files[0].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &client.source[finding.span.start.offset..finding.span.end.offset],
+        "1"
+    );
+}
+
+#[test]
 fn exported_guards_preserve_refinements_without_library_sources() {
     let provider = Source {
         path: "search.clj",

@@ -483,10 +483,31 @@ impl Signature {
         binders: &Parameters,
         argument_at: impl Fn(usize) -> &'a Type,
     ) -> TypeArguments<'a> {
+        self.input_types_with_known(binders, |index| {
+            let ty = argument_at(index);
+            (ty, ty)
+        })
+    }
+
+    pub fn input_types_with_known<'a>(
+        &self,
+        binders: &Parameters,
+        argument_at: impl Fn(usize) -> (&'a Type, &'a Type),
+    ) -> TypeArguments<'a> {
         let mut arguments = TypeArguments::default();
         for (index, parameter) in binders.inputs() {
             arguments.0[index] = self.input_witnesses(parameter).find_map(|witness| {
-                let ty = witness.evidence(argument_at(witness.index))?;
+                let (inferred, known) = argument_at(witness.index);
+                let evidence = witness.evidence(inferred);
+                let ty = if parameter.upper.is_some()
+                    && evidence
+                        .as_deref()
+                        .is_none_or(|ty| parameter.check_bound(ty) != Compatibility::Proven)
+                {
+                    witness.evidence(known).or(evidence)?
+                } else {
+                    evidence?
+                };
                 Some(TypeArgument {
                     ty,
                     input: Some(witness.index),

@@ -24,6 +24,8 @@ pub enum IntegerRange {
     /// The range guaranteed by java.lang.Integer.valueOf.
     IntCache,
     Exact(i32),
+    /// Both endpoints are included and fit a JVM int.
+    Interval(i32, i32),
     /// An exact signed long outside the int range.
     ExactLong(i64),
     /// Fits a signed long, but outside the int range.
@@ -92,21 +94,35 @@ impl IntegerRange {
     pub(super) fn intersection(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Any, range) | (range, Self::Any) => Some(range),
-            (Self::Int32, Self::IntCache) | (Self::IntCache, Self::Int32) => Some(Self::IntCache),
-            (Self::Int32, exact @ Self::Exact(_)) | (exact @ Self::Exact(_), Self::Int32) => {
-                Some(exact)
-            }
-            (Self::IntCache, exact @ Self::Exact(value))
-            | (exact @ Self::Exact(value), Self::IntCache)
-                if Self::for_int(value) == Self::IntCache =>
-            {
-                Some(exact)
-            }
+            (a, b) if a == b => Some(a),
             (Self::OutsideInt32, exact @ Self::ExactLong(_))
             | (exact @ Self::ExactLong(_), Self::OutsideInt32) => Some(exact),
-            (a, b) if a == b => Some(a),
-            _ => None,
+            (left, right) => {
+                let (left_min, left_max) = left.i32_bounds()?;
+                let (right_min, right_max) = right.i32_bounds()?;
+                Self::from_i32_bounds(left_min.max(right_min), left_max.min(right_max))
+            }
         }
+    }
+
+    fn i32_bounds(self) -> Option<(i32, i32)> {
+        Some(match self {
+            Self::Int32 => (i32::MIN, i32::MAX),
+            Self::IntCache => (i32::from(i8::MIN), i32::from(i8::MAX)),
+            Self::Exact(value) => (value, value),
+            Self::Interval(min, max) => (min, max),
+            _ => return None,
+        })
+    }
+
+    fn from_i32_bounds(min: i32, max: i32) -> Option<Self> {
+        Some(match (min, max) {
+            (min, max) if min > max => return None,
+            (min, max) if min == max => Self::Exact(min),
+            (i32::MIN, i32::MAX) => Self::Int32,
+            (-128, 127) => Self::IntCache,
+            (min, max) => Self::Interval(min, max),
+        })
     }
 
     fn for_int(value: i32) -> Self {
@@ -127,6 +143,7 @@ impl fmt::Display for IntegerType {
         };
         match self.range {
             IntegerRange::Any => f.write_str(class),
+            IntegerRange::Interval(min, max) => write!(f, "{class} in {min}..={max}"),
             IntegerRange::Int32 | IntegerRange::IntCache if self.class == IntegerClass::Any => {
                 f.write_str("Int32")
             }
@@ -145,6 +162,38 @@ impl fmt::Display for IntegerType {
 }
 
 impl Type {
+    /// Fixed-precision integers in a half-open interval within the JVM int domain.
+    pub fn fixed_int_range(start: i64, end: i64) -> Option<Self> {
+        let min = i32::try_from(start).ok()?;
+        if start >= end {
+            return Some(Self::Never);
+        }
+        let max = i32::try_from(end - 1).ok()?;
+        IntegerRange::from_i32_bounds(min, max).map(|range| {
+            Self::Integral(IntegerType {
+                class: IntegerClass::Fixed,
+                range,
+            })
+        })
+    }
+
+    pub fn integer_i32_bounds(&self) -> Option<(i32, i32)> {
+        match self {
+            Self::Parameter(parameter) => parameter.upper.as_ref()?.integer_i32_bounds(),
+            _ => self.integer_type()?.range.i32_bounds(),
+        }
+    }
+
+    /// An integral reader literal, including nondecimal notation.
+    pub fn written_long(form: &Form, source: &str) -> Option<i64> {
+        let form = form.without_metadata();
+        if !matches!(form.kind, Kind::Number) {
+            return None;
+        }
+        Self::from_numeric_token(&source[form.span.start.offset..form.span.end.offset])
+            .exact_long_value()
+    }
+
     pub fn exact_integer(value: i32, class: IntegerClass) -> Self {
         if class == IntegerClass::IntOrLong {
             Self::Integer(value)
@@ -216,6 +265,12 @@ impl Type {
                     })
                 }
             }
+            (NumericLiteral::IntegerOutsideI64, Some(IntegerLiteralClass::BigInt)) => {
+                Self::Integral(IntegerType {
+                    class: IntegerClass::BigInt,
+                    range: IntegerRange::OutsideInt64,
+                })
+            }
             (NumericLiteral::IntegerOutsideI64, _) => Self::Integral(IntegerType::OUTSIDE_INT64),
             (NumericLiteral::NonInteger, _) => Self::NonIntegral,
             _ => Self::Number,
@@ -250,6 +305,23 @@ impl Type {
             IntegerRange::Exact(value) => Some(i64::from(value)),
             IntegerRange::ExactLong(value) => Some(value),
             _ => None,
+        }
+    }
+
+    pub fn has_stable_integer_conversion(&self) -> bool {
+        match self {
+            Self::Union(parts) => parts.iter().all(Self::has_stable_integer_conversion),
+            Self::Parameter(parameter) => parameter
+                .upper
+                .as_ref()
+                .is_some_and(Self::has_stable_integer_conversion),
+            ty => ty.integer_type().is_some_and(|integer| {
+                // BigInteger is subclassable and can override intValue and longValue.
+                matches!(
+                    integer.class,
+                    IntegerClass::Fixed | IntegerClass::IntOrLong | IntegerClass::BigInt
+                )
+            }),
         }
     }
 

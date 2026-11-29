@@ -13,6 +13,7 @@ mod forms;
 mod generics;
 mod identifiers;
 mod indexing;
+pub(super) use indexing::{ordinary_vector, project_associative_index};
 mod inline;
 mod interop;
 pub(super) use interop::{dot_form, is_modeled_string_member, new_arguments};
@@ -43,7 +44,7 @@ use super::{
     exceptions::Throws,
     function_forms::pack_arguments,
     metadata::MetadataTarget,
-    model::{DeclaredValue, Function},
+    model::{DeclaredValue, Function, SourceArities},
     nil_part,
     queries::InferredCall,
 };
@@ -218,7 +219,7 @@ enum Callable<'form, 'model> {
     Private(&'model Function),
     Unchecked {
         name: &'form str,
-        arities: &'model [Arity],
+        arities: &'model SourceArities,
     },
     JvmMember(QualifiedJvmMember),
     Builtin(String),
@@ -287,10 +288,10 @@ enum ArgumentForms<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct WrittenBuiltin<'a> {
-    operator: &'a str,
-    operands: &'a [Form],
-    env: &'a Env,
+pub(super) struct WrittenBuiltin<'a> {
+    pub(super) operator: &'a str,
+    pub(super) operands: &'a [Form],
+    pub(super) env: &'a Env,
 }
 
 #[derive(Clone, Copy)]
@@ -727,17 +728,16 @@ impl<'model> Checker<'model> {
                         {
                             return self.direct_numeric_fold(&resolved, &xs[1..], span, env);
                         }
-                        let args = self.typed_args(&xs[1..], env);
-                        let mut result = self.builtin(
-                            &resolved,
-                            &args,
-                            span,
-                            Some(WrittenBuiltin {
-                                operator: name,
-                                operands: &xs[1..],
-                                env,
-                            }),
-                        );
+                        let written = WrittenBuiltin {
+                            operator: name,
+                            operands: &xs[1..],
+                            env,
+                        };
+                        if resolved == "clojure.core/nth" && written.operands.len() == 3 {
+                            return self.direct_nth_with_fallback(written, span);
+                        }
+                        let args = self.typed_args(written.operands, env);
+                        let mut result = self.builtin(&resolved, &args, span, Some(written));
                         if result.known == Type::Boolean
                             && let Some(truth) =
                                 self.count_comparison_result(name, &resolved, &xs[1..], env)
@@ -914,12 +914,10 @@ impl<'model> Checker<'model> {
             vector_metadata: None,
         };
         let args = self.call_args(function, operands, span, env);
-        let value = self.call_value(
-            function,
-            args.arguments(ArgumentForms::Written(written)),
-            head.span,
-            span,
-        );
+        let arguments = args.arguments(ArgumentForms::Written(written));
+        let value = self
+            .ordinary_vector_call(function, head, written, arguments.values, env)
+            .unwrap_or_else(|| self.call_value(function, arguments, head.span, span));
         if self.type_query.is_some() && head.keyword().is_some() {
             self.observe_lookup(head.without_metadata().span, &value);
         }
@@ -954,24 +952,26 @@ impl<'model> Checker<'model> {
     fn call_unchecked_function(
         &mut self,
         name: &str,
-        arities: &[Arity],
+        arities: &SourceArities,
         count: usize,
         span: Span,
     ) -> Value {
         if !self.path_reachable {
             return Value::new(Type::Never);
         }
-        if arities.iter().any(|arity| arity.accepts(count)) {
+        if arities.counts.iter().any(|arity| arity.accepts(count)) {
             return self.unchecked_function(name, span);
         }
-        self.error(
+        let mut diagnostic = Diagnostic::new(
             "PNX2554",
             span,
             format!(
                 "{name} expects {} arguments, got {count}",
-                arity_counts(arities.iter().copied())
+                arity_counts(arities.counts.iter().copied())
             ),
         );
+        diagnostic.contract = Some(arities.origin.clone());
+        self.diagnostics.push(diagnostic);
         self.arity_error();
         Value::new(Type::Never)
     }
@@ -1243,6 +1243,14 @@ impl<'model> Checker<'model> {
             .contract
             .as_ref()
             .filter(|origin| origin.kind == ContractKind::Inferred);
+        if let [(key, _)] = args
+            && key.known.associative_index().is_none()
+            && key.known.integer_i32_bounds().is_some()
+            && function.known.is_vector()
+            && indexing::ordinary_vector(function)
+        {
+            return self.vector_call(function, head, args, span);
+        }
         if function.known != Type::Never && inferred.is_none() {
             self.may_throw();
         }
@@ -1964,7 +1972,7 @@ impl<'model> Checker<'model> {
             "clojure.core/empty?" | "clojure.core/not-empty" => {
                 return self.emptiness_call(name, &args[0]);
             }
-            "clojure.core/nth" => return self.nth(args),
+            "clojure.core/nth" => return self.nth(args, written),
             "clojure.core/range" => return self.range(args),
             "clojure.core/concat" => return self.concat(args),
             "clojure.core/interpose" => return self.interpose(args, span),
@@ -2007,7 +2015,9 @@ impl<'model> Checker<'model> {
             CORE_SET => return self.set_from_collection(&args[0]),
             "clojure.core/disj" => return self.disj(args),
             "clojure.core/dissoc" => return self.dissoc(args),
-            "clojure.core/find" => return self.find_entry(&args[0], &args[1]),
+            "clojure.core/find" => {
+                return self.find_entry(&args[0], &args[1], written);
+            }
             "clojure.core/select-keys" => return self.select_keys(&args[0], &args[1]),
             "clojure.core/zipmap" => return self.zipmap(&args[0], &args[1], span),
             "clojure.lang.MapEntry/create" => {

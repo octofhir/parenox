@@ -19,8 +19,8 @@ use crate::checker::maps::literal_key_type;
 use crate::checker::quote::quoted_symbol;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{
-    Arity, ExtraFields, Field, IntegerType, JvmArrayClass, LengthBounds, MAX_TUPLE_ITEMS, MapType,
-    Parameters, SPEC_INVALID, Type,
+    Arity, ExtraFields, Field, IntegerClass, IntegerType, JvmArrayClass, LengthBounds,
+    MAX_TUPLE_ITEMS, MapType, Parameters, SPEC_INVALID, Type,
 };
 
 pub(super) fn read_type(
@@ -75,6 +75,47 @@ struct TypeReader<'a, F> {
     partial_input: bool,
     diagnostics: &'a mut Vec<Diagnostic>,
     lookup: F,
+}
+
+pub(super) fn literal_int_in_domain(names: &Names, form: &Form, source: &str) -> Option<Type> {
+    let Kind::List(items) = &form.without_metadata().kind else {
+        return None;
+    };
+    let [head, start, end] = items.as_slice() else {
+        return None;
+    };
+    resolves(names, head, "clojure.spec.alpha", "int-in")
+        .then(|| int_in_domain(names, head, start, end, source).ok())
+        .flatten()
+}
+
+fn int_in_domain(
+    names: &Names,
+    head: &Form,
+    start: &Form,
+    end: &Form,
+    source: &str,
+) -> Result<Type, (Span, &'static str)> {
+    if head
+        .symbol()
+        .is_some_and(|name| names.spec_core_shadows.contains(name))
+    {
+        return Err((head.span, "The standard s/int-in macro is shadowed"));
+    }
+    let Some(min) = Type::written_long(start, source).filter(|value| i32::try_from(*value).is_ok())
+    else {
+        return Err((
+            start.span,
+            "s/int-in needs a literal start in the JVM int range",
+        ));
+    };
+    let Some(exclusive) = Type::written_long(end, source) else {
+        return Err((end.span, "s/int-in needs a literal exclusive end"));
+    };
+    Type::fixed_int_range(min, exclusive).ok_or((
+        end.span,
+        "s/int-in needs a literal end whose predecessor fits a JVM int",
+    ))
 }
 
 impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
@@ -236,7 +277,7 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
             Kind::Set(xs) => {
                 let mut types = Vec::new();
                 for x in xs {
-                    let ty = literal_union_member(self.names, x, self.literal_shapes)
+                    let ty = literal_union_member(self.names, x, self.source, self.literal_shapes)
                         .unwrap_or_else(|| {
                             self.error("PNX9001", x.span, "Unsupported literal union member");
                             Type::Unknown
@@ -281,8 +322,9 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
                     }
                     Some("clojure.spec.alpha/with-gen") if xs.len() == 3 => self.parse(&xs[1]),
                     Some("clojure.spec.alpha/and") => self.conjunction(form, &xs[1..]),
+                    Some("clojure.spec.alpha/int-in") => self.int_in(xs, form.span),
                     Some("clojure.spec.alpha/conformer") if matches!(xs.len(), 2 | 3) => {
-                        match source_conversion(self.names, form) {
+                        match source_conversion(self.names, form, self.source) {
                             Some(conversion) if conversion.is_field_conformer() => {
                                 conversion.success_input()
                             }
@@ -426,6 +468,19 @@ impl<F: FnMut(&str, Span) -> Option<Type>> TypeReader<'_, F> {
         self.diagnostics
             .push(Diagnostic::analysis_gap("PNX9001", span, message));
         Type::Unknown
+    }
+
+    fn int_in(&mut self, args: &[Form], span: Span) -> Type {
+        let [head, start, end] = args else {
+            self.error(
+                "PNX2554",
+                span,
+                "s/int-in needs a start and an exclusive end",
+            );
+            return Type::Unknown;
+        };
+        int_in_domain(self.names, head, start, end, self.source)
+            .unwrap_or_else(|(span, message)| self.unchecked_predicate(span, message))
     }
 
     fn anonymous_predicate(&mut self, span: Span, unary: bool) -> Type {
@@ -636,6 +691,7 @@ fn collection_element(element: &Type) -> bool {
 pub(in crate::checker::model) fn literal_union_member(
     names: &Names,
     form: &Form,
+    source: &str,
     literal_shapes: bool,
 ) -> Option<Type> {
     Some(match &form.without_metadata().kind {
@@ -644,6 +700,8 @@ pub(in crate::checker::model) fn literal_union_member(
         Kind::Keyword(value) => Type::Key(names.key(value)),
         Kind::Bool(value) => Type::Bool(*value),
         Kind::Nil => Type::Nil,
+        // Set lookup accepts all integer classes with the same numeric value.
+        Kind::Number => Type::exact_long(Type::written_long(form, source)?, IntegerClass::Any),
         Kind::Symbol(value) if literal_shapes => Type::Sym(value.clone()),
         _ => Type::Sym(quoted_symbol(form)?.to_owned()),
     })

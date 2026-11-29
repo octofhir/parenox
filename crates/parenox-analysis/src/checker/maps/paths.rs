@@ -1,6 +1,9 @@
 //! Source-mapped key paths and nested map operations.
 use super::super::{Checker, Env, Value, calls::call_returns, metadata::MetadataTarget};
-use super::{LiteralContainer, Lookup, associate_literal_child, scalar_without_lookup};
+use super::{
+    LiteralContainer, Lookup, associate_literal_child, scalar_without_lookup, vector_lookup_target,
+};
+use crate::Diagnostic;
 use crate::reader::{Form, Span};
 use crate::types::{MapSlot, MapType, Type};
 
@@ -67,6 +70,19 @@ impl Checker<'_> {
         let value = self.infer(form, env);
         if value.stops_evaluation() {
             return Err(Type::Never);
+        }
+        if value.unproven_tuple_traversal() {
+            let mut gap = Diagnostic::analysis_gap(
+                "PNX9001",
+                form.span,
+                format!("Cannot prove the key order for {name} from a tuple contract"),
+            );
+            gap.help = Some(
+                "Build a vector with nth if the path should follow the tuple's indexed positions."
+                    .into(),
+            );
+            self.diagnostics.push(gap);
+            return Err(Type::Unknown);
         }
         let inferred = value.known;
         if let Type::Union(parts) = inferred {
@@ -155,19 +171,19 @@ impl Checker<'_> {
                 "get-in requires a target, key path and optional default",
             );
         }
-        if !xs[0]
+        let Some(operator) = xs[0]
             .symbol()
-            .is_some_and(|name| self.model.can_use_standard_core(name, self.globals))
-        {
+            .filter(|name| self.model.can_use_standard_core(name, self.globals))
+        else {
             return self.unchecked_form(
                 span,
                 "Checking get-in requires the standard core definition",
             );
-        }
+        };
         if let [_, target, path] = xs
             && let Some(keys) = path.vector()
         {
-            return self.inline_get_in(target, keys, env);
+            return self.inline_get_in(operator, target, keys, env);
         }
         let value = self.infer(&xs[1], env);
         let target_returns = !value.stops_evaluation();
@@ -183,11 +199,30 @@ impl Checker<'_> {
         }
         match path {
             Ok(path) => {
-                let presence = xs[2]
-                    .vector()
-                    .and_then(|keys| keys.first())
-                    .and_then(|key| env.presence(&xs[1], key));
-                let result = self.lookup_paths(&value, &path, default.as_ref(), presence);
+                let presence = match xs[2].vector() {
+                    Some(keys) if env.has_presence_facts() => keys
+                        .iter()
+                        .enumerate()
+                        .map(|(index, key)| {
+                            self.lookup_path_presence(&xs[1], &keys[..index], key, env)
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let guarded = match (&path, xs[2].vector()) {
+                    (KeyPaths::Single(path), Some(keys)) => self.lookup_ordinary_vector_path(
+                        operator,
+                        (&value, &xs[1]),
+                        (path, keys),
+                        default.as_ref(),
+                        &presence,
+                        env,
+                    ),
+                    _ => None,
+                };
+                let result = guarded.unwrap_or_else(|| {
+                    self.lookup_paths(&value, &path, default.as_ref(), &presence)
+                });
                 if result.known.contains_unknown() {
                     self.may_throw();
                 }
@@ -208,7 +243,40 @@ impl Checker<'_> {
         }
     }
 
-    fn inline_get_in(&mut self, target: &Form, keys: &[Form], env: &Env) -> Value {
+    fn lookup_ordinary_vector_path(
+        &mut self,
+        operator: &str,
+        (value, target): (&Value, &Form),
+        (path, keys): (&[(Type, Span)], &[Form]),
+        default: Option<&Value>,
+        presence: &[Option<bool>],
+        env: &Env,
+    ) -> Option<Value> {
+        let [(ty, _), rest @ ..] = path else {
+            return None;
+        };
+        let key = keys.first()?;
+        let first_presence = presence.first().copied().flatten();
+        if first_presence == Some(false) {
+            return None;
+        }
+        let indexed =
+            self.ordinary_vector_lookup((value, ty), (target, key), operator, env, |_, item| item)?;
+        // A miss ends get-in. A present Nil still flows through the rest of the path.
+        let found = Value::with_notes(indexed.found, value.notes.clone());
+        let result = if found.stops_evaluation() {
+            found
+        } else {
+            self.lookup_path(&found, rest, default, presence.get(1..).unwrap_or_default())
+        };
+        Some(if indexed.may_miss && first_presence.is_none() {
+            result.join(default.cloned().unwrap_or_else(|| Value::new(Type::Nil)))
+        } else {
+            result
+        })
+    }
+
+    fn inline_get_in(&mut self, operator: &str, target: &Form, keys: &[Form], env: &Env) -> Value {
         // The JVM inlines a two-argument literal vector as nested get calls.
         // Each lookup runs before the next key expression is evaluated.
         let mut value = self.infer(target, env);
@@ -225,12 +293,22 @@ impl Checker<'_> {
             if value.known.contains_unknown() || ty.contains_unknown() {
                 self.may_throw();
             }
-            let presence = (index == 0).then(|| env.presence(target, key)).flatten();
-            value = self
-                .unsupported_path_key(&value, &ty, key.span)
-                .unwrap_or_else(|| {
-                    self.lookup_with_presence(&value, &ty, None, key.span, presence)
-                });
+            let presence = self.lookup_path_presence(target, &keys[..index], key, env);
+            value = if index == 0
+                && let Some(indexed) = self.ordinary_vector_lookup(
+                    (&value, &ty),
+                    (target, key),
+                    operator,
+                    env,
+                    |_, item| item,
+                ) {
+                Value::with_notes(indexed.or(Type::Nil, presence), value.notes)
+            } else {
+                self.unsupported_path_key(&value, &ty, key.span)
+                    .unwrap_or_else(|| {
+                        self.lookup_with_presence(&value, &ty, None, key.span, presence)
+                    })
+            };
             self.observe_lookup(key.without_metadata().span, &value);
         }
         value
@@ -251,7 +329,8 @@ impl Checker<'_> {
     fn unsupported_path_key(&mut self, target: &Value, key: &Type, span: Span) -> Option<Value> {
         (!matches!(target.known, Type::Set(_))
             && !scalar_without_lookup(&target.known)
-            && !key.is_lookup_key(true)).then(|| {
+            && !key.is_lookup_key(true)
+            && !(vector_lookup_target(&target.known) && key.is_vector_lookup_key())).then(|| {
             self.unsupported(
                 span,
                 format!(
@@ -267,7 +346,7 @@ impl Checker<'_> {
         value: &Value,
         paths: &KeyPaths,
         default: Option<&Value>,
-        presence: Option<bool>,
+        presence: &[Option<bool>],
     ) -> Value {
         match paths {
             KeyPaths::Single(path) => self.lookup_path(value, path, default, presence),
@@ -292,19 +371,17 @@ impl Checker<'_> {
         value: &Value,
         path: &[(Type, Span)],
         default: Option<&Value>,
-        presence: Option<bool>,
+        presence: &[Option<bool>],
     ) -> Value {
-        if presence == Some(false) {
-            return default.cloned().unwrap_or_else(|| Value::new(Type::Nil));
-        }
         let mut result = None;
         for (index, (key, span)) in path.iter().enumerate() {
-            let mode = if index == 0 && presence == Some(true) {
-                Lookup::Required
-            } else if index + 1 == path.len() {
-                Lookup::Path(default)
-            } else {
-                Lookup::Path(None)
+            let mode = match presence.get(index).copied().flatten() {
+                Some(true) => Lookup::Required,
+                Some(false) => {
+                    return default.cloned().unwrap_or_else(|| Value::new(Type::Nil));
+                }
+                None if index + 1 == path.len() => Lookup::Path(default),
+                None => Lookup::Path(None),
             };
             let target = result.as_ref().unwrap_or(value);
             if let Some(gap) = self.unsupported_path_key(target, key, *span) {
@@ -335,9 +412,9 @@ impl Checker<'_> {
         let presence = if nested {
             key.vector()
                 .and_then(|keys| keys.first())
-                .and_then(|key| env.presence(target, key))
+                .and_then(|key| self.lookup_presence(target, key, env))
         } else {
-            env.presence(target, key)
+            self.lookup_presence(target, key, env)
         };
         let target = self.infer(target, env);
         let target_returns = !target.stops_evaluation();
@@ -368,12 +445,16 @@ impl Checker<'_> {
         let path = match path {
             Ok(path) => path,
             Err(ty) => {
+                if nested {
+                    self.withhold_callback_facts(&callable, env);
+                    self.may_throw();
+                }
                 self.call_prepared(&callable, Vec::new(), span, env, false);
                 return Value::new(ty);
             }
         };
         let (last_key, old_span) = path.as_slice()[0].last().unwrap();
-        let old = self.lookup_paths(&target, &path, None, presence);
+        let old = self.lookup_paths(&target, &path, None, &[presence]);
         let unknown = old.known.contains_unknown();
         let mut args = Vec::with_capacity(extra.len() + 1);
         args.push((old, *old_span));
@@ -419,7 +500,7 @@ impl Checker<'_> {
         let presence = xs[2]
             .vector()
             .and_then(|keys| keys.first())
-            .and_then(|key| env.presence(&xs[1], key));
+            .and_then(|key| self.lookup_presence(&xs[1], key, env));
         let target = self.infer(&xs[1], env);
         let target_returns = !target.stops_evaluation();
         let path = self.inspect_path(target_returns, |checker| {

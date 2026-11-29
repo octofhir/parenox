@@ -1,14 +1,198 @@
 //! Strict indexing through clojure.core/nth and vector invocation.
-use super::super::{Checker, LiteralContainer, Value, literal_vector_value};
+use super::super::{Checker, Env, LiteralContainer, Value, literal_vector_value};
 use super::arrays::{array_index_in_bounds, boxed_array_element};
-use crate::Diagnostic;
-use crate::reader::Span;
-use crate::types::{IndexedItem, IntegerType, JvmArrayClass, Type};
+use super::{WrittenBuiltin, call_returns};
+use crate::reader::{Form, Span};
+use crate::types::{IndexedItem, IndexedRange, IntegerRange, IntegerType, JvmArrayClass, Type};
+use crate::{ContractOrigin, Diagnostic};
 
 #[derive(Clone, Copy)]
 enum IndexedAccess {
     Nth,
     VectorCall,
+}
+
+#[derive(Default)]
+struct IndexOverflow {
+    int: bool,
+    long: bool,
+}
+
+impl IndexOverflow {
+    fn proven(index: &Type) -> Option<Self> {
+        match index {
+            Type::Integral(integer) if index.has_stable_integer_conversion() => match integer.range
+            {
+                IntegerRange::ExactLong(_) | IntegerRange::OutsideInt32 => Some(Self {
+                    int: true,
+                    long: false,
+                }),
+                IntegerRange::OutsideInt64 => Some(Self {
+                    int: false,
+                    long: true,
+                }),
+                _ => None,
+            },
+            Type::Parameter(parameter) => Self::proven(parameter.upper.as_ref()?),
+            Type::Union(parts) => parts.iter().try_fold(Self::default(), |mut result, part| {
+                let member = Self::proven(part)?;
+                result.int |= member.int;
+                result.long |= member.long;
+                Some(result)
+            }),
+            _ => None,
+        }
+    }
+
+    fn record(self, checker: &mut Checker<'_>) {
+        if self.int {
+            checker.arithmetic_exception();
+        }
+        if self.long {
+            checker.illegal_argument();
+        }
+    }
+}
+
+pub(in crate::checker) fn ordinary_vector(value: &Value) -> bool {
+    let all_vectors = match &value.known {
+        Type::Union(parts) => parts.iter().all(Type::is_vector),
+        ty => ty.is_vector(),
+    };
+    all_vectors
+        && matches!(
+            value.literal_container,
+            Some(
+                LiteralContainer::Vector(_)
+                    | LiteralContainer::NonemptyVector
+                    | LiteralContainer::VectorOrList
+            )
+        )
+}
+
+fn project_vector(
+    vector: &Type,
+    index: &Type,
+    positions: fn(&Type) -> Option<(i32, i32)>,
+    project: &mut impl FnMut(&Type, IndexedRange) -> Type,
+) -> Option<Type> {
+    if index == &Type::Never {
+        return Some(Type::Never);
+    }
+    if let Type::Union(parts) = index {
+        let items = parts
+            .iter()
+            .map(|index| project_vector(vector, index, positions, project))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(Type::union(items));
+    }
+    let (min, max) = positions(index)?;
+    let parts = match vector {
+        Type::Union(parts) => parts.as_slice(),
+        ty => std::slice::from_ref(ty),
+    };
+    let items = parts
+        .iter()
+        .map(|part| Some(project(index, part.vector_range(min, max)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Type::union(items))
+}
+
+#[derive(Default)]
+pub(in crate::checker) struct IndexFailures {
+    out_of_bounds: bool,
+    wrong_class: bool,
+}
+
+impl IndexFailures {
+    pub(in crate::checker) fn may_miss(&self) -> bool {
+        self.out_of_bounds || self.wrong_class
+    }
+}
+
+fn index_without_nil(index: &Type) -> Option<Type> {
+    match index {
+        Type::Nil => Some(Type::Never),
+        Type::Union(parts) if parts.contains(&Type::Nil) => Some(index.without_nil()),
+        _ => None,
+    }
+}
+
+pub(in crate::checker) fn project_associative_index(
+    vector: &Type,
+    index: &Type,
+    position_proven: bool,
+    mut project: impl FnMut(&Type, Type) -> Type,
+) -> Option<(Type, IndexFailures)> {
+    let non_nil = index_without_nil(index);
+    let mut failures = IndexFailures {
+        wrong_class: !position_proven && non_nil.is_some(),
+        ..IndexFailures::default()
+    };
+    let projected = project_vector(
+        vector,
+        non_nil.as_ref().unwrap_or(index),
+        Type::associative_index_bounds,
+        &mut |key, range| {
+            failures.out_of_bounds |=
+                !position_proven && !matches!(range, IndexedRange::Present(_));
+            failures.wrong_class |= (!position_proven || !matches!(range, IndexedRange::Absent))
+                && key.may_be_byte_or_short();
+            match range {
+                IndexedRange::Present(item) | IndexedRange::Optional(item) => project(key, item),
+                IndexedRange::Absent => Type::Never,
+            }
+        },
+    )?;
+    Some((projected, failures))
+}
+
+fn member_index_without_nil(
+    vector: &Value,
+    index: &Type,
+    written: Option<WrittenBuiltin<'_>>,
+) -> Option<Type> {
+    let call = written?;
+    if !ordinary_vector(vector)
+        || call
+            .env
+            .vector_membership(&call.operands[0], &call.operands[1])
+            != Some(true)
+    {
+        return None;
+    }
+    index_without_nil(index)
+}
+
+fn project_proven_nth(vector: &Type, index: &Type, call: WrittenBuiltin<'_>) -> Option<Type> {
+    if !call
+        .env
+        .has_index_check(&call.operands[0], &call.operands[1])
+    {
+        return None;
+    }
+    // Membership proves the converted position. nth can reuse that position
+    // only for the remaining keys that already fit a JVM int.
+    project_vector(
+        vector,
+        index,
+        Type::integer_i32_bounds,
+        &mut |_, range| match range {
+            IndexedRange::Present(item) | IndexedRange::Optional(item) => item,
+            IndexedRange::Absent => Type::Never,
+        },
+    )
+}
+
+fn vector_call_result(vector: &Value, key: &Type, ty: Type) -> Value {
+    let mut result = Value::new(ty);
+    result.literal_container = key
+        .associative_index()
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| vector.literal_container.as_ref()?.position_child(index))
+        .filter(|child| child.matches_type(&result.known))
+        .cloned();
+    result
 }
 
 impl IndexedAccess {
@@ -25,17 +209,123 @@ impl IndexedAccess {
             Self::VectorCall => key.associative_index(),
         }
     }
+
+    fn bounds_help(self) -> &'static str {
+        match self {
+            Self::Nth => "Use an in-range index or pass a fallback as the third argument.",
+            Self::VectorCall => "Use an in-range integer index.",
+        }
+    }
 }
 
 impl Checker<'_> {
-    pub(super) fn nth(&mut self, args: &[(Value, Span)]) -> Value {
+    pub(super) fn direct_nth_with_fallback(
+        &mut self,
+        call: WrittenBuiltin<'_>,
+        span: Span,
+    ) -> Value {
+        let default = &call.operands[2];
+        let mut args = self.typed_args(&call.operands[..2], call.env);
+        let ready = self.path_reachable && call_returns(&args);
+        let (key, key_span) = &args[1];
+        let member = member_index_without_nil(&args[0].0, &key.known, Some(call));
+        let index = member.as_ref().unwrap_or(&key.known);
+        // The inlined RT.nth receives a primitive int. Its conversion
+        // precedes evaluation of the last argument.
+        let overflow = ready && self.reject_nth_overflow(index, *key_span);
+        let fallback = self.infer_path(default, call.env, ready && !overflow, false);
+        if overflow {
+            return Value::new(Type::Never);
+        }
+        if ready
+            && fallback.stops_evaluation()
+            && let Type::Union(parts) = index
+        {
+            for part in parts {
+                if let Some(overflow) = IndexOverflow::proven(part) {
+                    overflow.record(self);
+                }
+            }
+        }
+        args.push((fallback, default.span));
+        self.builtin("clojure.core/nth", &args, span, Some(call))
+    }
+
+    pub(super) fn ordinary_vector_call(
+        &mut self,
+        vector: &Value,
+        head: &Form,
+        written: &[Form],
+        args: &[(Value, Span)],
+        env: &Env,
+    ) -> Option<Value> {
+        let ([index], [(key, key_span)]) = (written, args) else {
+            return None;
+        };
+        if !self.path_reachable
+            || !env.reachable()
+            || self.partial_scope.is_some()
+            || !ordinary_vector(vector)
+            || vector.stops_evaluation()
+            || key.stops_evaluation()
+        {
+            return None;
+        }
+        let position_proven = env.has_index_check(head, index);
+        let nullable = matches!(&key.known, Type::Union(parts) if parts.contains(&Type::Nil));
+        if !position_proven
+            && ((key.known.is_vector_lookup_key() && !nullable)
+                || !key.known.is_stable_vector_key())
+        {
+            return None;
+        }
+        let (ty, failures) =
+            project_associative_index(&vector.known, &key.known, position_proven, |_, item| item)?;
+        if self.lookup_presence(head, index, env) != Some(true) {
+            if failures.out_of_bounds {
+                self.index_out_of_bounds();
+            }
+            if failures.wrong_class {
+                self.illegal_argument();
+            }
+        }
+        if failures.out_of_bounds && vector.known.length_bounds().max == Some(0) {
+            let mut diagnostic = Diagnostic::new(
+                "PNX2801",
+                *key_span,
+                "Vector invocation cannot read an element from an empty vector",
+            );
+            diagnostic.help = Some("Use a non-empty vector and an in-range integer index.".into());
+            self.diagnostics.push(diagnostic);
+        }
+        Some(vector_call_result(vector, &key.known, ty))
+    }
+
+    pub(super) fn nth(
+        &mut self,
+        args: &[(Value, Span)],
+        written: Option<WrittenBuiltin<'_>>,
+    ) -> Value {
         let (collection, collection_span) = &args[0];
         let (key, key_span) = &args[1];
         let fallback = args.get(2).map(|(value, _)| value);
-        let index = key.known.exact_integer_value();
+        let member = member_index_without_nil(collection, &key.known, written);
+        let key_type = member.as_ref().unwrap_or(&key.known);
+        if self.reject_nth_overflow(key_type, *key_span) {
+            return Value::new(Type::Never);
+        }
+        let index = key_type.exact_integer_value();
+        if self.partial_scope.is_none()
+            && ordinary_vector(collection)
+            && let Some(call) = written
+            && let Some(item) = project_proven_nth(&collection.known, key_type, call)
+        {
+            return Value::new(item);
+        }
+        let bounded = key_type.integer_i32_bounds().is_some();
         let array = matches!(collection.known, Type::JvmArray(_));
         let length = collection.known_array_length();
-        if !array {
+        if !array && (index.is_some() || !bounded || !ordinary_vector(collection)) {
             self.may_throw();
         }
         let proof = match (&collection.known, &collection.literal_container) {
@@ -46,13 +336,13 @@ impl Checker<'_> {
         };
         if !array
             && self.partial_scope.is_some()
-            && (index.is_none() || (proof.is_none() && collection.known != Type::Nil))
+            && (!bounded || (proof.is_none() && collection.known != Type::Nil))
         {
             return Value::new(Type::Unknown);
         }
         let mut result = Value::new(self.nth_value(
             (&collection.known, *collection_span, length),
-            (&key.known, *key_span),
+            (key_type, *key_span),
             fallback.map(|value| &value.known),
             IndexedAccess::Nth,
         ));
@@ -73,6 +363,28 @@ impl Checker<'_> {
             result.literal_container = selected.cloned();
         }
         result
+    }
+
+    fn reject_nth_overflow(&mut self, key: &Type, span: Span) -> bool {
+        let Some(overflow) = IndexOverflow::proven(key) else {
+            return false;
+        };
+        overflow.record(self);
+        let description = key.exact_long_value().map_or_else(
+            || format!("Index of type {key}"),
+            |index| format!("Index {index}"),
+        );
+        let mut diagnostic = Diagnostic::new(
+            "PNX2801",
+            span,
+            format!("{description} is outside the JVM int range"),
+        );
+        diagnostic.help = Some(
+            "Use a JVM int index. nth converts the index before it can return a fallback.".into(),
+        );
+        diagnostic.contract = Some(ContractOrigin::builtin("clojure.core/nth"));
+        self.diagnostics.push(diagnostic);
+        true
     }
 
     pub(super) fn subvec(&mut self, args: &[(Value, Span)]) -> Value {
@@ -146,20 +458,13 @@ impl Checker<'_> {
             );
             return Value::new(Type::Unknown);
         };
-        let mut result = Value::new(self.nth_value(
+        let ty = self.nth_value(
             (&vector.known, head, None),
             (&key.known, *key_span),
             None,
             IndexedAccess::VectorCall,
-        ));
-        result.literal_container = key
-            .known
-            .associative_index()
-            .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| vector.literal_container.as_ref()?.position_child(index))
-            .filter(|child| child.matches_type(&result.known))
-            .cloned();
-        result
+        );
+        vector_call_result(vector, &key.known, ty)
     }
 
     fn nth_value(
@@ -169,24 +474,52 @@ impl Checker<'_> {
         fallback: Option<&Type>,
         access: IndexedAccess,
     ) -> Type {
+        if matches!(access, IndexedAccess::Nth)
+            && let Some(overflow) = IndexOverflow::proven(key.0)
+        {
+            // This alternative cannot return. Report an error only if the
+            // complete input type fails the index conversion.
+            overflow.record(self);
+            return Type::Never;
+        }
         if let Some(index) = access.index(key.0) {
             if matches!(access, IndexedAccess::VectorCall) && key.0.may_be_byte_or_short() {
                 self.illegal_argument();
             }
             return self.nth_at(collection, (index, key.1), fallback, access);
         }
+        if let Some((min, max)) = key.0.integer_i32_bounds() {
+            match collection.0 {
+                Type::Nil if matches!(access, IndexedAccess::Nth) => {
+                    return fallback.cloned().unwrap_or(Type::Nil);
+                }
+                Type::Union(parts) => {
+                    return Type::union(parts.iter().map(|part| {
+                        self.nth_value((part, collection.1, collection.2), key, fallback, access)
+                    }));
+                }
+                vector => {
+                    if let Some(item) = vector.vector_range(min, max) {
+                        if matches!(access, IndexedAccess::VectorCall)
+                            && key.0.may_be_byte_or_short()
+                        {
+                            self.illegal_argument();
+                        }
+                        return self.read_vector_range(
+                            vector,
+                            item,
+                            (min, max),
+                            key.1,
+                            fallback,
+                            access,
+                        );
+                    }
+                }
+            }
+        }
         if let (IndexedAccess::Nth, Type::JvmArray(class)) = (access, collection.0) {
             match key.0 {
                 Type::Integral(_) => {
-                    if let Some(index) = key.0.exact_long_value() {
-                        self.arithmetic_exception();
-                        self.error(
-                            "PNX2801",
-                            key.1,
-                            format!("Index {index} is outside the JVM int range"),
-                        );
-                        return Type::Never;
-                    }
                     if !key.0.subtype_of(&Type::Integral(IntegerType::INT32)) {
                         self.arithmetic_exception();
                     }
@@ -240,6 +573,47 @@ impl Checker<'_> {
             key.0.inferred().to_string(),
         ));
         Type::Unknown
+    }
+
+    fn read_vector_range(
+        &mut self,
+        vector: &Type,
+        item: IndexedRange,
+        (min, max): (i32, i32),
+        span: Span,
+        fallback: Option<&Type>,
+        access: IndexedAccess,
+    ) -> Type {
+        match item {
+            IndexedRange::Present(item) => item,
+            IndexedRange::Optional(item) => match fallback {
+                Some(fallback) => Type::union([item, fallback.clone()]),
+                None => {
+                    self.index_out_of_bounds();
+                    item
+                }
+            },
+            IndexedRange::Absent => {
+                if let Some(fallback) = fallback {
+                    return fallback.clone();
+                }
+                self.index_out_of_bounds();
+                let length = vector.length_bounds();
+                let context = match length.max {
+                    Some(max) if max == length.min => format!("a vector of length {max}"),
+                    Some(max) => format!("a vector of length at most {max}"),
+                    None => "this vector".into(),
+                };
+                let mut diagnostic = Diagnostic::new(
+                    "PNX2801",
+                    span,
+                    format!("Index range {min}..={max} is out of bounds for {context}"),
+                );
+                diagnostic.help = Some(access.bounds_help().into());
+                self.diagnostics.push(diagnostic);
+                Type::Never
+            }
+        }
     }
 
     fn nth_at(
@@ -306,15 +680,7 @@ impl Checker<'_> {
                     }
                 };
                 let mut diagnostic = Diagnostic::new("PNX2801", index.1, message);
-                diagnostic.help = Some(
-                    match access {
-                        IndexedAccess::Nth => {
-                            "Use an in-range index or pass a fallback as the third argument."
-                        }
-                        IndexedAccess::VectorCall => "Use an in-range integer index.",
-                    }
-                    .into(),
-                );
+                diagnostic.help = Some(access.bounds_help().into());
                 self.diagnostics.push(diagnostic);
                 Type::Never
             }

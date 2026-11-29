@@ -377,7 +377,7 @@ impl Model {
                     }),
                 }));
             }
-            if let Some(conversion) = source_conversion(&names, body)
+            if let Some(conversion) = source_conversion(&names, body, source)
                 .or_else(|| literal_integer_enum(&names, body, source))
                 .or_else(|| live_lookup_projection(&names, namespace, body))
                 .filter(|conversion| conversion.proposal_result().is_some())

@@ -117,9 +117,17 @@ impl Session {
             return None;
         }
         let model = file.model.as_ref()?;
-        let span = if origin.kind == crate::ContractKind::RecordFactory {
+        let span = if matches!(
+            origin.kind,
+            crate::ContractKind::RecordFactory | crate::ContractKind::SourceArity
+        ) {
             let (_, name) = origin.name.split_once('/')?;
-            if !model.has_record_factory_origin(origin) {
+            let active = if origin.kind == crate::ContractKind::SourceArity {
+                model.has_source_arity_origin(origin)
+            } else {
+                model.has_record_factory_origin(origin)
+            };
+            if !active {
                 return None;
             }
             file.declarations

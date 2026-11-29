@@ -47,6 +47,43 @@ fn argument_failures_take_precedence_over_lookup_and_later_arguments() {
 }
 
 #[test]
+fn nth_converts_inline_indices_before_evaluating_the_default() {
+    let source = r#"(ns order)
+(defn direct {:t/sig '[:-> #{:overflow}]} []
+  (try (nth [:first] 4294967296 (throw (ex-info "default" {})))
+    (catch ArithmeticException _ :overflow)
+    (catch ExceptionInfo _ :unreachable)))
+(defn through-apply {:t/sig '[:-> #{:default}]} []
+  (try (apply nth [[:first] 4294967296 (throw (ex-info "default" {}))])
+    (catch ArithmeticException _ :unreachable)
+    (catch ExceptionInfo _ :default)))
+(defn mixed {:t/sig '[boolean? :-> #{:overflow :default}]} [wide?]
+  (let [i (if wide? 4294967296 0)]
+    (try (nth [:first] i (throw (ex-info "default" {})))
+      (catch ArithmeticException _ :overflow)
+      (catch ExceptionInfo _ :default))))"#;
+    let report = Session::default().check("order.clj", source);
+    assert!(report.complete && !report.ok, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2801");
+    assert_eq!(finding.contract.as_ref().unwrap().name, "clojure.core/nth");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "4294967296"
+    );
+
+    let report = check("(nth [:first] 4294967296 unresolved)", "any?");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX2304")
+    );
+}
+
+#[test]
 fn map_reads_check_arity_after_eager_operands_and_preserve_compiler_checks() {
     for call in ["(get)", "(req!)", "(get-in)", "(contains?)"] {
         let skipped = check(&format!("(do (throw nil) {call})"), "nil?");

@@ -116,8 +116,14 @@ impl Contract {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct UncheckedFunction {
-    pub arities: Option<Arc<[Arity]>>,
+    pub arities: Option<Arc<SourceArities>>,
     private: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SourceArities {
+    pub counts: Box<[Arity]>,
+    pub origin: ContractOrigin,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1054,7 +1060,7 @@ impl Model {
         }
         let qualified = self.function_name(name);
         if let Some(value) = self.literals.get(&qualified) {
-            return Some(DeclaredValue::Literal(value));
+            return Some(value.declaration());
         }
         if let Some(function) = self.functions.get(&qualified) {
             return function.contract.as_ref().map(DeclaredValue::Function);

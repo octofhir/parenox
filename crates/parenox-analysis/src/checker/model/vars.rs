@@ -11,7 +11,7 @@ pub(super) use initializers::{adjacent_literal_def, inert, prior_initializer};
 pub(super) use strings::LiteralInitializerScope;
 
 use super::super::{Checker, Env, LiteralContainer, PatternCaptures, Value};
-use super::{Declarations, Globals, Model};
+use super::{Declarations, DeclaredValue, Globals, Model, UncheckedFunction};
 use crate::ContractOrigin;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{IntegerClass, Type};
@@ -36,6 +36,7 @@ pub(in crate::checker) struct LiteralVar {
     pub(in crate::checker) container: Option<LiteralContainer>,
     pub(in crate::checker) pattern_captures: Option<PatternCaptures>,
     pub(in crate::checker) contract: Option<Arc<ContractOrigin>>,
+    pub(super) unchecked_function: Option<UncheckedFunction>,
 }
 
 impl LiteralVar {
@@ -46,7 +47,15 @@ impl LiteralVar {
             container: None,
             pattern_captures: None,
             contract: None,
+            unchecked_function: None,
         }
+    }
+
+    pub(super) fn declaration(&self) -> DeclaredValue<'_> {
+        self.unchecked_function.as_ref().map_or(
+            DeclaredValue::Literal(self),
+            DeclaredValue::UncheckedFunction,
+        )
     }
 
     pub(in crate::checker) fn initializer_note(&self) -> Option<String> {
@@ -88,6 +97,7 @@ impl Model {
                 value.container = None;
                 value.pattern_captures = None;
                 value.contract = None;
+                value.unchecked_function = None;
             }
         }
     }
@@ -205,19 +215,20 @@ impl Model {
                 );
             }
         }
-        let dynamic = name_form.metadata(":dynamic").is_some_and(|value| {
-            !matches!(value.without_metadata().kind, Kind::Nil | Kind::Bool(false))
-        });
-        let private = name_form.metadata(":private").is_some_and(|value| {
-            !matches!(value.without_metadata().kind, Kind::Nil | Kind::Bool(false))
-        });
+        let marked = |key| {
+            name_form.metadata(key).is_some_and(|value| {
+                !matches!(value.without_metadata().kind, Kind::Nil | Kind::Bool(false))
+            })
+        };
+        let private = marked(":private");
         let expanded = match captured {
             Some(CapturedInitializer::Form(form)) => Some(form.as_ref()),
             _ => initializer,
         };
         let mut proven_read = false;
+        let mut unchecked_function = None;
         let prior_findings = self.diagnostics.len();
-        let value = if dynamic {
+        let value = if marked(":dynamic") {
             self.unsupported_var(name_form.span, "Dynamic vars are not supported yet");
             Value::new(Type::Unknown)
         } else if self.root_writes.contains(symbol) {
@@ -241,8 +252,27 @@ impl Model {
                 self.diagnostics.extend(checker.diagnostics);
                 result
             } else if let Some(result) = self.check_qualified_alias(value, source, globals) {
-                proven_read = !matches!(result.known, Type::Unknown | Type::Never);
-                result
+                match result {
+                    contracted::QualifiedRead::Value(value) => {
+                        proven_read = !matches!(value.known, Type::Unknown | Type::Never);
+                        value
+                    }
+                    contracted::QualifiedRead::UncheckedFunction(mut function) => {
+                        if super::contracts::has_inline_override(name_form.metadata(":inline"))
+                            || marked(":macro")
+                        {
+                            self.unsupported_var(
+                                name_form.without_metadata().span,
+                                "Cannot check the arity of an inline or macro Var alias",
+                            );
+                        } else {
+                            function.private = private;
+                            unchecked_function = Some(function);
+                            proven_read = true;
+                        }
+                        Value::new(Type::Unknown)
+                    }
+                }
             } else if let Some(result) = self.check_contract_initializer(value, source, globals) {
                 result
             } else {
@@ -261,6 +291,7 @@ impl Model {
             container: value.literal_container,
             pattern_captures: value.pattern_captures,
             contract: value.contract,
+            unchecked_function,
         };
         self.insert_literal(symbol, name, literal, name_form.span);
         proven_read && self.diagnostics.len() == prior_findings

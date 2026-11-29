@@ -83,6 +83,51 @@ fn apply_uses_both_bounds_for_open_collection_spreads() {
 }
 
 #[test]
+fn apply_checks_open_spread_counts_against_unannotated_source_arities() {
+    let provider = Source {
+        path: "dispatch.clj",
+        source: r#"(ns dispatch)
+(defn fixed [value] (identity value))
+(defn variadic [tag value & others] (identity others))"#,
+    };
+    let caller = Source {
+        path: "caller.clj",
+        source: r#"(ns caller (:require [clojure.spec.alpha :as s] [dispatch :as d]))
+(defn accepted {:t/sig '[(s/coll-of keyword? :kind vector? :min-count 1) :-> any?]}
+  [values] (apply d/variadic :tag values))
+(defn rejected {:t/sig '[(s/coll-of keyword? :kind vector? :min-count 1) :-> #{:arity}]}
+  [extra] (try (apply d/fixed :tag extra)
+               (catch clojure.lang.ArityException _ :arity)))
+(defn uncertain {:t/sig '[(s/coll-of keyword? :kind vector?) :-> any?]}
+  [choices] (apply d/fixed choices))"#,
+    };
+    let report = Session::default().check_project(&[caller, provider], None);
+    let findings: Vec<_> = report.files[0]
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                finding.severity,
+                &caller.source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX9002", "warning", "d/variadic"),
+            ("PNX2554", "error", "extra"),
+            ("PNX9001", "warning", "choices"),
+        ],
+        "{report:#?}"
+    );
+    let error = &report.files[0].diagnostics[1];
+    assert_eq!(error.contract.as_ref().unwrap().name, "dispatch/fixed");
+    assert!(error.message.contains("at least 2"), "{error:?}");
+}
+
+#[test]
 fn apply_checks_each_bounded_arity_of_an_inline_callback() {
     let source = r#"
         (ns demo (:require [clojure.spec.alpha :as s]))

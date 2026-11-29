@@ -291,6 +291,16 @@ impl SnapshotWriter {
             Type::Integral(IntegerType::FIXED_INT32) => {
                 return self.nested(3, "(clojure.spec.alpha/and clojure.core/int? (clojure.spec.alpha/and clojure.core/integer? (clojure.spec.alpha/conformer clojure.core/int", ")))", |_| Ok(()));
             }
+            Type::Integral(IntegerType {
+                class: IntegerClass::Fixed,
+                range: IntegerRange::Interval(..) | IntegerRange::IntCache,
+            }) => {
+                let (min, max) = ty.integer_i32_bounds().expect("bounded integer");
+                return self.nested(1, "(clojure.spec.alpha/int-in ", ")", |out| {
+                    write!(out, "{min} {}", i64::from(max) + 1)?;
+                    Ok(())
+                });
+            }
             Type::String => "clojure.core/string?",
             Type::Pattern => "java.util.regex.Pattern",
             Type::Uuid => "clojure.core/uuid?",

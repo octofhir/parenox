@@ -5,12 +5,13 @@ mod projection;
 
 use crate::checker::{
     Checker, Env, Value,
-    calls::{call_returns, iteration_may_throw, vector_predicate},
+    calls::{call_returns, counted_type, iteration_may_throw, ordinary_vector, vector_predicate},
+    env::ResultGuard,
     maps::{map_predicate, narrow_map_predicate},
     model::{SpecConversion, SpecProvider, StructuredConversion},
     nil_part,
 };
-use crate::reader::{Form, Span};
+use crate::reader::{Form, Kind, Span};
 use crate::types::{
     Compatibility, ExtraFields, Field, IntegerRange, IntegerType, MapSlot, MapType, SPEC_INVALID,
     Type,
@@ -29,6 +30,12 @@ enum MapWrap {
     Wrap,
     Keep,
     Either,
+}
+
+struct VectorCount<'a> {
+    local: &'a str,
+    min: i64,
+    max: i64,
 }
 
 fn map_wrap(input: &Type) -> MapWrap {
@@ -115,6 +122,177 @@ impl Checker<'_> {
 
     pub(in crate::checker) fn is_spec_validation(&self, name: &str) -> bool {
         matches!(self.spec_operation(name), Some(SpecOperation::Valid))
+            || self.is_spec_int_range(name)
+    }
+
+    fn is_spec_int_range(&self, name: &str) -> bool {
+        name == "clojure.spec.alpha/int-in-range?"
+            && !self
+                .globals
+                .project_namespaces
+                .contains("clojure.spec.alpha")
+    }
+
+    pub(super) fn narrow_int_range(&self, lower: &Form, upper: &Form, input: &Form, env: &mut Env) {
+        if let Some((domain, vector)) = self.int_range_projection(lower, upper, env) {
+            self.narrow_subject(input, env, |ty| refine(ty, &domain));
+            if let Some(vector) = vector.and_then(|name| env.stable_local(Some(name)))
+                && let Some(index) = env.stable_local(input.symbol())
+            {
+                env.set_index_bound(vector, index);
+            }
+        }
+    }
+
+    pub(super) fn int_range_result_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.without_metadata().kind else {
+            return None;
+        };
+        let [head, lower, upper, input] = items.as_slice() else {
+            return None;
+        };
+        if self.unshadowed_operation(head, env).as_deref()
+            != Some("clojure.spec.alpha/int-in-range?")
+        {
+            return None;
+        }
+        let (domain, vector) = self.int_range_projection(lower, upper, env)?;
+        Some(ResultGuard::IndexRange {
+            index: env.stable_local(input.symbol())?,
+            domain,
+            vector: vector.and_then(|name| env.stable_local(Some(name))),
+        })
+    }
+
+    fn int_range_projection<'a>(
+        &self,
+        lower: &Form,
+        upper: &'a Form,
+        env: &Env,
+    ) -> Option<(Type, Option<&'a str>)> {
+        let start = self.int_range_bound(lower, env)?;
+        let vector = self.counted_vector(upper, env);
+        let end = self
+            .int_range_bound(upper, env)
+            .or_else(|| vector.as_ref().map(|count| count.max))?;
+        let related = vector.filter(|_| start >= 0).map(|count| count.local);
+        Some((Type::fixed_int_range(start, end)?, related))
+    }
+
+    fn int_range_bound(&self, form: &Form, env: &Env) -> Option<i64> {
+        if let Some(value) = Type::written_long(form, self.source) {
+            return Some(value);
+        }
+        if let Some(name) = form.symbol() {
+            return env.get(name)?.known.exact_long_value();
+        }
+        let value = env.get(self.counted_local(form, env)?)?;
+        if !value
+            .literal_container
+            .as_ref()?
+            .proves_ordinary_collection_class(&value.known)
+        {
+            return None;
+        }
+        counted_type(&value.known)?.exact_long_value()
+    }
+
+    fn counted_local<'a>(&self, form: &'a Form, env: &Env) -> Option<&'a str> {
+        let Kind::List(items) = &form.without_metadata().kind else {
+            return None;
+        };
+        let [head, target] = items.as_slice() else {
+            return None;
+        };
+        if self.unshadowed_operation(head, env).as_deref() != Some("clojure.core/count")
+            || !self
+                .model
+                .can_use_standard_core(head.symbol()?, self.globals)
+        {
+            return None;
+        }
+        target.symbol()
+    }
+
+    fn counted_vector<'a>(&self, form: &'a Form, env: &Env) -> Option<VectorCount<'a>> {
+        let name = self.counted_local(form, env)?;
+        let value = env.get(name)?;
+        // Only the built-in vector guarantees that count and nth share bounds.
+        if !ordinary_vector(value) {
+            return None;
+        }
+        let bounds = value.known.length_bounds();
+        let minimum = i32::try_from(bounds.min).ok()?;
+        let maximum = bounds
+            .max
+            .and_then(|max| i32::try_from(max).ok())
+            .unwrap_or(i32::MAX);
+        Some(VectorCount {
+            local: name,
+            min: i64::from(minimum),
+            max: i64::from(maximum),
+        })
+    }
+
+    fn int_range_predicate(&mut self, args: &[Form], span: Span, env: &Env) -> Value {
+        if args.len() != 3 {
+            return self.reject_runtime_arity(
+                args,
+                span,
+                env,
+                "s/int-in-range? expects a start, an exclusive end and a value",
+            );
+        }
+        let values: Vec<_> = self.eval_args(args, env, true).collect();
+        if !call_returns(&values) {
+            return Value::new(Type::Never);
+        }
+        let [(lower, lower_span), (upper, upper_span), (input, _)] = values.as_slice() else {
+            unreachable!("validated arguments");
+        };
+        if input
+            .known
+            .compatibility(&Type::Integral(IntegerType::FIXED))
+            == Compatibility::Mismatch
+        {
+            // Both bounds have been evaluated, but the function does not compare them.
+            return Value::new(Type::Bool(false));
+        }
+        let start = lower
+            .known
+            .exact_long_value()
+            .filter(|value| i32::try_from(*value).is_ok());
+        let end = upper
+            .known
+            .exact_long_value()
+            .map(|end| (end, end))
+            .or_else(|| {
+                self.counted_vector(&args[1], env)
+                    .map(|count| (count.min, count.max))
+            });
+        let domains = start.zip(end).and_then(|(start, (min, max))| {
+            Some((
+                Type::fixed_int_range(start, min)?,
+                Type::fixed_int_range(start, max)?,
+            ))
+        });
+        let Some((always, possible)) = domains else {
+            let bound = if start.is_none() {
+                *lower_span
+            } else {
+                *upper_span
+            };
+            self.unchecked_form(bound, "Cannot prove the integer bound for s/int-in-range?");
+            return Value::new(Type::Boolean);
+        };
+        let result = if input.known.compatibility(&possible) == Compatibility::Mismatch {
+            Type::Bool(false)
+        } else if input.known.compatibility(&always) == Compatibility::Proven {
+            Type::Bool(true)
+        } else {
+            Type::Boolean
+        };
+        Value::new(result)
     }
 
     fn spec_operation(&self, name: &str) -> Option<SpecOperation> {
@@ -137,6 +315,9 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Option<Value> {
+        if self.is_spec_int_range(name) {
+            return Some(self.int_range_predicate(args, span, env));
+        }
         let op = self.spec_operation(name)?;
         if let [spec, input] = args
             && let Some(value) = self.conform_set_literal(spec, input, op, env)

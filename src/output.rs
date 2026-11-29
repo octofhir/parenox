@@ -31,6 +31,7 @@ fn contract_source(origin: &ContractOrigin) -> String {
         ContractKind::MacroScope => "macro scope declaration",
         ContractKind::RecordFactory => "defrecord",
         ContractKind::Inferred => "inferred from the function body",
+        ContractKind::SourceArity => "source parameter list",
     };
     match &origin.path {
         Some(path) => format!("{kind} in {path}"),

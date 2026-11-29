@@ -8,7 +8,7 @@
 (defn quote-price
   {:t/sig '[::catalog ::route number? :-> number?]}
   [catalog path fallback]
-  (get-in catalog path fallback))
+  (get-in catalog [(nth path 0) (nth path 1)] fallback))
 
 (defn retail-quote
   {:t/sig '[::catalog string? :-> number?]}

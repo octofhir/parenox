@@ -1,7 +1,7 @@
 //! Def initializers that use a loaded Var or call a function with a contract.
 use std::sync::Arc;
 
-use super::{Checker, Env, Globals, LiteralVar, Model, Value, literal};
+use super::{Checker, Env, Globals, LiteralVar, Model, UncheckedFunction, Value, literal};
 use crate::Diagnostic;
 use crate::checker::has_evaluated_metadata;
 use crate::checker::model::{Contract, DeclaredValue, LiteralExtern};
@@ -15,6 +15,12 @@ pub(in crate::checker::model) enum InitializerAlias {
     Source(LiteralVar),
     Extern(LiteralExtern),
     Function(Contract),
+    UncheckedFunction(UncheckedFunction),
+}
+
+pub(super) enum QualifiedRead {
+    Value(Value),
+    UncheckedFunction(UncheckedFunction),
 }
 
 impl Globals {
@@ -46,6 +52,9 @@ impl Globals {
             }
             DeclaredValue::ExternLiteral(value) => Some(InitializerAlias::Extern(value.clone())),
             DeclaredValue::Function(contract) => Some(InitializerAlias::Function(contract.clone())),
+            DeclaredValue::UncheckedFunction(function) if function.arities.is_some() => {
+                Some(InitializerAlias::UncheckedFunction(function.clone()))
+            }
             _ => None,
         }
     }
@@ -78,14 +87,25 @@ impl Model {
         value: &Form,
         source: &str,
         globals: &Globals,
-    ) -> Option<Value> {
+    ) -> Option<QualifiedRead> {
         let qualified = self.loaded_initializer_var(value)?;
         let alias = globals.initializer_alias(&qualified);
         let Some(known) = alias.as_ref() else {
             self.initializer_aliases.insert(qualified, None);
             self.unproved_initializer_var(value);
-            return Some(Value::new(Type::Unknown));
+            return Some(QualifiedRead::Value(Value::new(Type::Unknown)));
         };
+        if let InitializerAlias::UncheckedFunction(function) = known {
+            let name = value
+                .symbol()
+                .expect("a loaded initializer Var is a symbol");
+            if matches!(self.declared_value(name, globals, value.span.start.offset), Some(DeclaredValue::UncheckedFunction(current)) if current == function)
+            {
+                let result = QualifiedRead::UncheckedFunction(function.clone());
+                self.initializer_aliases.insert(qualified, alias);
+                return Some(result);
+            }
+        }
         let mut checker = Checker::new(self, globals, source);
         let mut result = checker.infer(value, &Env::new());
         self.diagnostics.extend(checker.diagnostics);
@@ -93,7 +113,7 @@ impl Model {
             result.contract = Some(Arc::new(extern_value.origin.clone()));
         }
         self.initializer_aliases.insert(qualified, alias);
-        Some(result)
+        Some(QualifiedRead::Value(result))
     }
 
     pub(super) fn check_contract_initializer(
@@ -129,7 +149,7 @@ impl Model {
         let mut unproved_argument = false;
         for (qualified, argument) in qualified_arguments {
             let alias = globals.initializer_alias(&qualified);
-            if alias.is_none() {
+            if matches!(&alias, None | Some(InitializerAlias::UncheckedFunction(_))) {
                 self.unproved_initializer_var(argument);
                 unproved_argument = true;
             }

@@ -62,6 +62,7 @@ fn named_threading_rebinds_each_expression_and_keeps_outer_scope() {
         r#"(defn f {:t/sig '[:-> number?]} [] (as-> 1 value))"#,
         r#"(defn f {:t/sig '[:-> number?]} [] (let [value 42 answer (as-> "seed" value (str/upper-case value))] (+ value (count answer))))"#,
         r#"(defn f {:t/sig '[:-> string?]} [] (-> "Ada" (as-> value (str "Hi " value))))"#,
+        r#"(defn f {:t/sig '[:-> string?]} [] (as-> {:name "Ada"} {:keys [name]} name))"#,
         r#"(defn cond-> {:t/sig '[number? number? :-> number?]} [a b] (+ a b)) (defn f {:t/sig '[:-> number?]} [] (cond-> 1 2))"#,
         r#"(defn as-> {:t/sig '[number? number? :-> number?]} [a b] (+ a b)) (defn f {:t/sig '[:-> number?]} [] (as-> 1 2))"#,
     ] {
@@ -116,9 +117,75 @@ fn errors_preserve_original_positions_and_named_binding_fixes_recheck() {
     ] {
         assert!(!check(body).ok, "{body}");
     }
-    let report =
-        check(r#"(defn f {:t/sig '[:-> string?]} [] (as-> {:name "Ada"} {:keys [name]} name))"#);
-    assert!(!report.ok && !report.complete, "{report:#?}");
+}
+
+#[test]
+fn named_threading_destructures_each_intermediate_value() {
+    for (input, expected) in [("{:flag false}", "#{false}"), ("{:flag nil}", "nil?")] {
+        let report = check(&format!(
+            "(defn f {{:t/sig '[:-> {expected}]}} []
+               (as-> {input} {{:keys [flag] :or {{flag :missing}}}} {{:flag flag}} flag))"
+        ));
+        assert!(report.ok && report.complete, "{report:#?}");
+    }
+    for (expression, expected) in [
+        (
+            "(as-> [false :ok] [flag word] [word flag] word)",
+            "#{false}",
+        ),
+        ("(as-> [:ok :other] [word & rest] word)", "#{:ok}"),
+        ("(first (as-> [:ok :other 3] [word other]))", "#{:ok}"),
+        ("(as-> {} {:keys [flag] :or {flag :ok}} flag)", "#{:ok}"),
+    ] {
+        let report = check(&format!(
+            "(defn f {{:t/sig '[:-> {expected}]}} [] {expression})"
+        ));
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn named_threading_evaluates_a_map_default_before_its_input() {
+    let report = check(
+        r#"(defn f {:t/sig '[:-> #{:default}]} []
+  (try
+    (as-> (throw (ex-info "input" {:tag :input}))
+          {:keys [flag] :or {flag (throw (ex-info "default" {:tag :default}))}}
+      flag)
+    (catch clojure.lang.ExceptionInfo ex (:tag (ex-data ex)))))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn named_threading_reports_the_failing_step_or_unproved_pattern() {
+    let source = r#"(ns demo)
+(defn f {:t/sig '[:-> string?]} [] (as-> ["ok" false] [text flag] [7 flag] (subs text 0)))"#;
+    let mut session = Session::default();
+    let report = session.check("demo.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.expected.as_deref(), Some("String"));
+    let span = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[span.clone()], "text");
+    assert!(finding.notes.iter().any(|n| n.contains("as->")));
+    let binding = session.definition("demo.clj", span.start).unwrap();
+    assert_eq!(binding.span.start.offset, source.find("[text").unwrap() + 1);
+
+    let unknown = r#"(ns demo)
+(defn f {:t/sig '[any? :-> string?]} [input] (as-> input [text] (str text)))"#;
+    let report = session.check("demo.clj", unknown);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert!(!report.complete);
+    assert_eq!(finding.code, "PNX9001");
+    assert_eq!(
+        &unknown[finding.span.start.offset..finding.span.end.offset],
+        "[text]"
+    );
 }
 
 #[test]

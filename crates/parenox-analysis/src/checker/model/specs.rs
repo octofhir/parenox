@@ -15,9 +15,9 @@ use super::contracts::function_parts;
 use super::declarations::{Declarations, Names, SpecDeclaration, SpecInputGap, symbols_match};
 use super::references::ProjectCall;
 use super::type_forms::{
-    core_predicate_type, enum_conversion, live_lookup_conversion, projected_collection_child,
-    read_type, source_conversion, string_keyed_map_child, structured_conversion, tagged_or,
-    tagged_projection,
+    core_predicate_type, enum_conversion, literal_int_in_domain, live_lookup_conversion,
+    projected_collection_child, read_type, source_conversion, string_keyed_map_child,
+    structured_conversion, tagged_or, tagged_projection,
 };
 use crate::Diagnostic;
 use crate::reader::{Form, Kind, Span};
@@ -157,6 +157,7 @@ impl Declarations {
                                 | "map-of"
                                 | "tuple"
                                 | "nilable"
+                                | "int-in"
                         ))
                     || (namespace == "clojure.set" && local == "map-invert"))
                     && (self.forward_vars.contains_key(*name)
@@ -719,9 +720,16 @@ impl<'a> Resolver<'a> {
         let direct = owner
             .contextual_conversion
             .cloned()
-            .or_else(|| source_conversion(owner.names, body))
+            .or_else(|| source_conversion(owner.names, body, owner.source))
             .filter(|conversion| {
                 !self.project_core_namespace || !conversion.requires_standard_core()
+            })
+            .or_else(|| {
+                if self.project_core_namespace {
+                    return None;
+                }
+                literal_int_in_domain(owner.names, body, owner.source)
+                    .map(|domain| SpecConversion::IdentityDomain(Arc::new(domain)))
             })
             .or_else(|| self.collection_conversion(owner, registered_at, &mut required));
         if direct.is_some() {
@@ -760,9 +768,10 @@ impl<'a> Resolver<'a> {
         };
         let conversion = direct
             .or_else(|| {
-                let conversion = structured_conversion(owner.names, body, &ty, |key| {
-                    self.conversions.get(key).cloned()
-                })?;
+                let conversion =
+                    structured_conversion(owner.names, body, owner.source, &ty, |key| {
+                        self.conversions.get(key).cloned()
+                    })?;
                 let local = |name: &str| {
                     self.direct_conversions.contains(name)
                         && self.declarations[name].path == owner.path
@@ -787,7 +796,7 @@ impl<'a> Resolver<'a> {
                 // intervening initializer that could force resolution early.
                 let ready = local_ready_at?;
                 let lookup = |key: &str| self.conversions.get(key).cloned();
-                let conversion = tagged_projection(owner.names, body, &ty, lookup)
+                let conversion = tagged_projection(owner.names, body, owner.source, &ty, lookup)
                     .or_else(|| tagged_or(owner.names, body, lookup))?;
                 let barriers = owner.registration_barriers;
                 let next = barriers.partition_point(|offset| *offset < registered_at);

@@ -111,7 +111,7 @@ fn literal_members<'a>(
         let ty = if matches!(value.kind, Kind::Number) {
             Type::from_numeric_token(&source[value.span.start.offset..value.span.end.offset])
         } else {
-            literal_union_member(&declarations.names, value, true)?
+            literal_union_member(&declarations.names, value, source, true)?
         };
         if seen
             .insert(exact_set_member(&ty)?.into_owned(), value)

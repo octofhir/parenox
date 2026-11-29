@@ -21,7 +21,8 @@ use super::{
 use crate::Diagnostic;
 use crate::reader::{Form, Kind, Span};
 use crate::types::{
-    ExtraFields, Field, IndexedItem, IntegerClass, IntegerType, MapSlot, MapType, Type,
+    ExtraFields, Field, IndexedItem, IndexedRange, IntegerClass, IntegerType, MapSlot, MapType,
+    Type,
 };
 
 const MAX_MAP_CALLBACK_CHECKS: usize = 128;
@@ -152,7 +153,14 @@ pub(super) fn map_predicate(input: &Type) -> Type {
     }
 }
 
-fn scalar_without_lookup(ty: &Type) -> bool {
+fn vector_lookup_target(ty: &Type) -> bool {
+    match ty {
+        Type::Union(parts) => parts.iter().all(vector_lookup_target),
+        ty => ty.is_vector() || *ty == Type::Nil,
+    }
+}
+
+pub(super) fn scalar_without_lookup(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Nil
@@ -368,22 +376,41 @@ impl Checker<'_> {
         key: &Type,
         mode: Lookup<'_>,
         span: Span,
+        absent_binding: Option<&str>,
     ) -> Value {
-        let mut result = self.lookup_value(value, key, mode, span);
+        let result = self.lookup_value(value, key, mode, span);
+        self.check_required_lookup_result(result, value, key, span, absent_binding)
+    }
+
+    fn check_required_lookup_result(
+        &mut self,
+        mut result: Value,
+        value: &Value,
+        key: &Type,
+        span: Span,
+        absent_binding: Option<&str>,
+    ) -> Value {
         if !result.known.contains_unknown() && nil_part(&result.known) == Type::Nil {
             result.notes.push("A checked lookup requires the key to exist; an explicitly present Nil remains Nil.".into());
         }
         if result.known == Type::Never && value.known != Type::Never {
             self.illegal_argument();
-            let mut diagnostic = Diagnostic::new(
-                "PNX2741",
-                span,
-                format!("Required key {key} is absent; checked lookup would throw"),
-            );
+            let (message, help) = if let Some(binding) = absent_binding {
+                (
+                    format!("Key `{binding}` is absent on this branch, so req! throws"),
+                    "Call req! where contains? succeeds, or use get to handle absence.".into(),
+                )
+            } else {
+                (
+                    format!("Required key {key} is absent"),
+                    format!(
+                        "Provide {key} in the input collection. An explicitly present Nil still satisfies the presence check."
+                    ),
+                )
+            };
+            let mut diagnostic = Diagnostic::new("PNX2741", span, message);
             diagnostic.notes = value.notes.clone();
-            diagnostic.help = Some(format!(
-                "Provide {key} in the input collection. An explicitly present Nil still satisfies the presence check."
-            ));
+            diagnostic.help = Some(help);
             self.diagnostics.push(diagnostic);
         }
         result
@@ -473,6 +500,16 @@ impl Checker<'_> {
                     IndexedItem::Absent(_) => default_type(),
                 }
             }
+            ty if let Some(range) = ty.vector_lookup_range(key) => match range {
+                IndexedRange::Absent => absent(),
+                IndexedRange::Present(item) => item,
+                IndexedRange::Optional(item)
+                    if matches!(mode, Lookup::Required | Lookup::Presence) =>
+                {
+                    item
+                }
+                IndexedRange::Optional(item) => Type::union([item, default_type()]),
+            },
             ty if ty.is_vector() || matches!(ty, Type::String | Type::Str(_)) => default_type(),
             Type::Never => Type::Never,
             Type::Unknown | Type::Parameter(_) => Type::Unknown,
@@ -615,7 +652,7 @@ impl Checker<'_> {
         let (key_value, key_span) = args.next().unwrap();
         if matches!(value.known, Type::JvmArray(_)) {
             let presence = stable_array_key(&key_value.known)
-                .then(|| env.presence(target, key))
+                .then(|| self.lookup_presence(target, key, env))
                 .flatten();
             let result = presence.map_or_else(
                 || {
@@ -629,7 +666,17 @@ impl Checker<'_> {
             );
             return Value::with_notes(result, value.notes);
         }
-        let key_type = if matches!(value.known, Type::Set(_)) {
+        let indexed = self.ordinary_vector_lookup(
+            (&value, &key_value.known),
+            (target, key),
+            xs[0].symbol().unwrap(),
+            env,
+            |_, _| Type::Bool(true),
+        );
+        let key_type = if indexed.is_some()
+            || matches!(value.known, Type::Set(_))
+            || (vector_lookup_target(&value.known) && key_value.known.is_vector_lookup_key())
+        {
             key_value.known
         } else {
             let Some(key_type) = self.validate_map_key(key_value, key_span, "contains?", true)
@@ -641,9 +688,12 @@ impl Checker<'_> {
         };
         let equivalent_key = value.equivalent_literal_map_key_choices(&key_type);
         let key_type = equivalent_key.as_ref().unwrap_or(&key_type);
-        let presence = env
-            .presence(target, key)
+        let presence = self
+            .lookup_presence(target, key, env)
             .or_else(|| value.set_presence(key_type));
+        if let Some(indexed) = indexed {
+            return Value::new(indexed.or(Type::Bool(false), presence));
+        }
         Value::new(match presence {
             Some(present) => Type::Bool(present),
             None => self.contains_type(&value.known, key_type, target.span, value.is_literal_set()),
@@ -1024,7 +1074,11 @@ fn key_presence(ty: &Type, key: &Type) -> Option<bool> {
         Type::Nil => Some(false),
         ty if ty.is_vector() || matches!(ty, Type::String | Type::Str(_)) => {
             let Some(index) = key.associative_index() else {
-                return Some(false);
+                return match ty.vector_lookup_range(key) {
+                    Some(IndexedRange::Present(_)) => Some(true),
+                    Some(IndexedRange::Optional(_)) => None,
+                    Some(IndexedRange::Absent) | None => Some(false),
+                };
             };
             match ty.indexed_item(index) {
                 Some(IndexedItem::Present(_)) => (matches!(ty, Type::String | Type::Str(_))

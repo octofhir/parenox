@@ -62,7 +62,8 @@ impl<'a> ContractLocations<'a> {
             ContractKind::TSig
             | ContractKind::SFdef
             | ContractKind::RecordFactory
-            | ContractKind::Inferred => {
+            | ContractKind::Inferred
+            | ContractKind::SourceArity => {
                 let (source, span) = self.session.source_contract_declaration(origin)?;
                 (source, span, source_uri(source.path))
             }

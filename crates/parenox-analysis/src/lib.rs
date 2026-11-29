@@ -76,6 +76,7 @@ pub enum ContractKind {
     MacroScope,
     RecordFactory,
     Inferred,
+    SourceArity,
 }
 
 impl ContractOrigin {

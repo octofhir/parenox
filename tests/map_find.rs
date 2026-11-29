@@ -92,6 +92,99 @@ fn found_entries_keep_nil_and_false_through_presence_guards() {
 }
 
 #[test]
+fn contains_guards_determine_find_presence_for_the_same_map_and_key() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn present {:t/sig '[{:labels (s/map-of string? string?)} string? :-> string?]} [owner k]
+  (if (contains? (:labels owner) k) (val (find (:labels owner) k)) "missing"))
+(defn absent {:t/sig '[{:labels (s/map-of string? string?)} string? :-> nil?]} [owner k]
+  (when-not (contains? (:labels owner) k) (find (:labels owner) k)))
+(defn open-absent {:t/sig '[map? string? :-> nil?]} [m k]
+  (when-not (contains? m k) (find m k)))
+(defn nullable-map {:t/sig '[(s/nilable (s/map-of string? string?)) string? :-> string?]} [m k]
+  (if (contains? m k) (val (find m k)) "missing"))
+(defn nil-value {:t/sig '[(s/map-of string? nil?) string? :-> nil?]} [m k]
+  (when (contains? m k) (val (find m k))))
+(defn false-value {:t/sig '[(s/map-of string? false?) string? :-> #{false}]} [m k]
+  (if (contains? m k) (val (find m k)) false))"#;
+    let report = Session::default().check("find.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_guarded_find_still_checks_the_value_and_respects_key_and_function_shadowing() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn wrong-field {:t/sig '[(s/map-of string? int?) string? :-> string?]} [m k]
+  (if (contains? m k) (subs (val (find m k)) 0) "missing"))
+(defn other-key {:t/sig '[(s/map-of string? string?) string? string? :-> string?]} [m k other]
+  (if (contains? m k)
+    (let [k other] (val (find m k)))
+    "missing"))
+(defn shadowed {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (let [find (fn [_m _k] nil)]
+    (if (contains? m k) (val (find m k)) "missing")))"#;
+    let report = Session::default().check("find.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [wrong, other, shadowed] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(wrong.code, "PNX2322");
+    assert_eq!(wrong.expected.as_deref(), Some("String"));
+    assert_eq!(other.code, "PNX2322");
+    assert_eq!(
+        other.actual.as_deref(),
+        Some("Nil | MapEntry<String, String>")
+    );
+    assert_eq!(shadowed.code, "PNX2322");
+    assert_eq!(shadowed.actual.as_deref(), Some("Nil"));
+}
+
+#[test]
+fn testing_a_find_result_refines_the_dictionary_in_both_branches() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn found {:t/sig '[{:labels (s/map-of string? string?)} string? :-> string?]} [owner k]
+  (if-let [[_ value] (find (:labels owner) k)]
+    (str value (subs (get-in owner [:labels k]) 0))
+    "missing"))
+(defn non-nil {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (if-some [entry (find m k)] (subs (get m k) 0) "missing"))
+(defn absent {:t/sig '[(s/map-of string? number?) string? :-> #{:present :missing}]} [m k]
+  (let [entry (find m k) saved entry]
+    (if (nil? saved) (get m k :missing) :present)))
+(defn lookup-alias {:t/sig '[(s/map-of string? string?) (s/map-of string? string?) string? :-> string?]}
+  [m other k]
+  (let [saved m entry (find m k) m other]
+    (if entry (subs (get saved k) 0) "missing")))
+(defn keyword-key {:t/sig '[(t/map {:opt {:title string?}}) :-> string?]} [m]
+  (if (some? (find m :title)) (subs (:title m) 0) "missing"))"#;
+    let report = Session::default().check("find.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn find_facts_keep_nil_values_and_the_original_bindings() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn nilable-value {:t/sig '[(s/map-of string? (s/nilable string?)) string? :-> string?]} [m k]
+  (if (find m k) (subs (get m k) 0) "missing"))
+(defn rebound {:t/sig '[(s/map-of string? string?) string? string? :-> string?]} [m k other]
+  (let [entry (find m k) k other]
+    (if entry (subs (get m k) 0) "missing")))
+(defn shadowed {:t/sig '[(s/map-of string? string?) string? :-> string?]} [m k]
+  (let [find (fn [_map _key] :yes) entry (find m k)]
+    (if entry (subs (get m k) 0) "missing")))"#;
+    let report = Session::default().check("find.clj", source);
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(report.diagnostics.len(), 3, "{report:#?}");
+    for finding in report.diagnostics {
+        assert_eq!(finding.code, "PNX2322");
+        assert_eq!(finding.actual.as_deref(), Some("Nil | String"));
+        assert_eq!(
+            &source[finding.span.start.offset..finding.span.end.offset],
+            "(get m k)"
+        );
+    }
+}
+
+#[test]
 fn finite_key_alternatives_keep_key_and_value_types_paired() {
     let source = r#"
         (ns demo (:require [clojure.spec.alpha :as s]))

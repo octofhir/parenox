@@ -4,6 +4,7 @@ use super::*;
 fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
     let fixture = Fixture::new("source contract locations");
     let provider_file = fixture.0.join("src/provider.clj");
+    let facade_file = fixture.0.join("src/facade.clj");
     let caller_file = fixture.0.join("src/app.clj");
     let provider = uri(&provider_file);
     let editor_uri = format!(
@@ -17,18 +18,25 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
 (s/fdef promote :args (s/cat :text string?) :ret string?)
 (defrecord Label [text enabled])
 (defn defaults [] {:enabled false})
+(defn install [value] (identity value))
 "#;
-    let source = r#"(ns app (:require [provider :as p]))
+    let source = r#"(ns app (:require [provider :as p] [facade :as f]))
 (defn cast-bad {:t/sig '[:-> string?]} [] (p/cast 1))
 (defn promote-bad {:t/sig '[:-> string?]} [] (p/promote 2))
 (defn record-bad {:t/sig '[:-> t/any]} [] (p/->Label "text"))
 (defn arity-bad {:t/sig '[:-> t/any]} [] (p/defaults :extra))
+(defn alias-bad {:t/sig '[:-> t/any]} [] (apply f/install [1 2]))
 "#;
     let shifted = format!(
         "; new heading\n{}",
         declaration.replace("(s/fdef", "#_\"😀\" (s/fdef")
     );
     fs::write(&provider_file, declaration).unwrap();
+    fs::write(
+        &facade_file,
+        "(ns facade (:require [provider :as p])) (def install p/install)",
+    )
+    .unwrap();
     fs::write(&caller_file, source).unwrap();
     let open = |uri: &str, text: &str| {
         json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
@@ -74,12 +82,13 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
             .iter()
             .filter(|finding| finding["code"] == "PNX2322" || finding["code"] == "PNX2554")
             .collect();
-        assert_eq!(findings.len(), 4, "{params}");
+        assert_eq!(findings.len(), 5, "{params}");
         for (finding, (declaring_form, anchor)) in findings.into_iter().zip([
             ("{:t/sig", "'[string? :-> string?]"),
             ("(s/fdef", "promote"),
             ("(defrecord", "Label"),
             ("(defn defaults", "defaults"),
+            ("(defn install", "install"),
         ]) {
             let (line, row) = text
                 .lines()
@@ -104,7 +113,7 @@ fn source_contract_links_follow_the_provider_overlay_and_its_uri() {
             primary.push(primary_finding);
         }
     }
-    let (primary, remainder) = primary.as_chunks::<4>();
+    let (primary, remainder) = primary.as_chunks::<5>();
     assert!(remainder.is_empty());
     for group in &primary[1..] {
         assert_eq!(group, &primary[0]);

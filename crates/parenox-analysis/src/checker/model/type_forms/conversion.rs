@@ -21,13 +21,14 @@ const MAX_ENUM_ENTRIES: usize = 32;
 pub(in crate::checker::model) fn source_conversion(
     names: &Names,
     form: &Form,
+    source: &str,
 ) -> Option<SpecConversion> {
     if let Kind::Set(items) = &form.without_metadata().kind
         && items.len() <= MAX_ENUM_ENTRIES
     {
         let members = items
             .iter()
-            .map(|item| literal_union_member(names, item, false))
+            .map(|item| literal_union_member(names, item, source, false))
             .collect::<Option<Vec<_>>>()?;
         // Spec uses the set's result as a predicate and returns the input.
         return Some(SpecConversion::IdentityDomain(Arc::new(Type::union(
@@ -440,6 +441,7 @@ pub(in crate::checker::model) fn tagged_projection_branches<'a>(
 pub(in crate::checker::model) fn tagged_projection(
     names: &Names,
     form: &Form,
+    source: &str,
     input: &Type,
     lookup: impl Fn(&str) -> Option<SpecConversion>,
 ) -> Option<SpecConversion> {
@@ -459,7 +461,7 @@ pub(in crate::checker::model) fn tagged_projection(
         };
         parts
             .iter()
-            .find_map(|ty| structured_conversion(names, form, ty, &lookup))
+            .find_map(|ty| structured_conversion(names, form, source, ty, &lookup))
     };
     Some(SpecConversion::TaggedChoice(
         [branch(left)?, branch(right)?].into(),
@@ -470,6 +472,7 @@ pub(in crate::checker::model) fn tagged_projection(
 pub(in crate::checker::model) fn structured_conversion(
     names: &Names,
     form: &Form,
+    source: &str,
     input: &Type,
     lookup: impl Fn(&str) -> Option<SpecConversion>,
 ) -> Option<SpecConversion> {
@@ -524,7 +527,7 @@ pub(in crate::checker::model) fn structured_conversion(
                     .flatten();
                 (element, registration)
             } else {
-                (source_conversion(names, child)?, None)
+                (source_conversion(names, child, source)?, None)
             };
             StructuredConversion::Collection {
                 element,

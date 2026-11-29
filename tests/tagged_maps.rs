@@ -1,4 +1,4 @@
-use parenox::{Report, Session};
+use parenox::{Report, Session, Source};
 
 const EXAMPLE: &str = include_str!("../examples/tagged_maps.clj");
 
@@ -24,6 +24,114 @@ fn equality_and_case_narrow_the_owner_and_nested_aliases() {
                0)))",
     );
     assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn exact_local_lookup_keys_and_paths_refine_the_original_map() {
+    let report = check(
+        r#"(defn keyed {:t/sig '[::event :-> string?]} [event]
+  (let [key :kind tag (get event key) key :value]
+    (if (= :note tag) (subs (get event key) 0) (str (inc (get event key))))))
+(defn nested {:t/sig '[::envelope :-> string?]} [envelope]
+  (let [route [:item :kind] item (:item envelope)]
+    (case (get-in envelope route)
+      :note (subs (:value item) 0)
+      :counter (str (inc (:value item))))))
+(defn list-path {:t/sig '[::envelope :-> string?]} [envelope]
+  (let [route (list :item :kind) item (:item envelope)]
+    (if (= :note (get-in envelope route))
+      (subs (:value item) 0)
+      (str (inc (:value item))))))
+(defn literal-path-with-local-key {:t/sig '[::envelope :-> string?]} [envelope]
+  (let [key :kind item (:item envelope)]
+    (if (= :note (get-in envelope [:item key]))
+      (subs (:value item) 0)
+      (str (inc (:value item))))))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_warm_check_updates_refinement_after_an_imported_key_changes() {
+    let routes = Source {
+        path: "routes.clj",
+        source: "(ns routes) (def field :tag)",
+    };
+    let caller = Source {
+        path: "app.clj",
+        source: r#"(ns app (:require [routes :as r] [clojure.spec.alpha :as s]))
+(s/def :note/tag #{:note})
+(s/def :note/other #{:counter})
+(s/def :note/value string?)
+(s/def :counter/tag #{:counter})
+(s/def :counter/other #{:note})
+(s/def :counter/value int?)
+(s/def ::event (s/or :note (s/keys :req-un [:note/tag :note/other :note/value])
+                     :counter (s/keys :req-un [:counter/tag :counter/other :counter/value])))
+(defn render {:t/sig '[::event :-> string?]} [event]
+  (let [key r/field]
+    (if (= :note (get event key)) (subs (:value event) 0) "fallback")))"#,
+    };
+    let mut session = Session::default();
+    let good = session.check_project(&[caller, routes], None);
+    assert!(good.ok && good.complete, "{good:#?}");
+
+    let edited = Source {
+        source: "(ns routes) (def field :other)",
+        ..routes
+    };
+    let bad = session.check_project(&[caller, edited], None);
+    assert_eq!(bad.stats.parsed_files, 1);
+    let [finding] = bad.files[0].diagnostics.as_slice() else {
+        panic!("{bad:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.expected.as_deref(), Some("String"));
+    assert_eq!(
+        &caller.source[finding.span.start.offset..finding.span.end.offset],
+        "(:value event)"
+    );
+    let restored = session.check_project(&[caller, routes], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn local_lookup_guards_respect_uncertainty_and_shadowing() {
+    let input = r#"
+(defn wrong-operation {:t/sig '[::envelope :-> string?]} [envelope]
+  (let [route [:item :kind]]
+    (if (= (get-in envelope route) :counter)
+      (subs (get-in envelope [:item :value]) 0)
+      "fallback")))
+(defn shadowed-get {:t/sig '[::event :-> string?]} [event]
+  (let [get (fn [_item _key] :note) key :kind]
+    (if (= :note (get event key)) (subs (:value event) 0) "fallback")))
+(defn unknown-key {:t/sig '[::event boolean? :-> string?]} [event choose]
+  (let [key (if choose :kind :value)]
+    (if (some? (get event key)) (subs (:value event) 0) "fallback")))"#;
+    let source = format!("{EXAMPLE}\n{input}");
+    let report = Session::default().check("tagged.clj", &source);
+    assert!(report.complete, "{report:#?}");
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code.as_str(),
+                diagnostic.actual.as_deref().unwrap(),
+                &source[diagnostic.span.start.offset..diagnostic.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "Number", "(get-in envelope [:item :value])"),
+            ("PNX2322", "Number | String", "(:value event)"),
+            ("PNX2322", "Number | String", "(:value event)"),
+        ],
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -199,6 +307,33 @@ fn defaults_do_not_refine_the_saved_map() {
     assert!(fallback.complete);
     assert_eq!(diagnostic.code, "PNX2322");
     assert_eq!(diagnostic.actual.as_deref(), Some("Nil | String"));
+}
+
+#[test]
+fn non_nil_lookup_rules_out_scalars_that_cannot_supply_a_field() {
+    let report = check(
+        r#"(s/def ::active false?)
+(s/def ::enabled (s/keys :req-un [::active]))
+(s/def ::config (s/or :off false? :enabled ::enabled))
+(defn enabled-only {:t/sig '[::enabled :-> #{:enabled}]} [_] :enabled)
+(defn render {:t/sig '[::config :-> #{:off :enabled}]} [config]
+  (let [active (:active config)]
+    (if (some? active) (enabled-only config) :off)))
+(defn wrong-field-type {:t/sig '[::config :-> number?]} [config]
+  (if (some? (:active config)) (inc (:active config)) 0))
+(defn set-can-supply-field
+  {:t/sig '[(s/or :names (s/coll-of keyword? :kind set?) :enabled ::enabled) :-> #{:off :enabled}]}
+  [config]
+  (if (some? (:active config)) (enabled-only config) :off))"#,
+    );
+    assert!(report.complete, "{report:#?}");
+    let [field, set] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(field.code, "PNX2322");
+    assert_eq!(field.actual.as_deref(), Some("false"));
+    assert_eq!(set.code, "PNX2322");
+    assert!(set.actual.as_deref().is_some_and(|ty| ty.contains("Set")));
 }
 
 #[test]

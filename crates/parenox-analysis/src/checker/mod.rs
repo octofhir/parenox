@@ -109,6 +109,7 @@ enum LiteralContainer {
     GroupBucketSequence,
     NonemptyVector,
     List(Option<Arc<[Option<LiteralContainer>]>>),
+    VectorOrList,
     Positions(Arc<[Option<LiteralContainer>]>),
 }
 
@@ -148,6 +149,10 @@ impl LiteralContainer {
             (Self::NonemptyVector, Type::Tuple(items)) => !items.is_empty(),
             (Self::NonemptyVector, Type::Vector(item)) => **item != Type::Never,
             (Self::GroupBucketSequence, Type::Seq(_) | Type::SeqTuple(_)) => true,
+            (
+                Self::VectorOrList,
+                Type::Tuple(_) | Type::Vector(_) | Type::ListTuple(_) | Type::List(_),
+            ) => true,
             (Self::Vector(items), Type::Tuple(types))
             | (Self::List(items), Type::ListTuple(types)) => items
                 .as_ref()
@@ -159,6 +164,7 @@ impl LiteralContainer {
             (
                 Self::Vector(_)
                 | Self::List(_)
+                | Self::VectorOrList
                 | Self::Positions(_)
                 | Self::Set(_)
                 | Self::GroupBuckets
@@ -217,6 +223,10 @@ impl LiteralContainer {
                 | Self::NonemptyVector),
                 right,
             ) if left == right => Some(left),
+            (
+                Self::Vector(_) | Self::NonemptyVector | Self::List(_) | Self::VectorOrList,
+                Self::Vector(_) | Self::NonemptyVector | Self::List(_) | Self::VectorOrList,
+            ) => Some(Self::VectorOrList),
             _ => None,
         }
     }
@@ -490,7 +500,11 @@ impl Value {
         }
         !matches!(
             self.literal_container,
-            Some(LiteralContainer::Vector(_) | LiteralContainer::NonemptyVector)
+            Some(
+                LiteralContainer::Vector(_)
+                    | LiteralContainer::NonemptyVector
+                    | LiteralContainer::VectorOrList
+            )
         ) && contains_tuple(&self.known)
     }
 
