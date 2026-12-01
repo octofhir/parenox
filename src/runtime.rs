@@ -31,6 +31,21 @@ impl JvmOptions {
 }
 
 impl BackendOptions {
+    fn validate_own(&self, jvm: &JvmOptions) -> Result<(), RunError> {
+        if jvm.clojure.is_some()
+            || !jvm.aliases.is_empty()
+            || self.cljrs.is_some()
+            || self.deps_paths
+            || !self.source_paths.is_empty()
+        {
+            return Err(RunError::new(
+                Phase::Selection,
+                "--backend parenox does not accept external runtime or dependency options",
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_jvm(&self) -> Result<(), RunError> {
         if self.deps_paths {
             return Err(RunError::new(
@@ -113,17 +128,7 @@ pub(super) fn eval(options: EvalOptions) -> Result<u8, String> {
 }
 
 fn own_eval(options: &EvalOptions) -> Result<String, RunError> {
-    if options.jvm.clojure.is_some()
-        || !options.jvm.aliases.is_empty()
-        || options.runtime.cljrs.is_some()
-        || options.runtime.deps_paths
-        || !options.runtime.source_paths.is_empty()
-    {
-        return Err(RunError::new(
-            Phase::Selection,
-            "--backend parenox eval does not accept external runtime or dependency options",
-        ));
-    }
+    options.runtime.validate_own(&options.jvm)?;
     if !options.jvm.project.is_dir() {
         return Err(RunError::new(
             Phase::Project,
@@ -144,13 +149,34 @@ pub(super) fn run(options: RunOptions) -> Result<u8, String> {
     let command = match options.runtime.backend {
         RuntimeBackend::Jvm => jvm_run(&options)?,
         RuntimeBackend::Clojurust => native_run(&options)?,
-        RuntimeBackend::Parenox => return Err(own_backend_eval_only().to_string()),
+        RuntimeBackend::Parenox => return own_run(&options),
     };
     process::run(
         command,
         "run",
         options.timeout_ms.map(Duration::from_millis),
     )
+}
+
+fn own_run(options: &RunOptions) -> Result<u8, String> {
+    options
+        .runtime
+        .validate_own(&options.jvm)
+        .map_err(|error| error.to_string())?;
+    let script = options.script.as_deref().ok_or(
+        "--backend parenox run requires a script file; namespace entry points are unsupported",
+    )?;
+    let result = Engine::default().run_script(
+        &options.jvm.project,
+        script,
+        &options.args,
+        &mut io::stdout().lock(),
+        options.timeout_ms.map(Duration::from_millis),
+    );
+    match result {
+        Ok(()) => Ok(0),
+        Err(error) => report_error(error),
+    }
 }
 
 fn jvm_run(options: &RunOptions) -> Result<Command, String> {
@@ -202,7 +228,10 @@ pub(super) fn run_tests(options: TestOptions) -> Result<u8, String> {
             return native_test(&options);
         }
         RuntimeBackend::Clojurust => execute_native_tests(&options, detailed, executor),
-        RuntimeBackend::Parenox => Err(own_backend_eval_only()),
+        RuntimeBackend::Parenox => Err(RunError::new(
+            Phase::Selection,
+            "--backend parenox does not support test; use run or eval",
+        )),
     }
     .unwrap_or_else(TestReport::incomplete);
     if detailed {
@@ -215,13 +244,6 @@ pub(super) fn run_tests(options: TestOptions) -> Result<u8, String> {
         return report_error(error);
     }
     Ok(u8::from(!report.ok))
-}
-
-fn own_backend_eval_only() -> RunError {
-    RunError::new(
-        Phase::Selection,
-        "--backend parenox currently supports eval",
-    )
 }
 
 fn report_error(error: RunError) -> Result<u8, String> {

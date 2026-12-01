@@ -153,29 +153,42 @@ impl<'a> Lines<'a> {
                 .into_iter()
                 .collect();
         }
-        starts
-            .iter()
-            .enumerate()
-            .filter_map(|(line, &start)| {
-                let end = starts.get(line + 1).copied().unwrap_or(self.source.len());
-                let new_start = new_starts[line];
-                let new_end = new_starts.get(line + 1).copied().unwrap_or(formatted.len());
-                let before = &self.source[start..end];
-                let after = &formatted[new_start..new_end];
-                if before == after {
-                    return None;
+        let mut edits = Vec::new();
+        for (line, &start) in starts.iter().enumerate() {
+            let end = starts.get(line + 1).copied().unwrap_or(self.source.len());
+            let new_start = new_starts[line];
+            let new_end = new_starts.get(line + 1).copied().unwrap_or(formatted.len());
+            let before = &self.source[start..end];
+            let after = &formatted[new_start..new_end];
+            if before == after {
+                continue;
+            }
+            // A newly added final newline should not make edits on the last
+            // line replace the unchanged code between whitespace runs.
+            let (layout, eof_newline) = if extra_final_line && line + 1 == starts.len() {
+                after.split_at(after.trim_end_matches(['\r', '\n']).len())
+            } else {
+                (after, "")
+            };
+            let checkpoint = edits.len();
+            if whitespace_edits(before, layout, line, &mut edits) {
+                if !eof_newline.is_empty() {
+                    edits.extend(self.formatting_edit(end..end, eof_newline));
                 }
-                let prefix = common_bytes(before.chars(), after.chars());
-                let suffix = common_bytes(
-                    before[prefix..].chars().rev(),
-                    after[prefix..].chars().rev(),
-                );
-                self.formatting_edit(
-                    start + prefix..end - suffix,
-                    &after[prefix..after.len() - suffix],
-                )
-            })
-            .collect()
+                continue;
+            }
+            edits.truncate(checkpoint);
+            let prefix = common_bytes(before.chars(), after.chars());
+            let suffix = common_bytes(
+                before[prefix..].chars().rev(),
+                after[prefix..].chars().rev(),
+            );
+            edits.extend(self.formatting_edit(
+                start + prefix..end - suffix,
+                &after[prefix..after.len() - suffix],
+            ));
+        }
+        edits
     }
 
     fn formatting_edit<'b>(
@@ -191,6 +204,68 @@ impl<'a> Lines<'a> {
             new_text,
         })
     }
+}
+
+// Match the unchanged text between whitespace edits so editor positions in
+// that text survive. Advance the UTF-16 column with the original text to
+// avoid scanning the whole line for each edit.
+fn whitespace_edits<'a>(
+    before: &str,
+    after: &'a str,
+    line: usize,
+    edits: &mut Vec<TextEdit<'a>>,
+) -> bool {
+    let mut old = before.trim_end_matches(['\r', '\n']);
+    let mut new = after.trim_end_matches(['\r', '\n']);
+    if before[old.len()..] != after[new.len()..] {
+        return false;
+    }
+
+    let mut column = 0;
+    loop {
+        let common = common_bytes(old.chars(), new.chars());
+        column += old[..common].encode_utf16().count();
+        old = &old[common..];
+        new = &new[common..];
+        if old.is_empty() && new.is_empty() {
+            return true;
+        }
+
+        let (old_spaces, old_next) = leading_whitespace(old);
+        let (new_spaces, new_next) = leading_whitespace(new);
+        if old_spaces.is_empty() && new_spaces.is_empty() {
+            return false;
+        }
+
+        let suffix = common_bytes(old_spaces.chars().rev(), new_spaces.chars().rev());
+        let end = column
+            + old_spaces[..old_spaces.len() - suffix]
+                .encode_utf16()
+                .count();
+        edits.push(TextEdit {
+            range: Range {
+                start: Position {
+                    line,
+                    character: column,
+                },
+                end: Position {
+                    line,
+                    character: end,
+                },
+            },
+            new_text: &new_spaces[..new_spaces.len() - suffix],
+        });
+        column += old_spaces.encode_utf16().count();
+        old = old_next;
+        new = new_next;
+    }
+}
+
+fn leading_whitespace(text: &str) -> (&str, &str) {
+    let offset = text
+        .find(|character: char| !character.is_whitespace())
+        .unwrap_or(text.len());
+    text.split_at(offset)
 }
 
 fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {

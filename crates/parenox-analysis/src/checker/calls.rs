@@ -457,7 +457,7 @@ impl<'model> Checker<'model> {
         Some(self.unchecked_form(span, &message))
     }
 
-    fn inferred_call(&mut self, function: &Function, args: Vec<Value>, span: Span) -> Value {
+    fn inferred_call(&mut self, function: &Function, mut args: Vec<Value>, span: Span) -> Value {
         let returns = args.iter().all(|arg| arg.known != Type::Never);
         let Some(&arity) = function
             .arities
@@ -494,6 +494,11 @@ impl<'model> Checker<'model> {
             );
             return Value::new(Type::Unknown);
         }
+        // A Clojure function erases the caller's JVM expression descriptors.
+        // Their source positions must not split otherwise identical specializations.
+        for argument in &mut args {
+            argument.jvm_result = None;
+        }
         // Compiler checks on dead paths cannot establish coverage, including for nested calls.
         let key = (function.name.clone(), args, self.path_reachable);
         let start = self.diagnostics.len();
@@ -521,12 +526,13 @@ impl<'model> Checker<'model> {
             self.active_helpers.push(function.name.clone());
             let enclosing = std::mem::replace(&mut self.throws, tracking.then(Throws::default));
             let clause = self.model.source_clause(function, arity);
-            let result = self.function_body(
+            let mut result = self.function_body(
                 &clause,
                 pack_arguments(arity, key.1.clone()),
                 &Env::new(),
                 None,
             );
+            result.jvm_result = None;
             self.active_helpers.pop();
             let throws = std::mem::replace(&mut self.throws, enclosing);
             if let Some((enclosing, throws)) = self.throws.as_mut().zip(throws.as_ref()) {
@@ -574,14 +580,16 @@ impl<'model> Checker<'model> {
             Some("loop*") => return self.loop_form(xs, span, env, true),
             Some("fn*") => return self.fn_value(&xs[1..], span, env, true),
             Some("if") => return self.if_form(xs, span, env, Conditional::If, tail),
-            Some("do") => return self.body(&xs[1..], env, tail),
+            Some("do") => return self.jvm_body_result(&xs[1..], span, env, tail),
             Some("quote") => return self.quote_form(&xs[1..], span),
             Some("var") => return self.var_form(&xs[1..], span),
             Some("throw") => return self.throw_form(&xs[1..], span, env),
             Some("try") => return self.try_form(&xs[1..], env, tail),
             Some("new") => return self.jvm_new_form(&xs[1..], span, env),
             Some(name) if !name.contains('/') && (name.starts_with('.') || name.ends_with('.')) => {
-                if let Some(value) = self.jvm_call(name, xs[0].span, &xs[1..], span, env) {
+                if let Some(value) =
+                    self.jvm_call(name, xs[0].without_metadata().span, &xs[1..], span, env)
+                {
                     return value;
                 }
             }
@@ -769,7 +777,7 @@ impl<'model> Checker<'model> {
                     }
                     if self.model.known_java_member(name, self.globals) {
                         if let Some(value) =
-                            self.qualified_instance_call(&xs[0], &xs[1..], span, env)
+                            self.qualified_bytecode_call(&xs[0], &xs[1..], span, env)
                         {
                             return value;
                         }
@@ -1380,6 +1388,9 @@ impl<'model> Checker<'model> {
             }
             Type::Unknown | Type::Never => Value::new(function.known.clone()),
             Type::JvmMultiFn => self.unchecked_form(head, "Multimethod dispatch is unchecked"),
+            Type::JvmObject { .. } => {
+                self.unchecked_form(head, "Calling this JVM object is unchecked")
+            }
             _ => self.unsupported(head, format!("Calling {} is not supported", function.ty)),
         }
     }
@@ -1958,7 +1969,7 @@ impl<'model> Checker<'model> {
                         &format!("The {name} overload for a literal nil receiver is unchecked"),
                     );
                 }
-                return match name {
+                let mut value = match name {
                     "clojure.core/aget" => {
                         self.array_get(args, receiver_span, span, hint, written.is_some())
                     }
@@ -1968,6 +1979,10 @@ impl<'model> Checker<'model> {
                     "clojure.core/aclone" => self.array_clone(receiver, receiver_span, hint),
                     _ => self.array_length(receiver, receiver_span, hint),
                 };
+                if let Some(written) = written {
+                    self.attach_array_read_result(name, receiver, written, span, &mut value);
+                }
+                return value;
             }
             "clojure.core/empty?" | "clojure.core/not-empty" => {
                 return self.emptiness_call(name, &args[0]);
@@ -2046,14 +2061,18 @@ impl<'model> Checker<'model> {
             "clojure.core/keys" | "clojure.core/vals" => {
                 return self.map_sequence_call(name, &args[0]);
             }
-            "clojure.core/long" => {
+            "clojure.core/int" | "clojure.core/long" => {
                 self.expect(
                     &args[0].0,
                     &Type::union([Type::Number, Type::Character]),
                     args[0].1,
                     name,
                 );
-                Type::Number
+                if name == "clojure.core/int" {
+                    Type::Integral(IntegerType::FIXED_INT32)
+                } else {
+                    Type::Number
+                }
             }
             "clojure.string/upper-case"
             | "clojure.string/lower-case"
@@ -2200,6 +2219,7 @@ fn unconditional_core_inliner(name: &str) -> bool {
         name,
         "clojure.core/inc"
             | "clojure.core/dec"
+            | "clojure.core/int"
             | "clojure.core/long"
             | "clojure.core/nil?"
             | "clojure.core/boolean"
@@ -2398,9 +2418,12 @@ fn boolean_cast_result(actual: &Type) -> Type {
         Type::Nil | Type::Bool(false) => Type::Bool(false),
         Type::Never => Type::Never,
         // A separately boxed false is truthy in if, but boolean unboxes it.
-        Type::Unknown | Type::Any | Type::SpecValue | Type::SpecTruthy | Type::Boolean => {
-            Type::Boolean
-        }
+        Type::Unknown
+        | Type::Any
+        | Type::SpecValue
+        | Type::SpecTruthy
+        | Type::Boolean
+        | Type::JvmObject { exact: false, .. } => Type::Boolean,
         Type::Parameter(parameter) => parameter
             .upper
             .as_ref()
@@ -2451,6 +2474,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/dec"
             | "clojure.core/min"
             | "clojure.core/max"
+            | "clojure.core/int"
             | "clojure.core/long"
             | "clojure.core/str"
             | "clojure.core/name"

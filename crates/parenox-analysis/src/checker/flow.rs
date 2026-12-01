@@ -23,6 +23,32 @@ use crate::reader::{Form, Kind, Span};
 use crate::types::Type;
 
 const MAX_THREAD_EXPANSION_DEPTH: usize = 32;
+const MAX_DISCARDED_VECTOR_ALTERNATIVES: usize = 16;
+
+fn compact_discarded_vectors(value: &mut Value) {
+    let Type::Union(parts) = &value.known else {
+        return;
+    };
+    if parts.len() <= MAX_DISCARDED_VECTOR_ALTERNATIVES
+        || value.literal_container.is_some()
+        || !parts
+            .iter()
+            .all(|part| matches!(part, Type::Tuple(_) | Type::Vector(_) | Type::Unknown))
+    {
+        return;
+    }
+    // An unproven vector target already makes two-argument into unchecked
+    // (except for an empty source). conj accepts any vector element. As
+    // long as no other consumer sees the result, positions and element
+    // types do not affect either call's diagnostics.
+    let vector = Type::Vector(Box::new(Type::Any));
+    let known = if parts.contains(&Type::Unknown) {
+        Type::union([vector, Type::Unknown])
+    } else {
+        vector
+    };
+    value.narrow(known);
+}
 
 fn known_nonnumeric_scalar(ty: &Type) -> bool {
     match ty {
@@ -337,15 +363,25 @@ impl Checker<'_> {
         span: Span,
         tail: bool,
     ) -> Value {
+        let discard_result = self.take_discarded_result(span);
         let mut current = self.infer(&xs[1], env);
         if xs.len() == 2 {
             return current;
         }
+        let steps = xs[2..].as_chunks::<2>().0;
+        let compact_after = if discard_result && threading == Threading::ConditionalFirst {
+            steps
+                .iter()
+                .rposition(|[_, step]| !self.discarded_vector_step(step, env))
+                .map_or(0, |index| index + 1)
+        } else {
+            steps.len()
+        };
         let temporary = expand::temporary(&xs[1..], |name| env.contains_key(name));
         let mut origin = xs[1].span;
         let mut aliases_seed = true;
         let mut joined_branches = false;
-        for (index, [test, step]) in xs[2..].as_chunks::<2>().0.iter().enumerate() {
+        for (index, [test, step]) in steps.iter().enumerate() {
             let start = self.diagnostics.len();
             let condition = self.infer_path(test, env, current.known != Type::Never, false);
             self.expansion_origin(start, name, span, false);
@@ -401,6 +437,9 @@ impl Checker<'_> {
                 return Value::new(Type::Unknown);
             }
             current = applied.join(skipped);
+            if index + 1 >= compact_after && compact_after < steps.len() {
+                compact_discarded_vectors(&mut current);
+            }
             if yes_reachable {
                 aliases_seed = false;
                 origin = step.span;
@@ -410,6 +449,25 @@ impl Checker<'_> {
             current.notes.push(format!("{name} keeps the previous value when a condition is false; its result includes both paths."));
         }
         current
+    }
+
+    fn discarded_vector_step(&self, step: &Form, env: &Env) -> bool {
+        let Kind::List(items) = &step.kind else {
+            return false;
+        };
+        let [head, args @ ..] = items.as_slice() else {
+            return false;
+        };
+        if !matches!(head.kind, Kind::Symbol(_)) {
+            return false;
+        }
+        match self.standard_core_name(head, env).as_deref() {
+            Some("clojure.core/conj") => !args.is_empty(),
+            Some("clojure.core/into") => {
+                args.len() == 1 && !self.globals.has_root_write("clojure.core", "into")
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn named_thread(&mut self, xs: &[Form], span: Span, env: &Env, tail: bool) -> Value {
@@ -469,8 +527,13 @@ impl Checker<'_> {
         tail: bool,
         raw: bool,
     ) -> Value {
+        if tail && self.take_discarded_result(span) {
+            return self.check_let_body(xs, span, env, raw, |checker, body, scope| {
+                checker.body_discarding_result(body, scope)
+            });
+        }
         self.check_let_body(xs, span, env, raw, |checker, body, scope| {
-            checker.body(body, scope, tail)
+            checker.jvm_body_result(body, span, scope, tail)
         })
     }
 
@@ -592,7 +655,11 @@ impl Checker<'_> {
             };
             checker.body(body, scope, tail)
         });
-        Value::union_branches(branches)
+        if matches!(mode, Conditional::If) {
+            self.jvm_if_result(&xs[2], xs.get(3), span, env, branches)
+        } else {
+            Value::union_branches(branches)
+        }
     }
 
     pub(super) fn check_if_paths(

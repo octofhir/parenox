@@ -14,6 +14,7 @@ members = [
     "crates/parenox-classpath",
     "crates/parenox-formatter",
     "crates/parenox-frontend",
+    "crates/parenox-linter",
     "crates/parenox-lsp",
     "crates/parenox-runtime",
     "crates/parenox-types",
@@ -26,6 +27,7 @@ clap = { version = "4.6", default-features = false, features = ["std", "derive",
 parenox-analysis = { path = "crates/parenox-analysis" }
 parenox-classpath = { path = "crates/parenox-classpath" }
 parenox-formatter = { path = "crates/parenox-formatter" }
+parenox-linter = { path = "crates/parenox-linter" }
 parenox-lsp = { path = "crates/parenox-lsp" }
 parenox-runtime = { path = "crates/parenox-runtime" }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
@@ -40,4 +42,4 @@ name = "parenox"
 path = "src/main.rs"
 
 [dev-dependencies]
-zip = { version = "=8.6.0", default-features = false }
+zip = { version = "=9.9.0", default-features = false }

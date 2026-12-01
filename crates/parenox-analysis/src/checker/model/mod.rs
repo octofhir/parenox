@@ -139,6 +139,7 @@ pub(super) enum DeclaredValue<'a> {
 
 #[derive(Clone, Default)]
 pub(crate) struct Globals {
+    pub(crate) java: Option<Arc<crate::java::JavaAnalysis>>,
     specs: Arc<BTreeMap<String, Type>>,
     spec_conversions: Arc<BTreeMap<String, SpecConversion>>,
     spec_unchecked_inputs: Arc<BTreeSet<String>>,

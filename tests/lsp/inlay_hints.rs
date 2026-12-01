@@ -93,7 +93,11 @@ fn literal_inlays_survive_eager_coverage_gaps_and_respect_opaque_forms() {
     let file = fixture.0.join("src/literals.clj");
     let deps = fixture.0.join("src/fixture");
     fs::create_dir(&deps).unwrap();
-    fs::write(deps.join("api.clj"), "(ns fixture.api)\n(defn fetch [x] x)").unwrap();
+    fs::write(
+        deps.join("api.clj"),
+        "(ns fixture.api)\n(defn fetch [x] (read-line))",
+    )
+    .unwrap();
     fs::write(
         deps.join("macros.clj"),
         "(ns fixture.macros)\n(defmacro stop [] '(throw (Exception.)))",

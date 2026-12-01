@@ -7,7 +7,7 @@ use crate::extern_diff_cli::DiffOptions;
 
 #[derive(Parser)]
 #[command(
-    about = "Clojure checker, formatter, language server and runtime CLI",
+    about = "Clojure checker, linter, formatter, language server and runtime CLI",
     version
 )]
 pub(crate) struct Cli {
@@ -55,6 +55,8 @@ pub(crate) enum Command {
     },
     /// Format Clojure and EDN files using parenox.edn.
     Fmt(FmtOptions),
+    /// Run built-in source lint rules without running project code.
+    Lint(LintOptions),
     /// Compare the public extern promises of two releases.
     DiffExterns(DiffOptions),
     /// Print the lossless syntax tree of a source file.
@@ -271,6 +273,28 @@ pub(crate) struct FmtOptions {
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Format {
     Pretty,
+    Plain,
+    Json,
+}
+
+#[derive(Args)]
+pub(crate) struct LintOptions {
+    /// Source files or directories (.clj, .cljs, .cljc), or one '-' for stdin.
+    #[arg(value_name = "PATH", required = true)]
+    pub(crate) paths: Vec<PathBuf>,
+    /// Use this filename for stdin diagnostics and dialect selection; do not open it.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) stdin_filename: Option<PathBuf>,
+    /// Read built-in rule levels from this EDN file. No config is auto-loaded.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+    /// Finding output format.
+    #[arg(long, value_enum, default_value_t = LintFormat::Plain)]
+    pub(crate) format: LintFormat,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum LintFormat {
     Plain,
     Json,
 }

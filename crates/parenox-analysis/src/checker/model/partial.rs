@@ -76,13 +76,14 @@ impl Declarations {
                 Env::new()
             };
             for clause in clauses.values() {
-                checker.untyped_clause(clause, &env);
+                checker.check_untyped_clause(clause, &env, true);
             }
             checked
                 .diagnostics
                 .extend(checker.diagnostics.into_iter().filter(|diagnostic| {
                     matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
                         || (method && diagnostic.code == "PNX2554")
+                        || retained_java_finding(diagnostic)
                         || retained_body_coverage(diagnostic)
                 }));
             if method && let Kind::List(items) = &form.without_metadata().kind {
@@ -327,10 +328,14 @@ impl Model {
 
 impl Checker<'_> {
     pub(in crate::checker::model) fn untyped_clause(&mut self, clause: &Clause<'_>, env: &Env) {
+        self.check_untyped_clause(clause, env, false);
+    }
+
+    fn check_untyped_clause(&mut self, clause: &Clause<'_>, env: &Env, discard_result: bool) {
         let diagnostics_start = self.diagnostics.len();
         self.partial_method_opaque = false;
         let args = vec![Value::new(Type::Unknown); clause.parameters().count()];
-        self.function_body(clause, args, env, None);
+        self.check_function_body(clause, args, env, None, discard_result);
         // An opaque form may change which operations are reached or which vars are called.
         if self.partial_method_opaque {
             self.diagnostics.truncate(diagnostics_start);
@@ -443,6 +448,13 @@ fn retained_body_coverage(diagnostic: &Diagnostic) -> bool {
                             | "clojure.core/reset!"
                             | "clojure.core/conj"
                     ))
+        })
+}
+
+fn retained_java_finding(diagnostic: &Diagnostic) -> bool {
+    matches!(diagnostic.code.as_str(), "PNX2339" | "PNX2554" | "PNX9001")
+        && diagnostic.contract.as_ref().is_some_and(|origin| {
+            origin.kind == ContractKind::Builtin && origin.name.contains("/.")
         })
 }
 

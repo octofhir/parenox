@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
+pub(super) const MAX_MAP_ENTRIES: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Value {
     Nil,
@@ -53,6 +55,18 @@ impl Collection<Value> {
 }
 
 impl Value {
+    pub(super) fn is_scalar_map_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Nil
+                | Self::Bool(_)
+                | Self::Integer(_)
+                | Self::String(_)
+                | Self::Keyword { .. }
+                | Self::Symbol(_)
+        )
+    }
+
     pub(super) fn keyword(spelling: &str) -> Self {
         match spelling.split_once('/') {
             Some((namespace, name)) if spelling != "/" => {

@@ -248,36 +248,33 @@ fn own_eval_runs_the_valid_read_prefix_and_does_not_merge_expression_args() {
 }
 
 #[test]
-fn own_backend_reports_run_and_test_as_unsupported_selections() {
+fn own_backend_reports_test_as_an_unsupported_selection() {
     let fixture = Fixture::new("unsupported commands");
     let empty = fixture.0.join("empty");
-    for (verb, args) in [
-        ("run", &["missing.cljc"][..]),
-        ("test", &["--format", "json", "portable.missing-test"][..]),
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
-            .current_dir(&fixture.0)
-            .env_clear()
-            .env("PATH", &empty)
-            .args([verb, "--backend", "parenox"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        let log = std::str::from_utf8(&output.stderr).unwrap();
-        assert!(
-            log.contains("--backend parenox currently supports eval"),
-            "{log}"
-        );
-        if verb == "test" {
-            let report = report(&output);
-            assert_eq!(report["version"], 1);
-            assert_eq!(report["ok"], false);
-            assert_eq!(report["run_error"]["phase"], "selection");
-        } else {
-            assert!(output.stdout.is_empty(), "{output:?}");
-        }
-    }
+    let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&fixture.0)
+        .env_clear()
+        .env("PATH", &empty)
+        .args([
+            "test",
+            "--backend",
+            "parenox",
+            "--format",
+            "json",
+            "portable.missing-test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let log = std::str::from_utf8(&output.stderr).unwrap();
+    assert!(
+        log.contains("--backend parenox does not support test"),
+        "{log}"
+    );
+    let report = report(&output);
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["run_error"]["phase"], "selection");
 }
 
 #[test]

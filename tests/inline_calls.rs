@@ -106,14 +106,16 @@ fn raw_fn_checks_compiler_shape_even_without_invocation() {
 
 #[test]
 fn raw_fn_names_remain_values_when_the_same_head_is_jvm_syntax() {
+    // Keep the constructor class unavailable so this also tests precedence
+    // on machines without a JDK.
     let direct = check(
-        r#"(defn f {:t/sig '[:-> string?]} [] ((fn* String. [unused] (String. "abc")) nil))"#,
+        r#"(defn f {:t/sig '[:-> string?]} [] ((fn* MissingCtor. [unused] (MissingCtor. "abc")) nil))"#,
     );
     let [finding] = direct.diagnostics.as_slice() else {
         panic!("{direct:#?}");
     };
     assert_eq!(finding.code, "PNX9001");
-    assert!(finding.message.contains("JVM call"));
+    assert!(finding.message.contains("JVM constructor"));
 
     let value = check(
         r#"(defn f {:t/sig '[:-> string?]} []

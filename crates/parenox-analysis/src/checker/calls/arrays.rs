@@ -1,6 +1,9 @@
 //! JVM array creation and the overload chosen by an array type hint.
-use super::super::{LiteralContainer, metadata::JavaTypeHint};
-use super::{Checker, Value, has_closed_scalar_class, nil_part};
+use std::sync::{Arc, OnceLock};
+
+use super::super::{JvmResult, LiteralContainer, metadata::JavaTypeHint};
+use super::interop::descriptor_runtime_type;
+use super::{Checker, Value, WrittenBuiltin, has_closed_scalar_class, nil_part};
 use crate::reader::{Span, array_class_component};
 use crate::types::{Compatibility, IntegerRange, IntegerType, JvmArrayClass, Type};
 
@@ -82,7 +85,67 @@ fn array_with_length(array: Type, length: usize) -> Value {
     value
 }
 
+fn inline_array_result(component: &str) -> Option<Arc<str>> {
+    // The pinned RT methods return the component for primitives, but the
+    // reference overload of aget always declares Object, even for nested arrays.
+    const TYPES: [&str; 9] = ["Z", "B", "C", "S", "I", "J", "F", "D", "Ljava/lang/Object;"];
+    static DESCRIPTORS: [OnceLock<Arc<str>>; TYPES.len()] =
+        [const { OnceLock::new() }; TYPES.len()];
+    let index = if component.starts_with(['[', 'L']) {
+        TYPES.len() - 1
+    } else {
+        TYPES
+            .iter()
+            .position(|descriptor| *descriptor == component)?
+    };
+    Some(
+        DESCRIPTORS[index]
+            .get_or_init(|| TYPES[index].into())
+            .clone(),
+    )
+}
+
 impl Checker<'_> {
+    pub(super) fn attach_array_read_result(
+        &self,
+        name: &str,
+        receiver: &Value,
+        call: WrittenBuiltin<'_>,
+        span: Span,
+        result: &mut Value,
+    ) {
+        if matches!(result.known, Type::Never | Type::Unknown) {
+            return;
+        }
+        let element_read = match (name, call.operands.len()) {
+            ("clojure.core/aget", 2) => true,
+            ("clojure.core/alength", 1) => false,
+            _ => return,
+        };
+        let form = &call.operands[0];
+        let Some(array) = self.compiler_array_descriptor(form, receiver, call.env) else {
+            // A runtime array type is not proof that RT dispatch was resolved.
+            return;
+        };
+        let Some(component) = array.strip_prefix('[') else {
+            return;
+        };
+        if element_read && component.starts_with(['[', 'L']) {
+            // A compiler hint may select Object[] without proving an actual
+            // component type. Only bytecode-backed runtime evidence narrows it.
+            if let Some(actual) = self
+                .java_expression_descriptor(form, receiver, call.env)
+                .and_then(|array| array.strip_prefix('['))
+                .filter(|actual| actual.starts_with(['[', 'L']) && *actual != "Ljava/lang/Object;")
+            {
+                result.narrow(descriptor_runtime_type(actual));
+            }
+        }
+        if let Some(descriptor) = inline_array_result(if element_read { component } else { "I" }) {
+            result.jvm_result = Some(JvmResult::new(descriptor, span));
+        }
+    }
+
     pub(in crate::checker) fn array_lookup_presence(
         &mut self,
         key: &Type,

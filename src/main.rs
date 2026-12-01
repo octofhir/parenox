@@ -2,6 +2,7 @@ mod cli;
 mod config;
 mod extern_diff_cli;
 mod format_cli;
+mod lint_cli;
 mod lsp;
 mod nrepl;
 mod runtime;
@@ -63,6 +64,7 @@ fn run() -> Result<u8, String> {
             externs_only,
         }) => propose_contracts(options, &specs, externs_only),
         Some(Command::Fmt(options)) => format_cli::run(options),
+        Some(Command::Lint(options)) => lint_cli::run(options),
         Some(Command::DiffExterns(options)) => extern_diff_cli::run(options),
         Some(Command::Serve) => serve::run(),
         Some(Command::Lsp(options)) => lsp::run(options),
@@ -150,6 +152,7 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
         return Err("validate-externs requires at least one --externs file".into());
     }
     let suppressions = std::mem::take(&mut config.suppressions);
+    let classpath = config.classpath.take().unwrap_or_default();
     let project = DiskProject::read(config)?;
     project.require_source_files()?;
     let DiskProject {
@@ -160,6 +163,7 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
     let format = options.format();
     let color = format == Format::Pretty && options.color.enabled();
     let mut session = Session::default().with_unannotated_bodies(check_unannotated);
+    session.set_java_classpath(classpath);
     session.set_project_suppressions(suppressions);
     if files.len() == 1 && externs.is_empty() && dependencies.is_empty() {
         let (path, source) = files.first_key_value().unwrap();

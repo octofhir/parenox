@@ -174,6 +174,7 @@ impl Type {
             }
             (Type::Keyword, Type::SpecValue | Type::SpecTruthy)
             | (Type::Boolean | Type::SpecValue, Type::SpecTruthy) => Unproven,
+            (Type::JvmObject { exact: false, .. }, Type::SpecValue | Type::SpecTruthy) => Unproven,
             (_, Type::SpecValue | Type::SpecTruthy) => Proven,
             (Type::SpecValue | Type::SpecTruthy, _) => Unproven,
             (actual, Type::BoundedCollection(expected, bounds)) => actual
@@ -207,6 +208,37 @@ impl Type {
             (Type::Number, Type::Integral(_) | Type::Integer(_)) => Unproven,
             (Type::JvmArray(_), Type::JvmArray(JvmArrayClass::Any)) => Proven,
             (Type::JvmArray(JvmArrayClass::Any), Type::JvmArray(_)) => Unproven,
+            (
+                Type::JvmObject {
+                    class: actual,
+                    exact: actual_exact,
+                },
+                Type::JvmObject {
+                    class: expected,
+                    exact: expected_exact,
+                },
+            ) => {
+                if actual == expected && (!expected_exact || *actual_exact) {
+                    Proven
+                } else if actual != expected && *actual_exact && *expected_exact {
+                    Mismatch
+                } else {
+                    // This crate has no classpath with which to compare bounds.
+                    Unproven
+                }
+            }
+            (Type::JvmObject { .. }, Type::Nil | Type::Never)
+            | (Type::Nil, Type::JvmObject { .. }) => Mismatch,
+            (
+                Type::JvmObject { exact: true, .. },
+                Type::String
+                | Type::Str(_)
+                | Type::Character
+                | Type::Char(_)
+                | Type::Boolean
+                | Type::Bool(_),
+            ) => Mismatch,
+            (Type::JvmObject { .. }, _) | (_, Type::JvmObject { .. }) => Unproven,
             (Type::Integral(_) | Type::Integer(_), Type::Integral(_) | Type::Integer(_)) => {
                 let actual = self.integer_type().unwrap();
                 match actual.intersection(expected.integer_type().unwrap()) {
@@ -288,6 +320,7 @@ fn collection(actual: &Type, element: &Type) -> Compatibility {
     use Compatibility::{Mismatch, Proven, Unproven};
     match actual {
         Type::SpecCollection(actual) => actual.compatibility(element),
+        Type::JvmObject { .. } => Unproven,
         Type::Map(_) if matches!(element, Type::Any | Type::SpecValue) => Proven,
         Type::Map(map) => match (map.emptiness(), element) {
             (Some(true), _) => Proven,

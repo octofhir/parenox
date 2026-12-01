@@ -150,14 +150,24 @@ configuration even with explicit source paths.
 ```edn
 {:format {:indent-width 2
           :insert-final-newline? true
+          :preserve-comment-forms? false
           :indent-rules {my.macros/with-resource :block
-                         my.macros/combine :align}}}
+                         my.macros/combine :align
+                         my.macros/wrap {:body-after 2}}}}
 ```
 
 The default indent is two spaces (allowed: 1–8). `:block` uses a fixed indent;
 `:align` aligns with the first argument when it shares the head's line.
+For a macro with leading arguments followed by a body,
+`{:body-after N}` aligns the first `N` arguments and uses block indentation
+for the rest. `N` is a non-negative integer; 0 is equivalent to `:block`.
+Comments and discarded forms do not count as arguments.
 Rules match the head symbol as written. Formatting preserves literal text,
 comments, discards, and reader branches. It does not wrap lines.
+Set `:preserve-comment-forms? true` to leave the text of top-level
+`(comment ...)`, `(clojure.core/comment ...)` and `(cljs.core/comment ...)`
+forms unchanged in the CLI and editor. Nested forms and EDN are not
+affected. The default is `false`.
 
 ```sh
 parenox fmt src/demo/core.clj
@@ -167,6 +177,57 @@ parenox fmt --write src
 
 The first command previews one file on stdout. `--check` exits 1 if any
 file would change. `--write` updates files only after the whole batch parses.
+In the editor, range formatting can still edit an intact selection before
+an unrelated reader error, or after a malformed form with a known end.
+It leaves the malformed text alone. Whole-file formatting still rejects
+reader errors.
+
+When only spacing changes, the language server sends edits for the
+changed whitespace instead of replacing unchanged identifiers or literals.
+Adding a missing final newline is a separate edit at the end of the file.
+
+### Linting
+
+```sh
+parenox lint src test --format json
+```
+
+`lint` scans explicit files and directories for `.clj`, `.cljs` and `.cljc`.
+It reports empty `do` forms, identical literal branches of `if`, and reader
+errors. It doesn't discover configuration, expand macros, or run project code.
+For `.cljc` it checks the `:clj` branch. Plain text is the default; JSON
+includes a rule code and source span for each finding.
+
+For editor buffers and pipes, use:
+
+```sh
+printf '%s\n' '(do)' | parenox lint --stdin-filename scratch.clj - --format json
+```
+
+The name selects the dialect and labels findings; Parenox does not open
+that file. Stdin must be UTF-8. Use a single `-` and no other source paths.
+
+`parenox lint --config lint.edn src` reads one explicit EDN file. For example,
+`{:rules {:empty-do :off :constant-if-test :warning}}` turns off `empty-do`
+and reports literal `nil`, `false`, and `true` conditions. Reader errors
+cannot be disabled.
+
+The opt-in `unused-binding` rule currently checks only simple bindings
+of JVM `let*` in known expression positions. It skips groups where
+a macro or reader form could hide a use; it does not check ordinary `let`.
+Enable `unreachable-do-tail` to mark the first form after a direct
+one-argument `throw` in a JVM `do` body. It does not infer reachability
+through branches, calls, or macro expansion.
+`shadowed-let-binding` is also opt-in: it marks a repeated simple name
+in the same JVM `let*` binding vector, excluding names starting with `_`.
+`discarded-pure-do-value` marks a string, number, or keyword used as an
+intermediate expression in a JVM `do`. It is off by default and does not
+flag the returned value or code already unreachable after a direct throw.
+
+Exit codes: 0 for no findings, 1 for any finding, and 2 for usage,
+configuration, or I/O errors. Use `parenox check` separately for type checking.
+See the [linter design](design/linter.md) for rule coverage and the proposal
+for explicitly enabled Clojure rules.
 
 ## Contracts and externs
 
@@ -758,7 +819,7 @@ nested field.
 | Flow | Lexical scopes, conditionals, literal `case` and `condp =`, `loop`/`recur`, `try`/`catch`, core threading, and selected predicates |
 | Maps | Presence, required/optional fields, open and closed shapes, dictionaries, stable lookup narrowing, and supported reads, updates, and projections |
 | Collections | Vectors, sets, map entries, sequences, positional destructuring, and selected calls including `mapv`, `filterv`, `some`, `every?`, `reduce`, and `reduce-kv` |
-| JVM | Selected regex and string operations and known exception classes, not general Java interop |
+| JVM | Selected regex, string, and exception operations; instance methods with local bytecode when dispatch is known |
 | Unannotated code | Source name resolution, known arities, selected string checks, and argument mismatches against explicit externs |
 
 Clojure truthiness distinguishes nil and false from zero and empty
@@ -1239,8 +1300,44 @@ An unproved guard reports `PNX9008` and doesn't narrow callers. See
 On known String receivers, checked JVM calls include `length`, `charAt`,
 `startsWith(String)`, `endsWith(String)`, and `indexOf(String)`.
 Offsets count UTF-16 code units. A String hint identifies the class but
-does not rule out nil. The checker recognizes JVM member and constructor
-syntax. Dispatch outside the modeled members reports a coverage gap. In
+does not rule out nil.
+
+In checked bodies, or with `check --check-unannotated`, Parenox can also
+read public instance signatures and qualified static signatures from the
+local JDK or `--classpath`. It does not load classes or run the JVM.
+For example,
+`(.plusDays ^LocalDate date "30")` reports a mismatch on `"30"`.
+A misspelled member can suggest a nearby name. With only a hint, a missing
+method leaves a coverage warning because the JVM can fall back to reflection.
+A hint also does not erase the possible nil from `java.util.Map.get`.
+
+The checker also reads public Java fields, such as `Integer/MAX_VALUE`
+and `(.-x (Point. 1 2))` after importing `java.awt.Point`. A bare member
+with no arguments in the dot form still prefers a public zero-argument
+method; `.-field` requests only a field. Reference fields are treated
+as possibly nil. Reflective reads that cannot be resolved still leave
+a coverage warning. Field writes are not checked by this feature.
+[Clojure member access](https://clojure.org/reference/java_interop)
+
+For overloads, an exact compiler argument class wins over a compatible
+one, and a more specific signature wins when the choice is provable.
+For example, `1` selects `long`, but `(int 1)` selects `int` when both
+are available. A known ambiguous call reports an error on the method
+name; calls that may depend on reflection report a coverage gap.
+
+Varargs take one explicit array, not a series of trailing arguments.
+For example, use `(String/format "%s" (object-array ["value"]))`.
+Use an empty array for zero varargs. Some reference-array component
+types, argument classes and return types still leave coverage gaps.
+
+With a compiler-proven array, `alength` supplies Java `int` and a
+single-index `aget` supplies the exact primitive component type for
+overload resolution. For example, `(Math/abs (aget (int-array [-5]) 0))`
+selects `Math.abs(int)`. Reference array reads use the JVM helper's
+declared `Object` return for overload selection. Analysis can still
+track the precise, potentially nil runtime component separately.
+
+The checker recognizes JVM member and constructor syntax. In
 `(. receiver (method args...) trailing...)`, Clojure/JVM takes arguments
 from the nested method list. Project reference checks in untyped bodies
 follow the receiver and evaluated operands of `.` and `new`.
@@ -1252,9 +1349,70 @@ values, which report a type analysis coverage gap.
 
 Array class spellings such as `String/1` and `int/2` resolve as class values
 when the component is known. A loaded namespace or alias takes precedence.
-Class-qualified members such as
-`String/valueOf` and `File/new` have a dispatch coverage gap. A loaded
-namespace or alias with that name takes precedence.
+Public constructors use the same overload rules as methods. Use
+`(new File "notes.txt")`, `(File. "notes.txt")`, or
+`(File/new "notes.txt")` after importing `java.io.File`. Constructors
+are looked up on the named class, not its parents.
+
+The checker keeps a constructed object's class and the declared reference
+type of a checked method result. For example, after importing
+`java.io.File`, `(.getName (File. "a.txt"))` does not need a hint, nor
+does `(let [f (File. "a.txt")] (.getName f))`. A constructor's normal
+result is non-nil; a reference returned by a method may be nil or an
+instance of a subclass. Use a nil check before dereferencing such a
+result, for example `(when-some [p (.toPath (File. "a.txt"))] (.isAbsolute p))`.
+For a directly resolved Java expression, the checker also keeps the
+exact JVM field or return descriptor for overload resolution. In
+`(String/valueOf Integer/MAX_VALUE)` it selects the `int` overload;
+`(Arrays/copyOf (.toCharArray "abc") (int 2))` selects the `char[]` overload
+and keeps that array class when passed directly to another Java call.
+Simple `let` and `let*` bindings and their local aliases also keep that
+descriptor, so `(let [n Integer/MAX_VALUE x n] (Math/abs x))` selects
+the `int` overload without a hint. For arrays,
+`(let [chars (.toCharArray "abc") copy chars] (String. copy))` selects
+the `char[]` constructor. An explicit type hint can change class selection
+where Clojure allows it.
+
+The descriptor describes the declared type, not the runtime subclass
+or whether a reference is nil. A reflective call or an arbitrary Clojure
+function does not establish this evidence. Destructuring does not
+establish a new primitive or array descriptor.
+Generic type parameters and array element nullability are not inferred
+from JVM descriptors.
+
+`do` and simple `let` results can carry the descriptor of their last
+expression into a Java overload. An `if` can carry it when both written
+branches agree, or when one is nil and the other proves a reference or
+array class. Different primitive widths do not become proof of one
+primitive class. An unproved branch can prevent exact selection even if
+it is known to be dead at runtime.
+
+Simple `loop`/`loop*` locals account for the compiler's widening of
+`int` to `long` and `float` to `double`. For example,
+`(loop [x Integer/MIN_VALUE] (Math/abs x))` selects `Math.abs(long)`,
+which returns `2147483648`. A compatible `recur` can preserve the
+descriptor, including through simple aliases and `inc`/`dec` on proven
+`long` or `double` locals. A compatible reference or array can retain its
+declared class even if a later `recur` supplies nil; that does not make
+the value non-nil. The checker uses only simple bindings and recognized
+tail forms. It considers incompatible `recur` arguments even in a dead
+branch and does not choose an overload from the initializer alone.
+
+On a qualified call, attach `^[...]` (short for `^{:param-tags [...]}`)
+to select an exact signature before checking the call's arguments:
+`(^[String] File/new "notes.txt")`,
+`(^[int] StringBuilder/.append builder 1)`. The receiver is not a
+parameter tag. Use `_` to leave a parameter unspecified, but the
+vector must still match exactly one overload. An array tag such as
+`int/1` selects an array parameter, including a vararg parameter.
+Tags on unqualified calls are ignored, as on Clojure/JVM.
+A qualified method or constructor with explicit tags can also be used as
+a function value, for example `(mapv ^[] String/.length ["a" "bc"])` or
+`(let [make ^[String] String/new] (make "hello"))`. The receiver is the
+first argument of an instance method value. Varargs still need one
+explicit array. Untagged member values and receiver or parameter types
+without a flow model leave a coverage warning. A loaded namespace or
+alias with the class name takes precedence.
 
 `clojure.string/upper-case`, `lower-case`, and `capitalize` use the
 value's JVM `toString` method. The checker accepts proven non-nil
@@ -1491,6 +1649,10 @@ project, a buffer has no project context.
   and method definitions for a resolved protocol method in `defrecord`,
   `deftype`, `extend-type`, `extend-protocol` and `reify` in recognized
   expression bodies.
+- **Document links** open a local source file from a simple namespace name
+  in the first `ns` form's `:require` in `.clj` and `.cljc`. Unknown
+  or ambiguous namespaces, JAR sources, prefix groups, and reader
+  conditional branches are not linked.
 - **Go to Definition** also follows a quoted library name, alias or
   `:refer` name in a completed top-level `(require ...)` form. Later
   uses follow bindings introduced by calls above them. A lexical binding
@@ -1666,17 +1828,67 @@ parenox eval --backend parenox --format json \
 The built-in Rust evaluator uses the same result, log and exit-code
 conventions and starts in `user`. It supports `nil`, booleans, signed
 64-bit integers, strings, keywords, vector and small map literals, quoted
-data, `let`, `if`, `do`, plain `ns` and top-level initialized `def`.
-The initial core functions are `+`, `inc`, `str`, `keyword`,
-`println` and `prn`. Repeated source arguments share the session.
-Maps accept up to eight scalar keys. Earlier complete forms retain
-their effects if a later form cannot be read.
+data, `let`, `if`, `do`, `loop`/`recur`, plain `ns` and top-level
+initialized `def`. `loop` takes simple symbol bindings (no destructuring).
+`recur` must be in tail position and supply one value per binding. It
+evaluates all arguments before rebinding and does not grow the stack.
+`and` and `or` short-circuit and return the selected value unchanged.
+`when` and `when-not` evaluate the body only on the matching truth value.
+The last expression can contain a tail-position `recur`.
+Small loops over integer locals with pure arithmetic are lowered once, so
+they don't resolve local names or core calls on every iteration. Other
+loops use the same general evaluator as the rest of the script.
+The initial core functions are `+`, `-`, `*`, `inc`, `<` (signed integers),
+`=`, `not=`, `not`, `str`, `keyword`, `count`, `first`, `get`, `get-in`, `contains?`,
+`assoc`, `dissoc`, `println` and `prn`. `first` supports nil, lists and
+vectors; `count` also handles maps and counts UTF-16 units in strings.
+Map and vector lookups distinguish a missing entry from a stored nil or
+false. `get-in` takes a list, vector or nil path. String membership by
+integer index uses UTF-16 units, but reads that would return a Java
+character aren't supported.
+`assoc` updates a map or vector; for nil it creates a map. A vector index
+equal to its length appends a value. `dissoc` removes keys from a map and
+leaves nil unchanged. Updates return new values without changing the
+input collections.
+`=` compares lists and vectors by their items and maps without considering
+key order. `not=` negates that comparison. Only nil and false make `not`
+return true. The integer loop fast path also accepts binary `=` tests.
+Repeated source arguments share the session.
+Arithmetic reports signed 64-bit overflow. Maps accept up to eight scalar
+keys, including after updates. Earlier complete forms retain their effects
+if a later form cannot be read.
 
 The engine runs in the Parenox process and checks `--timeout-ms` between
 forms. Unsupported evaluated forms report the source argument and
-location. Functions, library loading, Java interop, and the `run` and
-`test` commands are outside this first backend slice.
+location. User-defined functions, library loading, Java interop, and the
+`test` command are outside this backend slice.
 `just own-eval-smoke` compares it with the project's pinned JVM.
+
+### Parenox file execution
+
+```sh
+parenox run --backend parenox script.clj -- "two words" -n
+```
+
+The same built-in evaluator runs a `.clj` or `.cljc` file without loading
+dependencies, invoking an external runtime, or falling back to the JVM.
+A relative path is resolved from `--project` (the current directory by
+default). Shebangs are allowed; `.cljc` selects `:clj` reader
+conditionals. `*file*` is the absolute script path and
+`*command-line-args*` is a list of strings, or nil with no arguments.
+
+Program output goes to stdout. Only forms that print produce output;
+the last value is not printed automatically. Errors include the file,
+line and column where available and go to stderr. Exit 1 means a
+load or execution failure, 2 means an invalid selection, and 124 means
+a cooperative timeout. `--timeout-ms` is checked between forms or loop
+iterations; it does not interrupt a blocking read or write. The JVM remains the
+default for `run`; namespace entry points and dependency options
+are not supported by the built-in backend.
+
+`just own-run-smoke` checks the same file against pinned JVM Clojure.
+`just bench-own-run /path/to/bb` compares fresh launches on scripts
+both runtimes implement.
 
 ### Evaluation with clojurust
 
@@ -1884,7 +2096,9 @@ reuses unaffected results on edits; there is no on-disk cache.
   The root package wires the CLI, disk projects and process supervision.
 - `just verify` runs formatting checks, Clippy, and tests.
 - `just agent-loop` measures the clinic edit scenario; `just bench` runs a
-  synthetic workload. `parenox bench FILE` measures in-process checks.
+  synthetic single-file workload. `just bench-wide-project` measures a shared
+  namespace with 128 consumers. `just bench-java-project` measures instance
+  method checking with a local JDK. `parenox bench FILE` measures in-process checks.
 - `just runtime-smoke` uses Clojure/JVM. Run
   `clojure -M tests/fixtures/spec-int-conformer.clj` and
   `clojure -M tests/fixtures/spec-enum-conformer.clj` to verify the

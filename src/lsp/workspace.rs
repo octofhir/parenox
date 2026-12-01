@@ -21,7 +21,8 @@ use parenox::{
 use parenox_lsp::diagnostics::{self, RelatedInformation};
 use parenox_lsp::structural::{self, FoldingOptions};
 use parenox_lsp::{
-    hover, inlay_hints, lenses, project_tree, refactor, rename, semantic, signatures, test_tree,
+    document_links, hover, inlay_hints, lenses, project_tree, refactor, rename, semantic,
+    signatures, test_tree,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -43,6 +44,7 @@ pub(super) struct Workspace {
     editable_roots: Vec<PathBuf>,
     source_aliases: Vec<(PathBuf, PathBuf)>,
     register_watches: bool,
+    watched_archives: BTreeSet<PathBuf>,
     versioned_edits: bool,
     test_tree: bool,
     format_options: FormatOptions,
@@ -197,6 +199,7 @@ impl Workspace {
             editable_roots: Vec::new(),
             source_aliases: Vec::new(),
             register_watches,
+            watched_archives: BTreeSet::new(),
             versioned_edits,
             test_tree,
             format_options: FormatOptions::default(),
@@ -214,15 +217,25 @@ impl Workspace {
 
     pub fn initialized(&mut self, output: &mut impl Write) -> io::Result<()> {
         if std::mem::take(&mut self.register_watches) {
+            let mut watchers = vec![
+                json!({"globPattern":"**/*.clj"}),
+                json!({"globPattern":"**/*.cljc"}),
+                json!({"globPattern":"**/*.edn"}),
+            ];
+            let root = physical_path(&self.root);
+            for jar in self.dependency_completions.jars() {
+                if let Some(glob) = archive_glob(jar, &root) {
+                    watchers.push(json!({"globPattern":glob}));
+                    self.watched_archives.insert(jar.clone());
+                }
+            }
             write_message(
                 output,
                 &json!({
                     "jsonrpc":"2.0", "id":WATCH_REQUEST_ID, "method":"client/registerCapability",
                     "params":{"registrations":[{
                         "id":WATCH_REQUEST_ID, "method":"workspace/didChangeWatchedFiles",
-                        "registerOptions":{"watchers":[
-                            {"globPattern":"**/*.clj"}, {"globPattern":"**/*.cljc"}, {"globPattern":"**/*.edn"}
-                        ]}
+                        "registerOptions":{"watchers":watchers}
                     }]}
                 }),
             )?;
@@ -316,9 +329,10 @@ impl Workspace {
         self.externs = project.externs;
         self.format_options = format_options;
         self.session.set_project_suppressions(suppressions);
+        let classpath_changed = self.session.set_java_classpath(classpath.clone());
         self.dependency_completions = completion::DependencyCompletions::new(classpath);
         self.session_ready = false;
-        Ok(externs_changed)
+        Ok(externs_changed || classpath_changed)
     }
 
     pub fn open(
@@ -436,7 +450,9 @@ impl Workspace {
                 continue;
             };
             if matches!(event.kind, 1..=3)
-                && (self.is_project_input(&path) || self.is_changed_source(&path, event.kind))
+                && (self.is_project_input(&path)
+                    || self.is_changed_source(&path, event.kind)
+                    || self.is_dependency_archive(&path))
             {
                 return self.refresh(track_contract_changes, output);
             }
@@ -476,6 +492,21 @@ impl Workspace {
             || self.extern_inputs(file).next().is_some()
     }
 
+    fn is_dependency_archive(&self, file: &Path) -> bool {
+        if file.extension().is_none_or(|extension| extension != "jar") {
+            return false;
+        }
+        let jars = self.dependency_completions.jars();
+        // Keep accepting creation events for watched archives after deletion,
+        // when they are no longer in the resolved classpath.
+        let matches = |file: &Path| {
+            self.watched_archives.contains(file) || jars.iter().any(|jar| jar == file)
+        };
+        matches(file)
+            || ((!jars.is_empty() || !self.watched_archives.is_empty())
+                && matches(&physical_path(file)))
+    }
+
     fn extern_inputs<'a>(&'a self, file: &'a Path) -> impl Iterator<Item = &'a FileSnapshot> {
         let physical = (!self.externs.is_empty() && is_edn(file)).then(|| physical_path(file));
         self.externs.iter().filter(move |snapshot| {
@@ -513,7 +544,7 @@ impl Workspace {
         output: &mut impl Write,
     ) -> io::Result<bool> {
         match self.reload() {
-            Ok(externs_changed) => {
+            Ok(project_inputs_changed) => {
                 let contracts_changed =
                     self.check_with_contract_changes(track_contract_changes, None, output)?;
                 for (path, document) in &mut self.documents {
@@ -532,7 +563,7 @@ impl Workspace {
                         self.publish_test_tree(&path, output)?;
                     }
                 }
-                Ok(externs_changed || contracts_changed)
+                Ok(project_inputs_changed || contracts_changed)
             }
             Err(message) => {
                 log_load_error(output, &message)?;
@@ -583,6 +614,24 @@ impl Workspace {
                 self.dependency_completions
                     .definition(session, &path, offset)
             })
+    }
+
+    pub fn document_links(&self, params: DocumentParams) -> Option<Vec<Value>> {
+        let path = self.document_key(&params.text_document.uri)?;
+        if !matches!(Path::new(&path).extension()?.to_str(), Some("clj" | "cljc")) {
+            return None;
+        }
+        let document = self.documents.get(&path)?;
+        let session = self.session_for(&path)?;
+        Some(document_links::namespace_requires(
+            &document.source,
+            |name, offset| {
+                let target = session.definition(&path, offset)?;
+                let declaration = self.documents.get(&target.path)?;
+                let span = target.span.start.offset..target.span.end.offset;
+                (declaration.source.get(span)? == name).then(|| declaration.uri(&target.path))
+            },
+        ))
     }
 
     pub fn declaration(&self, params: TextQuery) -> Option<Value> {
@@ -1215,6 +1264,24 @@ fn visible_under(path: &Path, root: &Path) -> bool {
             .components()
             .any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
     })
+}
+
+fn archive_glob(archive: &Path, root: &Path) -> Option<String> {
+    let path = archive.strip_prefix(root).ok()?;
+    let mut glob = String::new();
+    for (index, part) in path.iter().enumerate() {
+        if index != 0 {
+            glob.push('/');
+        }
+        for ch in part.to_str()?.chars() {
+            if matches!(ch, '[' | ']' | '{' | '}' | '*' | '?') {
+                glob.extend(['[', ch, ']']);
+            } else {
+                glob.push(ch);
+            }
+        }
+    }
+    Some(glob)
 }
 
 fn indexed_document(

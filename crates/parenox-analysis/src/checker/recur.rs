@@ -1,4 +1,6 @@
 //! Tail transfers and bounded type inference for loop and function bodies.
+mod jvm;
+
 use std::collections::{BTreeSet, VecDeque};
 
 use super::bindings::raw_local_symbol;
@@ -129,18 +131,47 @@ impl Checker<'_> {
         }
         let mut outer = env.clone();
         let mut initial = Vec::with_capacity(bindings.len());
+        let mut jvm_classes: Option<Vec<Option<jvm::LoopClass>>> = None;
         let start = self.diagnostics.len();
         let mut reachable = true;
-        for [pattern, init] in bindings {
+        for (index, [pattern, init]) in bindings.iter().enumerate() {
             let value = self.check_path(reachable, |checker| {
                 let value = checker.infer(init, &outer);
                 checker.check_path(value.known != Type::Never, |checker| {
+                    if !destructures
+                        && bindings.len() <= jvm::MAX_SLOTS
+                        && checker.path_reachable
+                        && pattern.metadata(":tag").is_none()
+                        && init.metadata(":tag").is_none()
+                    {
+                        let class = checker
+                            .java_expression_descriptor(init, &value, &outer)
+                            .map(jvm::LoopClass::new)
+                            .or_else(|| {
+                                let classes = jvm_classes.as_ref()?;
+                                let alias = init.symbol()?;
+                                let earlier = bindings[..index]
+                                    .iter()
+                                    .rposition(|[pattern, _]| pattern.symbol() == Some(alias))?;
+                                Some(classes[earlier].as_ref()?.alias(earlier))
+                            });
+                        if let Some(class) = class {
+                            jvm_classes.get_or_insert_with(|| {
+                                std::iter::repeat_with(|| None)
+                                    .take(bindings.len())
+                                    .collect()
+                            })[index] = Some(class);
+                        }
+                    }
                     checker.bind(pattern, value.clone(), &mut outer);
                     value
                 })
             });
             reachable = value.known != Type::Never;
             initial.push(value);
+        }
+        if let Some(classes) = &mut jvm_classes {
+            jvm::retain_stable(self, env, bindings, &xs[2..], classes);
         }
 
         let result = self.recur_body(
@@ -157,12 +188,18 @@ impl Checker<'_> {
                 } else {
                     env.clone()
                 };
-                for ([pattern, _], value) in bindings.iter().zip(state) {
+                for (index, ([pattern, _], value)) in bindings.iter().zip(state).enumerate() {
                     if let Some(name) = pattern.symbol() {
                         if !destructures {
                             checker.observe_binding(name, pattern.without_metadata().span, value);
                         }
                         local.insert(name.to_string(), value.clone());
+                        if let Some(class) = jvm_classes
+                            .as_ref()
+                            .and_then(|classes| classes[index].as_ref())
+                        {
+                            local.set_jvm_descriptor(name, class.descriptor.clone());
+                        }
                     }
                 }
                 if destructures {
@@ -187,9 +224,20 @@ impl Checker<'_> {
     pub(super) fn function_body(
         &mut self,
         clause: &Clause<'_>,
+        args: Vec<Value>,
+        env: &Env,
+        invocation: Option<&[(Value, Span)]>,
+    ) -> Value {
+        self.check_function_body(clause, args, env, invocation, false)
+    }
+
+    pub(super) fn check_function_body(
+        &mut self,
+        clause: &Clause<'_>,
         mut args: Vec<Value>,
         env: &Env,
         invocation: Option<&[(Value, Span)]>,
+        discard_result: bool,
     ) -> Value {
         let params = clause.bindings();
         let conditions = clause.conditions;
@@ -236,7 +284,11 @@ impl Checker<'_> {
             });
             // The body can also run with assertions disabled. A postcondition
             // wrapper removes its tail position in both compiler modes.
-            let result = checker.body(body, &local, conditions.post.is_none());
+            let result = if discard_result && conditions.post.is_none() && native_return.is_none() {
+                checker.body_discarding_result(body, &local)
+            } else {
+                checker.body(body, &local, conditions.post.is_none())
+            };
             let return_boundary = native_return.map(|primitive| {
                 let (class, span) = body
                     .last()

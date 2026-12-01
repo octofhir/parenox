@@ -53,7 +53,8 @@ fn jvm_record_constructor_inference_is_withheld_after_a_macro_root_write() {
     assert!(
         warm.files[0].diagnostics.iter().any(|finding| {
             finding.span.start.line == 3
-                && finding.message.contains("outside the supported member set")
+                && finding.code == "PNX9001"
+                && finding.message.contains("JVM constructor")
         }),
         "{warm:#?}"
     );

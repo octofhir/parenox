@@ -448,6 +448,362 @@ fn synthetic(
     }))
 }
 
+fn wide_project(
+    root: &Path,
+    binary: &Path,
+    iterations: usize,
+    functions: usize,
+    consumers: usize,
+) -> Result<Value> {
+    const CALLS_PER_CONSUMER: usize = 64;
+
+    let mut provider = String::from("(ns bench.provider)\n");
+    for index in 0..functions {
+        writeln!(
+            provider,
+            "(defn f{index} {{:t/sig '[number? :-> number?]}} [n] n)"
+        )?;
+    }
+    let mut files = vec![json!({"path": "provider.clj", "source": provider})];
+    for index in 0..consumers {
+        let mut consumer = format!(
+            "(ns bench.consumer-{index} (:require [bench.provider :as p]))\n(defn run []\n"
+        );
+        for call in 0..CALLS_PER_CONSUMER {
+            let target = (index * CALLS_PER_CONSUMER + call) % functions;
+            writeln!(consumer, "  (p/f{target} 1)")?;
+        }
+        consumer.push_str("  (p/f0))\n");
+        files.push(json!({"path": format!("consumer_{index}.clj"), "source": consumer}));
+    }
+    let mut snapshot = json!({"files": files});
+    let transport = ProjectTransport::Delta;
+    let check_findings = |report: &Value, expected: usize| {
+        let findings = report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|file| file["diagnostics"].as_array().unwrap())
+            .filter(|finding| finding["severity"] == "error")
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), expected, "{findings:?}");
+        assert!(findings.iter().all(|finding| finding["code"] == "PNX2554"));
+        assert_eq!(report["complete"], false);
+    };
+    let mut cold_times = Vec::new();
+    for _ in 0..iterations.min(30) {
+        let mut agent = Agent::start(binary, root)?;
+        let (report, elapsed) = transport.open(&mut agent, &mut snapshot)?;
+        check_findings(&report, consumers);
+        assert_eq!(report["stats"]["checked_functions"], functions);
+        cold_times.push(elapsed);
+    }
+    let mut agent = Agent::start(binary, root)?;
+    let (report, _) = transport.open(&mut agent, &mut snapshot)?;
+    check_findings(&report, consumers);
+    let mut warm_times = Vec::with_capacity(iterations);
+    let mut edit_times = Vec::with_capacity(iterations);
+    let bad = snapshot["files"][1]["source"].as_str().unwrap().to_owned();
+    let fixed = bad.replace("(p/f0))", "(p/f0 1))");
+    for index in 0..iterations {
+        let (report, elapsed) = transport.check(&mut agent, &mut snapshot, &[])?;
+        check_findings(&report, consumers - index % 2);
+        assert_eq!(report["stats"]["parsed_files"], 0);
+        assert_eq!(report["stats"]["reused_functions"], functions);
+        warm_times.push(elapsed);
+
+        snapshot["files"][1]["source"] = json!(if index % 2 == 0 { &fixed } else { &bad });
+        let (report, elapsed) = transport.check(&mut agent, &mut snapshot, &[1])?;
+        check_findings(&report, consumers - (index + 1) % 2);
+        assert_eq!(report["stats"]["parsed_files"], 1);
+        assert_eq!(report["stats"]["reused_functions"], functions);
+        edit_times.push(elapsed);
+    }
+    Ok(json!({
+        "scenario": "Generated shared provider with unannotated consumers",
+        "sources": consumers + 1,
+        "provider_functions": functions,
+        "calls": consumers * (CALLS_PER_CONSUMER + 1),
+        "iterations": iterations,
+        "cold_round_trip": {"iterations": cold_times.len(), "timings": summarize(cold_times)},
+        "warm_round_trip": summarize(warm_times),
+        "single_consumer_edit_round_trip": summarize(edit_times),
+        "scope": "Release CLI over JSON Lines; full open and delta updates. No disk source I/O, JVM or macro expansion.",
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum JavaWorkload {
+    Fixed,
+    Overloads,
+    Constructors,
+    Values,
+    Chains,
+    Fields,
+    Descriptors,
+    DescriptorLocals,
+    DescriptorLoops,
+    DescriptorBranches,
+    DescriptorArrays,
+}
+
+fn java_project(
+    root: &Path,
+    binary: &Path,
+    iterations: usize,
+    functions: usize,
+    workload: JavaWorkload,
+) -> Result<Value> {
+    let file_count = if matches!(
+        workload,
+        JavaWorkload::Descriptors
+            | JavaWorkload::DescriptorLocals
+            | JavaWorkload::DescriptorLoops
+            | JavaWorkload::DescriptorBranches
+            | JavaWorkload::DescriptorArrays
+    ) {
+        512
+    } else {
+        128
+    };
+    let files = (0..file_count)
+        .map(|index| {
+            let mut source = format!("(ns calls-{index}");
+            if matches!(workload, JavaWorkload::Fixed) {
+                source.push_str(" (:import [java.time LocalDate])");
+            } else if matches!(workload, JavaWorkload::Chains) {
+                source.push_str(" (:import [java.io File])");
+            } else if matches!(workload, JavaWorkload::Fields) {
+                source.push_str(" (:import [java.awt Point])");
+            } else if matches!(workload, JavaWorkload::Descriptors | JavaWorkload::DescriptorLocals) {
+                source.push_str(" (:import [java.awt Point] [java.util Arrays] [java.nio.charset Charset])");
+            }
+            source.push_str(")\n");
+            match workload {
+              JavaWorkload::DescriptorArrays => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] (Math/abs (aget (int-array [-5]) 0)))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let (domain, body) = match function % 5 {
+                        0 => ("int?", "(Math/abs (aget (int-array [-5]) 0))"),
+                        1 => ("int?", "(Math/abs (alength (int-array [5])))"),
+                        2 => ("t/any", "(String/valueOf (aget (char-array [\\a]) 0))"),
+                        3 => ("t/any", "(String/valueOf (aget (object-array [\"a\"]) 0))"),
+                        _ => ("int?", "(let [values (long-array [-20])] (Math/abs (aget values 0)))"),
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> {domain}]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::DescriptorBranches => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[boolean? :-> int?]} [flag] (Math/abs (if flag Integer/MAX_VALUE (Integer/parseInt \"17\"))))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let (domain, body) = match function % 6 {
+                        0 => ("int?", "(Math/abs (if flag Integer/MAX_VALUE (Integer/parseInt \"-4\")))"),
+                        1 => ("number?", "(Math/abs (if flag (Double/parseDouble \"-2.25\") Double/MAX_VALUE))"),
+                        2 => ("string?", "(String. (if flag (.toCharArray \"abc\") (.toCharArray \"def\")))"),
+                        3 => ("t/any", "(String/valueOf (if flag (.toCharArray \"abc\") nil))"),
+                        4 => ("int?", "(Math/abs (do (identity :marker) Integer/MAX_VALUE))"),
+                        _ => ("int?", "(let [n (if flag (Integer/parseInt \"-4\") Integer/MAX_VALUE)] (Math/abs n))"),
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[boolean? :-> {domain}]}} [flag] {body})")?;
+                }
+              }
+              JavaWorkload::DescriptorLoops => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] (loop [n Integer/MAX_VALUE again true] (if again (recur n false) (Math/abs n))))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let (domain, body) = match function % 5 {
+                        0 => ("int?", "(loop [n Integer/MAX_VALUE again true] (if again (recur n false) (Math/abs n)))"),
+                        1 => ("int?", "(loop [n (Integer/parseInt \"-7\") alias n again true] (if again (recur (inc n) alias false) (Math/abs alias)))"),
+                        2 => ("number?", "(loop [x Float/MAX_VALUE again true] (if again (recur x false) (Math/abs x)))"),
+                        3 => ("number?", "(loop* [x (Float/parseFloat \"1.25\") again true] (if again (recur (dec x) false) (Math/abs x)))"),
+                        _ => ("string?", "(loop [chars (.toCharArray \"abc\") again true] (if again (recur chars false) (String. chars)))"),
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> {domain}]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::DescriptorLocals => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] (let [n Integer/MAX_VALUE y n] (Math/abs y)))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let (domain, body) = match function % 5 {
+                        0 => ("t/any", "(let [n Integer/MAX_VALUE alias n] (String/valueOf alias))"),
+                        1 => ("t/any", "(let [n (Integer/numberOfLeadingZeros (int 5)) y (Math/abs n)] (String/valueOf y))"),
+                        2 => ("string?", "(let* [a (.toCharArray \"abc\") b a n (Integer/parseInt \"2\") copy (Arrays/copyOf b n)] (String. copy))"),
+                        3 => ("t/any", "(let [c (Charset/defaultCharset) cs c] (String/valueOf cs))"),
+                        _ => ("t/any", "(let [point (Point. 1 2) x (.-x point)] (String/valueOf x))"),
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> {domain}]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::Descriptors => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] (Math/abs Integer/MAX_VALUE))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let (domain, body) = match function % 5 {
+                        0 => ("t/any", "(String/valueOf Integer/MAX_VALUE)"),
+                        1 => ("t/any", "(String/valueOf (Math/abs (Integer/numberOfLeadingZeros (int 5))))"),
+                        2 => ("string?", "(String. (Arrays/copyOf (.toCharArray \"abc\") (int 2)))"),
+                        3 => ("t/any", "(String/valueOf (Charset/defaultCharset))"),
+                        _ => ("t/any", "(String/valueOf (.-x (Point. 1 2)))"),
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> {domain}]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::Fields => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] Integer/MAX_VALUE)\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let body = if function % 2 == 0 { "Integer/MAX_VALUE" } else { "(.-x (Point. 1 2))" };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> int?]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::Chains => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> t/any]} [] (let [f (File. \"alpha.txt\")] (.getName f)))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let body = match function % 3 {
+                        0 => "(.getName (File. \"a.txt\"))",
+                        1 => "(let [f (File. \"a.txt\")] (.isAbsolute f))",
+                        _ => "(when-some [path (.toPath (File. \"a.txt\"))] (.isAbsolute path))",
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> t/any]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::Values => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[:-> t/any]} [] (let [n ^[] String/.length] (n \"abc\")))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let body = match function % 3 {
+                        0 => "(mapv ^[] String/.length [\"a\" \"bc\"])",
+                        1 => "(mapv ^[String] Integer/parseInt [\"1\" \"2\"])",
+                        _ => "(let [make ^[String] String/new] (make \"v\"))",
+                    };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> t/any]}} [] {body})")?;
+                }
+              }
+              JavaWorkload::Constructors => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[t/any :-> t/any]} [^StringBuilder b] (^[int ] StringBuilder/.append b 1))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    let body = match function % 3 {
+                        0 => "[] (StringBuilder. \"v\")",
+                        1 => "[] (^[String] String/new \"v\")",
+                        _ => "[^StringBuilder b] (^[int] StringBuilder/.append b 1)",
+                    };
+                    let domain = if function % 3 == 2 { "t/any " } else { "" };
+                    writeln!(source, "(defn call-{function} {{:t/sig '[{domain}:-> t/any]}} {body})")?;
+                }
+              }
+              JavaWorkload::Overloads => {
+                if index == 0 {
+                    source.push_str("(defn edit-call {:t/sig '[t/any :-> t/any]} [^StringBuilder b] (.append b (int 1)))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    if function % 2 == 0 {
+                        writeln!(source, "(defn call-{function} {{:t/sig '[t/any :-> t/any]}} [^StringBuilder b] (.append b 1))")?;
+                    } else {
+                        writeln!(source, "(defn call-{function} {{:t/sig '[:-> t/any]}} [] (String/format \"%s\" (object-array [\"v\"])))")?;
+                    }
+                }
+              }
+              JavaWorkload::Fixed => {
+                if index == 0 {
+                    source.push_str("(defn advance {:t/sig '[t/any :-> t/any]} [^LocalDate d] (.plusDays d 1234))\n");
+                }
+                for function in (index..functions).step_by(file_count) {
+                    writeln!(source, "(defn year-{function} {{:t/sig '[t/any :-> int?]}} [^LocalDate d] (.getYear d))")?;
+                }
+              }
+            }
+            Ok(json!({"path": format!("calls_{index}.clj"), "source": source}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = functions + 1;
+    let transport = ProjectTransport::Delta;
+    let mut snapshot = json!({"files": files});
+    let elapsed = |report: &Value| report["stats"]["elapsed_us"].as_u64().unwrap() as f64;
+    let diagnostics = |report: &Value| {
+        report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|file| file["diagnostics"].as_array().unwrap())
+            .count()
+    };
+    let mut cold = Vec::new();
+    for _ in 0..iterations.min(30) {
+        let mut agent = Agent::start(binary, root)?;
+        let (report, _) = transport.open(&mut agent, &mut snapshot)?;
+        assert_eq!(report["stats"]["checked_functions"], count);
+        cold.push(elapsed(&report));
+    }
+    let mut agent = Agent::start(binary, root)?;
+    let (report, _) = transport.open(&mut agent, &mut snapshot)?;
+    let initial_diagnostics = diagnostics(&report);
+    let good = snapshot["files"][0]["source"].as_str().unwrap().to_owned();
+    let edited = match workload {
+        JavaWorkload::DescriptorArrays => good.replacen("[-5]", "[-7]", 1),
+        JavaWorkload::Fields
+        | JavaWorkload::Descriptors
+        | JavaWorkload::DescriptorLocals
+        | JavaWorkload::DescriptorLoops
+        | JavaWorkload::DescriptorBranches => {
+            good.replacen("Integer/MAX_VALUE", "Integer/MIN_VALUE", 1)
+        }
+        JavaWorkload::Chains => good.replace("\"alpha.txt\"", "\"omega.txt\""),
+        JavaWorkload::Values => good.replace("\"abc\"", "\"def\""),
+        JavaWorkload::Constructors => good.replace("^[int ]", "^[long]"),
+        JavaWorkload::Overloads => good.replace("(int 1)", "\"first\""),
+        JavaWorkload::Fixed => good.replace("1234", "\"22\""),
+    };
+    let mut warm = Vec::with_capacity(iterations);
+    let mut edits = Vec::with_capacity(iterations);
+    for index in 0..iterations {
+        let (report, _) = transport.check(&mut agent, &mut snapshot, &[])?;
+        assert_eq!(report["stats"]["reused_functions"], count);
+        warm.push(elapsed(&report));
+        snapshot["files"][0]["source"] = json!(if index % 2 == 0 { &edited } else { &good });
+        let (report, _) = transport.check(&mut agent, &mut snapshot, &[0])?;
+        assert_eq!(report["stats"]["parsed_files"], 1);
+        assert_eq!(report["stats"]["checked_functions"], 1);
+        edits.push(elapsed(&report));
+    }
+    Ok(json!({
+        "scenario": match workload {
+            JavaWorkload::DescriptorArrays => "Overloads selected from compiler-proven aget and alength results",
+            JavaWorkload::DescriptorBranches => "Overloads selected from the result descriptor of if and do",
+            JavaWorkload::DescriptorLoops => "Overloads selected from Java descriptors and widening through loop and recur",
+            JavaWorkload::DescriptorLocals => "Overloads selected from Java descriptors carried through let and local aliases",
+            JavaWorkload::Descriptors => "Overloads selected from exact Java field and return descriptors",
+            JavaWorkload::Fields => "Repeated static and instance Java field reads",
+            JavaWorkload::Chains => "Repeated Java constructor and method chains without hints",
+            JavaWorkload::Values => "Repeated tagged Java methods and constructors as function values",
+            JavaWorkload::Constructors => "Repeated Java constructors and explicit :param-tags",
+            JavaWorkload::Overloads => "Repeated overloaded StringBuilder.append and varargs String.format",
+            JavaWorkload::Fixed => "Repeated LocalDate calls from typed bodies",
+        },
+        "files": file_count,
+        "calls": count,
+        "iterations": iterations,
+        "initial_diagnostics": initial_diagnostics,
+        "cold": {"iterations": cold.len(), "timings": summarize(cold)},
+        "warm": summarize(warm),
+        "edit": summarize(edits),
+        "scope": "Release CLI internal check time; bytecode read at first use, no process startup or protocol overhead.",
+    }))
+}
+
 #[derive(Parser)]
 #[command(about = "Measure end-to-end Parenox edit and check scenarios")]
 struct Options {
@@ -455,6 +811,30 @@ struct Options {
     binary: PathBuf,
     #[arg(long)]
     project: Option<String>,
+    #[arg(long, value_name = "CONSUMERS", conflicts_with = "project")]
+    wide_project: Option<usize>,
+    #[arg(long, conflicts_with_all = ["project", "wide_project"])]
+    java_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project"])]
+    java_overload_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project"])]
+    java_constructor_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project"])]
+    java_value_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project"])]
+    java_chain_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project"])]
+    java_field_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project", "java_field_project"])]
+    java_descriptor_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project", "java_field_project", "java_descriptor_project"])]
+    java_local_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project", "java_field_project", "java_descriptor_project", "java_local_project"])]
+    java_loop_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project", "java_field_project", "java_descriptor_project", "java_local_project", "java_loop_project"])]
+    java_branch_project: bool,
+    #[arg(long, conflicts_with_all = ["project", "wide_project", "java_project", "java_overload_project", "java_constructor_project", "java_value_project", "java_chain_project", "java_field_project", "java_descriptor_project", "java_local_project", "java_loop_project", "java_branch_project"])]
+    java_array_project: bool,
     #[arg(long, default_value_t = 100)]
     iterations: usize,
     #[arg(long, default_value_t = 1000)]
@@ -476,6 +856,18 @@ fn main() -> Result<()> {
     let Options {
         binary,
         project,
+        wide_project: wide,
+        java_project: java,
+        java_overload_project: overloads,
+        java_constructor_project: constructors,
+        java_value_project: values,
+        java_chain_project: chains,
+        java_field_project: fields,
+        java_descriptor_project: descriptors,
+        java_local_project: descriptor_locals,
+        java_loop_project: descriptor_loops,
+        java_branch_project: descriptor_branches,
+        java_array_project: descriptor_arrays,
         iterations,
         functions,
         extra_externs,
@@ -484,8 +876,8 @@ fn main() -> Result<()> {
         extra_consumers,
         project_transport,
     } = Options::parse();
-    if iterations == 0 || functions == 0 {
-        return Err("Iterations and functions must be positive".into());
+    if iterations == 0 || functions == 0 || wide == Some(0) {
+        return Err("Iterations, functions and consumers must be positive".into());
     }
     if extra_extern_files > extra_externs {
         return Err("Extra extern files cannot exceed extra declarations".into());
@@ -498,10 +890,28 @@ fn main() -> Result<()> {
         return Err("Project fixtures and delta transport require --project".into());
     }
     let binary = root.join(binary);
-    let mut agent = Agent::start(&binary, root)?;
-    let mut report = if let Some(project) = project {
+    let java_workload = [
+        (java, JavaWorkload::Fixed),
+        (overloads, JavaWorkload::Overloads),
+        (constructors, JavaWorkload::Constructors),
+        (values, JavaWorkload::Values),
+        (chains, JavaWorkload::Chains),
+        (fields, JavaWorkload::Fields),
+        (descriptors, JavaWorkload::Descriptors),
+        (descriptor_locals, JavaWorkload::DescriptorLocals),
+        (descriptor_loops, JavaWorkload::DescriptorLoops),
+        (descriptor_branches, JavaWorkload::DescriptorBranches),
+        (descriptor_arrays, JavaWorkload::DescriptorArrays),
+    ]
+    .into_iter()
+    .find_map(|(enabled, workload)| enabled.then_some(workload));
+    let mut report = if let Some(workload) = java_workload {
+        java_project(root, &binary, iterations, functions, workload)?
+    } else if let Some(consumers) = wide {
+        wide_project(root, &binary, iterations, functions, consumers)?
+    } else if let Some(project) = project {
         clinic(
-            &mut agent,
+            &mut Agent::start(&binary, root)?,
             root,
             ClinicOptions {
                 project: &project,
@@ -514,7 +924,13 @@ fn main() -> Result<()> {
             },
         )?
     } else {
-        synthetic(&mut agent, root, &binary, iterations, functions)?
+        synthetic(
+            &mut Agent::start(&binary, root)?,
+            root,
+            &binary,
+            iterations,
+            functions,
+        )?
     };
     report["platform"] = json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH});
     println!("{}", serde_json::to_string_pretty(&report)?);

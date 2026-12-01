@@ -37,14 +37,18 @@ paths from `deps.edn`. CI can use `--format json` for machine-readable diagnosti
 Format Clojure and EDN with `parenox fmt --write src` or **Reformat Code**
 in your editor. Both use the same [`parenox.edn` settings](docs/reference.md#formatting).
 
+Run `parenox lint src --format json` for source rules without executing the
+project. [Linter scope and rules](docs/reference.md#linting)
+
 `parenox check --allow-incomplete` accepts coverage warnings when adding
 contracts gradually. The report still shows which checks were incomplete.
 
 Evaluate forms with `parenox eval --expr '(+ 1 2)'` and launch an application
 with `parenox run --main my-app.main -- arg`. [Runtime reference](docs/reference.md#jvm-evaluation)
 
-Try the built-in Rust evaluator with `parenox eval --backend parenox --expr '(+ 40 2)'`.
-[Supported forms](docs/reference.md#parenox-evaluation)
+Try the built-in Rust evaluator with `parenox eval --backend parenox --expr '(+ 40 2)'`,
+or run a supported file with `parenox run --backend parenox script.clj -- arg`.
+[Supported forms and script options](docs/reference.md#parenox-evaluation)
 
 Run project tests with `parenox test --alias test --discover` or name a test
 namespace. Parenox uses the standard Clojure CLI and reports local assertion

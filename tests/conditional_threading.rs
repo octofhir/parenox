@@ -257,3 +257,71 @@ fn private_helpers_in_named_threading_infer_and_invalidate_callers() {
         Some("Nil | String")
     );
 }
+
+#[test]
+fn long_unannotated_conditional_append_chain_checks_late_arguments() {
+    let steps = (0..28)
+        .map(|id| format!("flag (conj {{:command {{:id {id}}}}})\n"))
+        .collect::<String>();
+    let source = format!(
+        "(ns demo)
+(defn f [flag input]
+  (let [source input]
+    (cond-> []
+      flag (into source)
+      {steps}
+      flag (into [])
+      flag (conj (subs 42 0)))))"
+    );
+    let report = Session::default()
+        .with_unannotated_bodies(true)
+        .check("conditional.clj", &source);
+    assert_eq!(report.stats.checked_functions, 1, "{report:#?}");
+    assert!(!report.complete, "{report:#?}");
+    let [coverage, error] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(coverage.code, "PNX9002");
+    assert_eq!(error.code, "PNX2322");
+    assert_eq!(error.expected.as_deref(), Some("String"));
+    assert_eq!(
+        &source[error.span.start.offset..error.span.end.offset],
+        "42"
+    );
+    assert!(error.notes.iter().any(|note| note.contains("cond->")));
+}
+
+#[test]
+fn conditional_append_keeps_positions_for_postconditions_and_shadowed_steps() {
+    let steps = (0..8)
+        .map(|id| format!("flag (clojure.core/conj :k{id}) "))
+        .collect::<String>();
+    for (body, position_read) in [
+        (
+            format!("(defn f [flag] {{:post [(subs (nth % 0) 0)]}} (cond-> [42] {steps}))"),
+            "(nth % 0)",
+        ),
+        (
+            format!(
+                "(defn- conj [target ignored] (subs (nth target 0) 0))
+(defn f [flag] (let [] (cond-> [42] {steps} true (conj :k))))"
+            ),
+            "(nth target 0)",
+        ),
+    ] {
+        let source = format!("(ns demo)\n{body}");
+        let report = Session::default()
+            .with_unannotated_bodies(true)
+            .check("conditional.clj", &source);
+        let [coverage, error] = report.diagnostics.as_slice() else {
+            panic!("{report:#?}");
+        };
+        assert_eq!(coverage.code, "PNX9002");
+        assert_eq!(error.code, "PNX2322");
+        assert_eq!(error.expected.as_deref(), Some("String"));
+        assert_eq!(
+            &source[error.span.start.offset..error.span.end.offset],
+            position_read
+        );
+    }
+}

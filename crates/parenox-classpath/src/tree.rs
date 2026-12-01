@@ -53,7 +53,10 @@ pub fn jar_namespaces(jar: &Path) -> Option<Vec<JarNamespace>> {
         let Ok(file) = archive.by_index(index) else {
             continue;
         };
-        let Some((_, extension)) = file.name().rsplit_once('.') else {
+        let Ok(resource) = file.name() else {
+            continue;
+        };
+        let Some((_, extension)) = resource.rsplit_once('.') else {
             continue;
         };
         let portable = match extension {
@@ -69,7 +72,7 @@ pub fn jar_namespaces(jar: &Path) -> Option<Vec<JarNamespace>> {
             break;
         }
         budget -= size;
-        let resource = file.name().to_owned();
+        let resource = resource.into_owned();
         let Some(source) = read_source(file, portable) else {
             continue;
         };

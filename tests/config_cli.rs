@@ -57,7 +57,7 @@ fn project_suppression_keeps_the_original_finding_and_other_errors() {
     )
     .unwrap();
     fs::create_dir(dir.0.join("src")).unwrap();
-    fs::write(dir.0.join("src/app.clj"), "(ns app) (defn f [x] x)").unwrap();
+    fs::write(dir.0.join("src/app.clj"), "(ns app) (defn f [x] (inc x))").unwrap();
     let run = |format: &str| {
         Command::new(env!("CARGO_BIN_EXE_parenox"))
             .current_dir(&dir.0)

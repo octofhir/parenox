@@ -34,6 +34,8 @@ struct Binding {
     id: BindingId,
     value: Value,
     jvm_class: JvmValueClass,
+    // Compiler evidence from a simple immutable initializer, not flow type.
+    jvm_descriptor: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -173,7 +175,12 @@ impl Env {
         self.insert_selected(name, value, None);
     }
 
-    pub(super) fn insert_selected(&mut self, name: String, value: Value, source: Option<Selector>) {
+    pub(super) fn insert_selected(
+        &mut self,
+        name: String,
+        mut value: Value,
+        source: Option<Selector>,
+    ) {
         self.inline_functions.remove(&name);
         self.result_guards.remove(&name);
         self.java_hints.remove(&name);
@@ -182,12 +189,16 @@ impl Env {
             None => self.selectors.remove(&name),
         };
         let id = self.next_binding_id();
+        // Expression witnesses belong to their original syntax. Only bindings
+        // that preserve a compiler class install a separate descriptor below.
+        value.jvm_result = None;
         // An initializer can capture an old owner even when this binding
         // uses its name again. Only keep values with surviving selectors.
         let binding = Binding {
             id,
             value,
             jvm_class: JvmValueClass::Unknown,
+            jvm_descriptor: None,
         };
         if let Some(old) = self.bindings.insert(name, binding)
             && self.owner_in_use(old.id)
@@ -259,6 +270,14 @@ impl Env {
 
     pub(super) fn set_jvm_class(&mut self, name: &str, class: JvmValueClass) {
         self.bindings.get_mut(name).unwrap().jvm_class = class;
+    }
+
+    pub(super) fn jvm_descriptor(&self, name: &str) -> Option<&Arc<str>> {
+        self.bindings.get(name)?.jvm_descriptor.as_ref()
+    }
+
+    pub(super) fn set_jvm_descriptor(&mut self, name: &str, descriptor: Arc<str>) {
+        self.bindings.get_mut(name).unwrap().jvm_descriptor = Some(descriptor);
     }
 
     pub(super) fn is_alias(&self, name: &str) -> bool {

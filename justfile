@@ -82,6 +82,54 @@ agent-loop iterations="100" binary="target/release/parenox" extra_externs="0" sh
 bench iterations="100" functions="1000": build
     cargo run --locked --release --example agent_loop -- --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
+# Measure cold checks, warm checks and edits in a 129-namespace project.
+bench-wide-project iterations="30" functions="4000" binary="target/release/parenox" consumers="128": build
+    cargo run --locked --release --example agent_loop -- --wide-project {{quote(consumers)}} --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure class-file checks across 128 files with a local JDK.
+bench-java-project iterations="30" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure overload and varargs checks across 128 files with a local JDK.
+bench-java-overload-project iterations="50" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-overload-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure overloaded constructors and :param-tags across 128 files with a local JDK.
+bench-java-constructor-project iterations="50" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-constructor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure tagged Java methods and constructors used as functions.
+bench-java-value-project iterations="50" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-value-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure Java constructor and method chains without explicit type hints.
+bench-java-chain-project iterations="50" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-chain-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure Java field reads across 128 files with a local JDK.
+bench-java-field-project iterations="50" functions="2048" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-field-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure descriptor-driven Java overloads in a larger, 512-file project.
+bench-java-descriptor-project iterations="30" functions="16384" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-descriptor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure Java descriptor flow through simple locals in 512 source files.
+bench-java-local-project iterations="30" functions="16384" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-local-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure overload selection through loop/recur in 512 source files.
+bench-java-loop-project iterations="30" functions="16384" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-loop-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure overload selection from if and do results in 512 source files.
+bench-java-branch-project iterations="30" functions="16384" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-branch-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
+# Measure overload selection after array reads in 512 source files.
+bench-java-array-project iterations="30" functions="16384" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --java-array-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+
 # Measure checked source and verified EDN for a chain or a shared spec graph.
 bench-export shape="shared" levels="15" iterations="10":
     cargo run --locked --release --example extern_expansion -- {{quote(shape)}} {{quote(levels)}} {{quote(iterations)}}
@@ -142,6 +190,30 @@ portable-runtime-smoke native: build
 # Compare evaluation, scripts, core.async and test reports on JVM and clojurust.
 native-run-smoke native:
     PARENOX_CLJRS={{quote(native)}} cargo test --locked --test native_runtime --test native_test_reports --test native_main --test native_eval --test native_project_paths -- --include-ignored
+
+# Compare the built-in file runner with the pinned JVM Clojure reference.
+own-run-smoke:
+    cargo test --locked --test own_run -- --include-ignored
+
+# Compare Java overload selection through local aliases with pinned Clojure/JVM.
+java-local-smoke:
+    cargo test --locked --test jvm_bytecode jvm_let_descriptors_match_pinned_clojure -- --ignored
+
+# Check JVM primitive widening and overload selection in recursive locals.
+java-loop-smoke:
+    cargo test --locked --test jvm_bytecode jvm_loop_descriptors_match_pinned_clojure -- --ignored
+
+# Check JVM overload selection from if and do results.
+java-branch-smoke:
+    cargo test --locked --test jvm_bytecode jvm_compound_descriptors_match_pinned_clojure -- --ignored
+
+# Check JVM overload selection from aget and alength.
+java-array-smoke:
+    cargo test --locked --test jvm_bytecode jvm_array_read_descriptors_match_pinned_clojure -- --ignored
+
+# Compare whole-process script execution with a supplied Babashka executable.
+bench-own-run babashka iterations="50" bindings="512" loop_iterations="10000": build
+    cargo run --locked --release --example script_bench -- --babashka {{quote(babashka)}} --iterations {{quote(iterations)}} --bindings {{quote(bindings)}} --loop-iterations {{quote(loop_iterations)}}
 
 # Run a portable application and test over the pinned Medley sources.
 native-medley-smoke checkout native:

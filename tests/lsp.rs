@@ -16,6 +16,8 @@ mod cond_to_if;
 mod contract_locations;
 #[path = "lsp/cycle_privacy.rs"]
 mod cycle_privacy;
+#[path = "lsp/document_links.rs"]
+mod document_links;
 #[path = "lsp/formatting.rs"]
 mod formatting;
 #[path = "lsp/get_in_all.rs"]
@@ -429,7 +431,10 @@ fn range_formatting_preserves_unselected_context_and_tracks_utf16() {
     }
     assert_eq!(
         response(7),
-        &json!([{"range":{"start":pos(3, 5),"end":pos(3, 13)},"newText":"later"}])
+        &json!([
+            {"range":{"start":pos(3, 5),"end":pos(3, 7)},"newText":""},
+            {"range":{"start":pos(3, 13),"end":pos(3, 14)},"newText":""}
+        ])
     );
     assert_eq!(fs::read_to_string(path).unwrap(), saved);
 }

@@ -3,6 +3,7 @@
 pub mod clojuredocs;
 pub mod completion;
 pub mod diagnostics;
+pub mod document_links;
 pub mod hover;
 pub mod inlay_hints;
 pub mod lenses;

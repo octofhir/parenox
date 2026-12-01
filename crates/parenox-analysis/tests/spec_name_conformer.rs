@@ -73,7 +73,21 @@ fn known_non_named_values_have_exact_exception_effects() {
        (catch ClassCastException _ :wrong-class)))
 "#,
     );
-    assert!(report.ok && report.complete, "{report:#?}");
+    assert!(!report.ok && report.complete, "{report:#?}");
+    assert_eq!(report.diagnostics.len(), 2, "{report:#?}");
+    for (finding, actual) in report
+        .diagnostics
+        .iter()
+        .zip(["Character", "JVM fixed-precision integer"])
+    {
+        assert_eq!(finding.code, "PNX2322", "{report:#?}");
+        assert_eq!(finding.actual.as_deref(), Some(actual), "{report:#?}");
+        assert_eq!(
+            finding.contract.as_ref().map(|origin| origin.name.as_str()),
+            Some("clojure.core/name"),
+            "{report:#?}"
+        );
+    }
 }
 
 #[test]
@@ -85,7 +99,7 @@ fn imprecise_names_can_be_nil_and_numeric_or_open_inputs_can_throw() {
   (s/valid? ::code value))
 (defn numeric-name {:t/sig '[number? :-> (s/or :name (s/nilable string?) :error #{:name-error})]} [value]
   (try (s/conform ::code value) (catch Throwable _ :name-error)))
-(defn arbitrary-int {:t/sig '[:-> #{true :name-error}]} []
+(defn arbitrary-int {:t/sig '[:-> #{:name-error}]} []
   (try (s/valid? ::code 1N) (catch Throwable _ :name-error)))
 (defn open-value {:t/sig '[any? :-> #{true :name-error}]} [value]
   (try (s/valid? ::code value) (catch Throwable _ :name-error)))
@@ -99,7 +113,7 @@ fn imprecise_names_can_be_nil_and_numeric_or_open_inputs_can_throw() {
   (s/conform ::code value))
 (defn denies-throw {{:t/sig '[number? :-> #{{true}}]}} [value]
   (try (s/valid? ::code value) (catch Throwable _ :name-error)))
-(defn denies-success {{:t/sig '[:-> #{{:name-error}}]}} []
+(defn denies-bigint-throw {{:t/sig '[:-> #{{true}}]}} []
   (try (s/valid? ::code 1N) (catch Throwable _ :name-error)))
 "#,
     ));

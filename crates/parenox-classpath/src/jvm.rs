@@ -3,12 +3,15 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zip::ZipArchive;
 
-use super::classfile::{Class, JavaMember, is_public_class, read_class};
+use super::classfile::{
+    Class, JavaMember, is_public_class, read_class, read_constructors, read_fields,
+};
 use super::read_source_text;
 
 const MAX_CLASS_BYTES: u64 = 4 * 1024 * 1024;
@@ -21,6 +24,45 @@ pub struct JavaClasspath {
     entries: Vec<PathBuf>,
     jdk: OnceCell<Vec<PathBuf>>,
     packages: RefCell<BTreeMap<String, Vec<String>>>,
+    instance_archives: RefCell<ClassArchives>,
+}
+
+/// Public method groups and evidence that their hierarchy was read.
+pub struct JavaSurface {
+    pub methods: BTreeMap<String, JavaOverloads>,
+    pub complete: bool,
+    pub is_map: bool,
+    pub classes: BTreeSet<String>,
+}
+
+/// Public field descriptors, with `None` for conflicting declarations.
+pub struct JavaFields {
+    pub descriptors: BTreeMap<String, Option<Arc<str>>>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Hierarchy {
+    Methods {
+        instance: bool,
+        interface_object_methods: bool,
+    },
+    Fields {
+        instance: bool,
+    },
+}
+
+#[derive(Default)]
+pub struct JavaOverloads {
+    pub by_arity: BTreeMap<usize, Vec<JavaMember>>,
+    pub variable_arity: bool,
+}
+
+impl JavaOverloads {
+    fn push(&mut self, arity: usize, member: JavaMember) {
+        self.variable_arity |= member.variable_arity;
+        self.by_arity.entry(arity).or_default().push(member);
+    }
 }
 
 pub struct JavaClassSource {
@@ -57,6 +99,137 @@ impl JavaClasspath {
 
     pub fn instance_methods(&self, class: &str) -> Option<Vec<JavaMember>> {
         self.members(class, true)
+    }
+
+    pub fn constructors(&self, class: &str) -> Option<JavaOverloads> {
+        let class = self
+            .class_with(
+                &class.replace('.', "/"),
+                &mut self.instance_archives.borrow_mut(),
+                read_constructors,
+            )?
+            .0;
+        if !class.public {
+            return None;
+        }
+        // Constructors are declared on this class, never inherited.
+        let mut overloads = JavaOverloads::default();
+        for constructor in class.constructors {
+            overloads.push(constructor.arity()?, constructor);
+        }
+        Some(overloads)
+    }
+
+    pub fn method_surface(&self, class: &str, instance: bool) -> Option<JavaSurface> {
+        let mut by_signature = BTreeMap::new();
+        let mut classes = BTreeSet::new();
+        let mut interface = false;
+        let complete = self.visit_hierarchy(
+            class,
+            Hierarchy::Methods {
+                instance,
+                interface_object_methods: instance,
+            },
+            &mut self.instance_archives.borrow_mut(),
+            |metadata| {
+                if classes.is_empty() {
+                    interface =
+                        metadata.superclass.is_none() && metadata.name != "java/lang/Object";
+                }
+                let fallback = interface && metadata.name == "java/lang/Object";
+                classes.insert(metadata.name);
+                let (declared, bridges) = if instance {
+                    (metadata.instance_methods, metadata.bridges)
+                } else {
+                    (metadata.static_members, Vec::new())
+                };
+                for mut member in declared.into_iter().chain(bridges) {
+                    if let Some(parameters) = member.parameter_types() {
+                        let signature = (member.name.clone(), parameters.to_owned());
+                        member.object_fallback = fallback;
+                        member.declared_in_public_class = metadata.public;
+                        match by_signature.entry(signature) {
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                entry.insert(member);
+                            }
+                            std::collections::btree_map::Entry::Occupied(mut entry)
+                                if entry.get().object_fallback && !fallback =>
+                            {
+                                entry.insert(member);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            },
+        )?;
+        let mut methods = BTreeMap::<_, JavaOverloads>::new();
+        let mut bridges = Vec::new();
+        for ((name, _), member) in by_signature {
+            let Some(arity) = member.arity() else {
+                continue;
+            };
+            if member.is_bridge {
+                bridges.push((name, arity, member));
+                continue;
+            }
+            let overloads = methods.entry(name).or_default();
+            overloads.push(arity, member);
+        }
+        // Reflector only considers bridges when there is no ordinary method
+        // with that name and arity.
+        for (name, arity, bridge) in bridges {
+            let overloads = methods.entry(name).or_default();
+            let group = overloads.by_arity.entry(arity).or_default();
+            if group.is_empty() || group[0].is_bridge {
+                overloads.variable_arity |= bridge.variable_arity;
+                group.push(bridge);
+            }
+        }
+        Some(JavaSurface {
+            methods,
+            complete,
+            is_map: classes.contains("java/util/Map"),
+            classes,
+        })
+    }
+
+    pub fn fields(&self, class: &str, instance: bool) -> Option<JavaFields> {
+        let mut descriptors = BTreeMap::new();
+        let complete = self.visit_hierarchy(
+            class,
+            Hierarchy::Fields { instance },
+            &mut self.instance_archives.borrow_mut(),
+            |metadata| {
+                let mut insert = |name, descriptor| {
+                    use std::collections::btree_map::Entry;
+                    match descriptors.entry(name) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(Some(descriptor));
+                        }
+                        Entry::Occupied(mut entry) if entry.get().as_ref() != Some(&descriptor) => {
+                            // Clojure takes the first matching getFields() entry;
+                            // the reflection API does not guarantee their order.
+                            entry.insert(None);
+                        }
+                        _ => {}
+                    }
+                };
+                if instance {
+                    for (name, descriptor) in metadata.instance_fields {
+                        insert(name, descriptor);
+                    }
+                } else {
+                    for member in metadata.static_members {
+                        insert(member.name, member.descriptor);
+                    }
+                }
+            },
+        )?;
+        Some(JavaFields {
+            descriptors,
+            complete,
+        })
     }
 
     /// Locate a public top-level class in the source ZIP of its bytecode's JDK.
@@ -96,55 +269,106 @@ impl JavaClasspath {
     }
 
     fn members(&self, class: &str, instance: bool) -> Option<Vec<JavaMember>> {
-        let class = class.replace('.', "/");
-        let mut pending = VecDeque::from([(class, 0)]);
-        let mut visited = BTreeSet::new();
         let mut members = BTreeMap::new();
-        let mut archives = ClassArchives::default();
+        self.visit_hierarchy(
+            class,
+            Hierarchy::Methods {
+                instance,
+                interface_object_methods: false,
+            },
+            &mut ClassArchives::default(),
+            |metadata| {
+                let declared = if instance {
+                    metadata.instance_methods
+                } else {
+                    metadata.static_members
+                };
+                for member in declared {
+                    // Java overloads differ by their parameter types. An inherited
+                    // field or a method with the same parameters is shadowed.
+                    let parameters = member.parameter_types().map(str::to_owned);
+                    members
+                        .entry((member.name.clone(), parameters))
+                        .or_insert(Some(member));
+                }
+                if instance {
+                    // A compiler bridge also overrides the erased ancestor signature.
+                    // Keep it out of completions while suppressing that inherited method.
+                    for bridge in metadata.bridges {
+                        let parameters = bridge.parameter_types().map(str::to_owned);
+                        members.entry((bridge.name, parameters)).or_insert(None);
+                    }
+                }
+            },
+        )?;
+        Some(members.into_values().flatten().collect())
+    }
+
+    fn visit_hierarchy(
+        &self,
+        class: &str,
+        hierarchy: Hierarchy,
+        archives: &mut ClassArchives,
+        mut visit: impl FnMut(Class),
+    ) -> Option<bool> {
+        let mut pending = VecDeque::from([(class.replace('.', "/"), 0)]);
+        let mut visited = BTreeSet::new();
+        let mut complete = true;
         while let Some((name, depth)) = pending.pop_front() {
-            if visited.len() == MAX_HIERARCHY_CLASSES {
-                break;
-            }
-            if depth == MAX_HIERARCHY_DEPTH || !visited.insert(name.clone()) {
+            if visited.contains(&name) {
                 continue;
             }
-            let metadata = self.class(&name, &mut archives).map(|(class, _)| class);
+            if visited.len() == MAX_HIERARCHY_CLASSES {
+                return Some(false);
+            }
+            if depth == MAX_HIERARCHY_DEPTH {
+                complete = false;
+                continue;
+            }
+            let parse = match hierarchy {
+                Hierarchy::Methods { .. } => read_class,
+                Hierarchy::Fields { .. } => read_fields,
+            };
+            let metadata = self
+                .class_with(&name, archives, parse)
+                .map(|(class, _)| class);
             if depth == 0 && !metadata.as_ref().is_some_and(|metadata| metadata.public) {
                 return None;
             }
-            let Some(metadata) = metadata else { continue };
-            let declared = if instance {
-                metadata.instance_methods
-            } else {
-                metadata.static_members
+            visited.insert(name);
+            let Some(metadata) = metadata else {
+                complete = false;
+                continue;
             };
-            for member in declared {
-                // Java overloads differ by their parameter types. An inherited
-                // field or a method with the same parameters is shadowed.
-                let parameters = member.parameter_types().map(str::to_owned);
-                members
-                    .entry((member.name.clone(), parameters))
-                    .or_insert(Some(member));
+            if let Some(parent) = &metadata.superclass {
+                pending.push_front((parent.clone(), depth + 1));
+            } else if depth == 0
+                && matches!(
+                    hierarchy,
+                    Hierarchy::Methods {
+                        interface_object_methods: true,
+                        ..
+                    }
+                )
+                && metadata.name != "java/lang/Object"
+            {
+                // Clojure also resolves Object methods on an interface receiver.
+                pending.push_back(("java/lang/Object".into(), 1));
             }
-            if let Some(parent) = metadata.superclass {
-                pending.push_front((parent, depth + 1));
-            }
-            if instance {
-                // A compiler bridge also overrides the erased ancestor signature.
-                // Keep it out of completions while suppressing that inherited method.
-                for bridge in metadata.bridges {
-                    let parameters = bridge.parameter_types().map(str::to_owned);
-                    members.entry((bridge.name, parameters)).or_insert(None);
-                }
+            if matches!(
+                hierarchy,
+                Hierarchy::Methods { instance: true, .. } | Hierarchy::Fields { instance: false }
+            ) {
                 pending.extend(
                     metadata
                         .interfaces
-                        .into_iter()
-                        .map(|name| (name, depth + 1)),
+                        .iter()
+                        .map(|name| (name.clone(), depth + 1)),
                 );
             }
+            visit(metadata);
         }
-        Some(members.into_values().flatten().collect())
+        Some(complete)
     }
 
     /// Return short names of public top-level classes in one Java package.
@@ -185,6 +409,15 @@ impl JavaClasspath {
     }
 
     fn class(&self, name: &str, archives: &mut ClassArchives) -> Option<(Class, Option<&Path>)> {
+        self.class_with(name, archives, read_class)
+    }
+
+    fn class_with(
+        &self,
+        name: &str,
+        archives: &mut ClassArchives,
+        parse: fn(&[u8]) -> Option<Class>,
+    ) -> Option<(Class, Option<&Path>)> {
         if !name.split('/').all(name_component) {
             return None;
         }
@@ -215,7 +448,7 @@ impl JavaClasspath {
         } else {
             classpath(archives).or_else(|| jdk(archives))
         }?;
-        let class = read_class(&bytes)?;
+        let class = parse(&bytes)?;
         (class.name == name).then_some((class, jdk_archive))
     }
 }
@@ -267,9 +500,13 @@ fn archive_package(root: &Path, package: &str, classes: &mut BTreeMap<String, bo
     };
     let candidates: Vec<_> = archive
         .file_names()
+        .filter_map(Result::ok)
         .filter_map(|file| {
             let name = class_stem(file.strip_prefix(&prefix)?)?;
-            (!classes.contains_key(name)).then(|| (name.to_owned(), file.to_owned()))
+            if classes.contains_key(name) {
+                return None;
+            }
+            Some((name.to_owned(), file.into_owned()))
         })
         .collect();
     for (name, file) in candidates {
@@ -301,11 +538,11 @@ fn limited_bytes(reader: impl Read) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_CLASS_BYTES).then_some(bytes)
 }
 
-/// Ancestors often live in the same JAR or JDK module. Reuse its directory
-/// for the duration of one lookup and bound the number of open files.
+/// Members and their ancestors often live in the same archive. Reuse its
+/// parsed directory and buffer small central-directory reads.
 #[derive(Default)]
 struct ClassArchives {
-    open: VecDeque<(PathBuf, ZipArchive<File>)>,
+    open: VecDeque<(PathBuf, ZipArchive<ArchiveReader>)>,
 }
 
 impl ClassArchives {
@@ -314,7 +551,11 @@ impl ClassArchives {
         let (path, mut archive) = if let Some(index) = position {
             self.open.remove(index)?
         } else {
-            let archive = ZipArchive::new(File::open(path).ok()?).ok()?;
+            let archive = ZipArchive::new(ArchiveReader {
+                reader: BufReader::new(File::open(path).ok()?),
+                position: 0,
+            })
+            .ok()?;
             (path.to_owned(), archive)
         };
         let bytes = if is_jmod(&path) {
@@ -328,7 +569,45 @@ impl ClassArchives {
     }
 }
 
-fn archive_bytes(archive: &mut ZipArchive<File>, entry: &str) -> Option<Vec<u8>> {
+// ZIP readers ask for the position and seek past small header fields. Keep
+// those requests in the buffer rather than seeking on the file for each one.
+struct ArchiveReader {
+    reader: BufReader<File>,
+    position: u64,
+}
+
+impl Read for ArchiveReader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.reader.read(bytes)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for ArchiveReader {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let position = match target {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(_) => None,
+        };
+        if let Some(position) = position
+            && let Ok(delta) = i64::try_from(i128::from(position) - i128::from(self.position))
+        {
+            self.reader.seek_relative(delta)?;
+            self.position = position;
+        } else {
+            self.position = self.reader.seek(target)?;
+        }
+        Ok(self.position)
+    }
+
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
+    }
+}
+
+fn archive_bytes(archive: &mut ZipArchive<impl Read + Seek>, entry: &str) -> Option<Vec<u8>> {
     let file = archive.by_name(entry).ok()?;
     if !file.is_file() || file.size() > MAX_CLASS_BYTES {
         return None;

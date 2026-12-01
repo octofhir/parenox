@@ -223,13 +223,22 @@ five portable tests. [Clojurust runtime builder](https://github.com/csm/clojurus
 | Project JVM via Parenox | 861 ms | 7.6 MB Parenox plus project JVM | Clojure 1.13 reference and JVM libraries |
 | External clojurust via Parenox | 22.9 ms | 7.6 MB Parenox plus 41.2 MB cljrs | Verified portable corpus with a separately installed EPL-1.0 executable |
 | Embedded clojurust probe | 11.0 ms | 7.25 MB standalone probe | Same measured portable cases and EPL-1.0 engine crates. The host owns runtime initialization and stream and process behavior. |
-| Parenox Rust engine | Unmeasured | Unmeasured | Would require new executable values, environments, and a differential semantics suite |
+| Parenox Rust engine | Not part of this Medley trial | Not part of this trial | Own evaluator for a smaller subset; see the script trial below |
 
 Keep the external backend in `parenox-runtime` for the current release.
 It covers the tested portable cases and keeps Clojure CLI compatibility
 and native engine upgrades independent. The embedding measurement shows
 the size and startup potential of a narrower host. Future adoption needs
 a host API that can preserve streams, failure reporting and cancellation.
+
+The built-in evaluator now also runs supported files using
+`parenox run --backend parenox`. It does not delegate to clojurust,
+Babashka or the JVM. Keep the two runtime tracks separate: the JVM has
+project dependency and Java interop support; the built-in engine targets
+portable scripts and reports missing features. Use the
+[Babashka launch trial](../../benchmarks/README.md#built-in-script-runner-versus-babashka)
+to compare startup without conflating it with language coverage or
+interpreter throughput.
 
 ### Pinned URI editor measurements
 
@@ -802,3 +811,133 @@ iteration order. The checker reconstructs a vector when conformance
 changes either member of a `MapEntry`. A successful validation of a
 broad map allows the empty case as well as the markup shape.
 [JVM contents fixture](../../tests/fixtures/spec-contents.clj)
+
+## Typespec comparison
+
+The [Typespec demo](https://github.com/HealthSamurai/typespec/tree/8e2fe4e5dd411fc752429b66743c91a6f53a2bb7/demo)
+at `8e2fe4e` gives both checkers the same seven Clojure files. Run
+`clojure -M:check check --root demo --json` in the Typespec checkout. From
+the Parenox checkout, run:
+
+```sh
+./target/release/parenox check /path/to/typespec/demo/src --allow-incomplete --json
+./target/release/parenox check /path/to/typespec/demo/src --allow-incomplete --check-unannotated --json
+```
+
+Before the JVM method checks, Typespec reported 26 errors and six warnings.
+Parenox reported 12 errors and
+21 warnings by default, or 13 errors and eight warnings with
+`--check-unannotated`. Both detect the missing `case` arm, nil passed to
+`upper-case`, the status outside the declared set, swapped arguments, and
+addition of line titles. Neither raw count measures accuracy: the reports
+group findings differently and Parenox does not interpret Typespec's escape
+directives. Compare individual source locations.
+
+| Case in the demo | What the comparison shows |
+|---|---|
+| `export.clj:20,24,51` | Typespec finds the bad argument to `LocalDate.plusDays`, a nullable `Map.get` result, and a misspelled Java member. Parenox does not diagnose those calls. Its class-file reader already supplies JVM member metadata for completion. |
+| `billing.clj:52` | Typespec rejects a string passed to a parameter constrained by `:pre`. Parenox reports the missing checked signature. On the pinned JVM, compiling with `*assert*` false skips the precondition; it is not unconditional type evidence. |
+| `billing.clj:40` | Typespec flags the misspelled key inside a literal `get-in` path. Parenox does not flag this example. Extra keys are allowed in open maps, so a typo hint should not turn every undeclared key into a type error. |
+| `intake.clj:10,25,41` | Typespec flags the optional parent of a required destructure, the omitted keyword argument, and nullable values used without testing `:missing`. Neither Parenox mode finds these demo errors. |
+
+Start with JVM calls on known receivers and the required destructuring cases.
+Use paired good and bad fixtures, including an unknown receiver and a nilable
+Java result. The pinned JVM also shows that `[^String x] x` returns the input
+unchanged: a hint can affect member resolution without proving a runtime
+parameter contract.
+
+With the bytecode checks and `--check-unannotated`, Parenox now reports
+wrong arguments to `plusDays`, nil from `Map.get` at its dereference, and
+the `getYears` typo. The typo is a warning with a suggested edit: on the
+pinned JVM, a `^LocalDate` hint does not prevent that unresolved call from
+reflecting successfully on a `Period` receiver.
+
+For measuring quality, the
+[coverage report](https://github.com/HealthSamurai/typespec/blob/8e2fe4e5dd411fc752429b66743c91a6f53a2bb7/features/F810-type-coverage.md)
+is a useful model: it separates visited expressions, proved checks, unchecked
+obligations, and assumptions. On this demo it counted 168 visited expressions
+and 105 proved, with `complete: false`. Use the demo to catch regressions and
+the pinned [Ring Core corpus](https://github.com/HealthSamurai/typespec/blob/8e2fe4e5dd411fc752429b66743c91a6f53a2bb7/docs/ring-core-check.md)
+to measure new findings on real code.
+
+### JVM parser alternatives
+
+[Ristretto's class-file crate](https://docs.rs/ristretto_classfile/0.35.0/ristretto_classfile/)
+can read, write, and verify JVM class files independently of its runtime.
+Use it as a reference only: Parenox owns the class-file reader, classpath
+lookup, and dispatch rules. The cold lookup cost came mostly from reading
+the JDK archive directory, not decoding the class. Keep the reader and
+reuse the archive directory within the session.
+
+[Crabjure's Java analysis](https://github.com/ribelo/crabjure#features) uses
+JVM reflection through JNI or a daemon. That is a reference for interop
+behavior, not a bytecode parser to use in Parenox. [ClojureRust's interop](https://github.com/csm/clojurust#interop)
+targets native Rust functions rather than JVM class files.
+
+### Reuse decisions
+
+Crabjure at `a1a1f32` describes itself as a proof of concept and has no
+published crate. Its
+[resolver](https://github.com/ribelo/crabjure/blob/a1a1f3224d77f9e5d89de4ababf1aa2445e5ade1/crates/crabjure-resolver/src/interop.rs#L84-L119)
+checks for a Java name and whether it is static; it does not resolve
+overloads. Keep JNI out of the analyzer. The useful ideas are its
+[bounded, classpath-aware cache](https://github.com/ribelo/crabjure/blob/a1a1f3224d77f9e5d89de4ababf1aa2445e5ade1/crates/crabjure-jvm/src/cache.rs#L46-L83),
+declarative macro contracts, and a fixed corpus for comparing findings and
+latency.
+
+Ristretto's `0.35.0` crates are MIT or Apache-2.0 and require Rust 1.99.1.
+Keep `ristretto_classfile` as an external test reference, not a parser
+dependency: compare descriptors, constructors, arrays, and bridge flags on
+the same corpus. If we decide to trial a crate, start with
+[`ristretto_jimage`](https://github.com/theseus-rs/ristretto/blob/v0.35.0/ristretto_jimage/README.md)
+behind a separate experiment for JRE or jlink images that have
+`$JAVA_HOME/lib/modules` but no `jmods`. Check the target images first:
+[`0.35.0` does not read compressed resources](https://github.com/theseus-rs/ristretto/blob/v0.35.0/ristretto_jimage/src/index.rs#L185-L204).
+Do not use the class loader or VM in analysis. The Maven resolver is only
+a candidate for an explicit Maven backend, not a replacement for `tools.deps`.
+
+The JVM cache now evicts entries instead of refusing to index new classes
+at its limit. Each view holds up to 256 parsed classes and 64 misses, so
+missing classes cannot evict useful entries. Tests cover 300 classes
+and 270 misses. Refreshing the classpath compares ordered paths and JAR
+metadata, including replacements at the same path. It discards stale
+hits, misses, and cached checks without stat calls during Java call
+resolution. Tests cover replacement, deletion, recreation, and precedence.
+The LSP watches configured in-project JARs known at startup; other archives
+are refreshed when the project reloads. Edits inside classpath directories
+are not tracked.
+
+Overload selection now uses a bytecode descriptor tied to the exact
+source expression, separate from the Clojure flow type. This preserves
+primitive widths, declared references, and JVM array classes in direct
+chains without treating a nullable reference as non-nil. The witness
+does not pass through arbitrary Clojure calls or reflection. A
+[512-file benchmark](../../benchmarks/README.md#exact-java-descriptors-in-overload-chains)
+tracks both coverage and time on this path.
+
+Simple `let`/`let*` locals keep that evidence in their lexical bindings,
+separate from flow values. Ordinary aliasing preserves the declared JVM
+type; shadowing replaces it. The
+[local benchmark](../../benchmarks/README.md#exact-java-descriptors-through-local-bindings)
+exercises this separately from direct chains.
+
+`loop`/`loop*` use a separate proof: the pinned JVM widens `int` to
+`long` and `float` to `double`. Check all recognized lexical tail
+`recur` paths, even dead branches, before installing a descriptor.
+If a slot can require boxing, drop its proof and the proofs of aliases
+that depend on it. Keep this separate from the runtime flow type, which
+can still include nil or evolve across iterations.
+
+Compound expressions receive a witness for their own source position,
+not the position of a child expression. A normal `do` or simple `let`
+can use its final expression's class. An `if` must prove compatible
+classes from both source branches; one branch may be nil if the other
+has a reference or array class. Runtime narrowing and a dead branch
+alone do not prove the JVM's selected overload.
+
+Array intrinsics derive compiler evidence only from a proved array
+expression, not from its Clojure flow type. On the pinned JVM,
+single-index `aget` on a reference array selects an `Object`-returning
+helper even when the element's runtime class is known. Keep that
+erasure for overload resolution and retain nullable component facts
+for runtime flow checks.

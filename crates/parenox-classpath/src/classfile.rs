@@ -1,10 +1,12 @@
 //! Read the bounded metadata needed by Java completion without loading classes.
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const ACC_PUBLIC: u16 = 0x0001;
 const ACC_STATIC: u16 = 0x0008;
 const ACC_FINAL: u16 = 0x0010;
 const ACC_BRIDGE: u16 = 0x0040;
+const ACC_VARARGS: u16 = 0x0080;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_SYNTHETIC: u16 = 0x1000;
 const ACC_MODULE: u16 = 0x8000;
@@ -20,15 +22,53 @@ pub enum JavaMemberKind {
 pub struct JavaMember {
     pub name: String,
     pub kind: JavaMemberKind,
-    pub descriptor: String,
+    pub descriptor: Arc<str>,
+    pub variable_arity: bool,
+    pub(super) synthetic: bool,
+    pub(super) object_fallback: bool,
+    pub(super) is_bridge: bool,
+    pub declared_in_public_class: bool,
+    arity: Option<usize>,
 }
 
 impl JavaMember {
+    pub fn can_select_by_tags(&self) -> bool {
+        !self.synthetic && !self.object_fallback
+    }
+
+    pub(super) fn arity(&self) -> Option<usize> {
+        self.arity
+    }
+
     pub(super) fn parameter_types(&self) -> Option<&str> {
         if self.kind != JavaMemberKind::Method {
             return None;
         }
         self.descriptor.split_once(')').map(|(params, _)| params)
+    }
+
+    /// Walk parameters without building a vector of descriptor slices.
+    pub fn parameters(&self) -> impl Iterator<Item = &str> {
+        let mut input = Input(self.descriptor.strip_prefix('(').unwrap_or("").as_bytes());
+        std::iter::from_fn(move || {
+            if input.0.first() == Some(&b')') {
+                return None;
+            }
+            std::str::from_utf8(field_type(&mut input)?).ok()
+        })
+    }
+
+    /// Parameter and return types in JVM descriptor notation.
+    pub fn method_types(&self) -> Option<(Vec<&str>, &str)> {
+        if self.kind != JavaMemberKind::Method {
+            return None;
+        }
+        let mut parameters = Vec::new();
+        let result = descriptor_types(self.descriptor.as_bytes(), true, |ty| {
+            parameters.push(std::str::from_utf8(ty).ok()?);
+            Some(())
+        })?;
+        Some((parameters, std::str::from_utf8(result).ok()?))
     }
 
     /// Describe the JVM signature using Java type spellings.
@@ -43,7 +83,7 @@ impl JavaMember {
         match detail {
             Some(result) if method => format!("{result} ({})", parameters.join(", ")),
             Some(result) => result,
-            None => self.descriptor.clone(),
+            None => self.descriptor.to_string(),
         }
     }
 }
@@ -56,7 +96,9 @@ pub(super) struct Class {
     pub public: bool,
     pub static_members: Vec<JavaMember>,
     pub instance_methods: Vec<JavaMember>,
+    pub instance_fields: Vec<(String, Arc<str>)>,
     pub bridges: Vec<JavaMember>,
+    pub constructors: Vec<JavaMember>,
 }
 
 fn class_header(bytes: &[u8]) -> Option<(Input<'_>, Pool<'_>, u16, String)> {
@@ -81,6 +123,25 @@ pub(super) fn is_public_class(bytes: &[u8], expected: &str) -> bool {
 }
 
 pub(super) fn read_class(bytes: &[u8]) -> Option<Class> {
+    read_class_view(bytes, ClassView::Members)
+}
+
+pub(super) fn read_constructors(bytes: &[u8]) -> Option<Class> {
+    read_class_view(bytes, ClassView::Constructors)
+}
+
+pub(super) fn read_fields(bytes: &[u8]) -> Option<Class> {
+    read_class_view(bytes, ClassView::Fields)
+}
+
+#[derive(Clone, Copy)]
+enum ClassView {
+    Members,
+    Constructors,
+    Fields,
+}
+
+fn read_class_view(bytes: &[u8], view: ClassView) -> Option<Class> {
     let (mut input, pool, access, name) = class_header(bytes)?;
     let superclass = match input.u16()? {
         0 if name == "java/lang/Object" || access & ACC_MODULE != 0 => None,
@@ -91,8 +152,8 @@ pub(super) fn read_class(bytes: &[u8]) -> Option<Class> {
         .map(|_| pool.class_name(input.u16()?))
         .collect::<Option<Vec<_>>>()?;
     let mut members = Members::default();
-    read_members(&mut input, &pool, false, &mut members)?;
-    read_members(&mut input, &pool, true, &mut members)?;
+    read_members(&mut input, &pool, false, view, &mut members)?;
+    read_members(&mut input, &pool, true, view, &mut members)?;
     attributes(&mut input, &pool)?;
     input.0.is_empty().then(|| Class {
         name,
@@ -105,7 +166,9 @@ pub(super) fn read_class(bytes: &[u8]) -> Option<Class> {
         public: access & ACC_PUBLIC != 0,
         static_members: members.static_members.into_iter().collect(),
         instance_methods: members.instance_methods.into_iter().collect(),
+        instance_fields: members.instance_fields,
         bridges: members.bridges.into_iter().collect(),
+        constructors: members.constructors.into_iter().collect(),
     })
 }
 
@@ -113,36 +176,58 @@ pub(super) fn read_class(bytes: &[u8]) -> Option<Class> {
 struct Members {
     static_members: BTreeSet<JavaMember>,
     instance_methods: BTreeSet<JavaMember>,
+    instance_fields: Vec<(String, Arc<str>)>,
     bridges: BTreeSet<JavaMember>,
+    constructors: BTreeSet<JavaMember>,
 }
 
 fn read_members(
     input: &mut Input<'_>,
     pool: &Pool<'_>,
     methods: bool,
+    view: ClassView,
     members: &mut Members,
 ) -> Option<()> {
     for _ in 0..input.u16()? {
         let access = input.u16()?;
         let name = pool.utf8(input.u16()?)?;
         let descriptor = pool.utf8(input.u16()?)?;
-        let synthetic = attributes(input, pool)?;
-        descriptor_types(descriptor, methods, |_| Some(()))?;
+        let synthetic = attributes(input, pool)? || access & ACC_SYNTHETIC != 0;
+        let constructor = methods && name == b"<init>";
+        let mut arity = 0;
+        let result = descriptor_types(descriptor, methods, |_| {
+            arity += 1;
+            Some(())
+        })?;
         let static_member = access & ACC_STATIC != 0;
         let bridge = methods && !static_member && access & ACC_BRIDGE != 0;
+        if constructor && (static_member || result != b"V") {
+            return None;
+        }
         if access & ACC_PUBLIC == 0
-            || ((access & ACC_SYNTHETIC != 0 || synthetic) && !bridge)
-            || (!static_member && !methods)
-            || matches!(name, b"<init>" | b"<clinit>")
+            || match view {
+                ClassView::Members => {
+                    constructor || (!static_member && !methods) || (synthetic && !bridge)
+                }
+                ClassView::Constructors => !constructor,
+                ClassView::Fields => methods,
+            }
+            || name == b"<clinit>"
         {
             continue;
         }
         let name = decode_modified_utf8(name)?;
         if name.is_empty()
             || name.contains(['.', ';', '[', '/', '\0'])
-            || (methods && name.contains(['<', '>']))
+            || (methods && !constructor && name.contains(['<', '>']))
         {
             return None;
+        }
+        if !static_member && !methods {
+            members
+                .instance_fields
+                .push((name, decode_modified_utf8(descriptor)?.into()));
+            continue;
         }
         let kind = if methods {
             JavaMemberKind::Method
@@ -151,7 +236,9 @@ fn read_members(
         } else {
             JavaMemberKind::Field
         };
-        let members = if bridge {
+        let members = if constructor {
+            &mut members.constructors
+        } else if bridge {
             &mut members.bridges
         } else if static_member {
             &mut members.static_members
@@ -161,7 +248,13 @@ fn read_members(
         members.insert(JavaMember {
             name,
             kind,
-            descriptor: decode_modified_utf8(descriptor)?,
+            descriptor: decode_modified_utf8(descriptor)?.into(),
+            variable_arity: methods && access & ACC_VARARGS != 0,
+            synthetic,
+            object_fallback: false,
+            is_bridge: bridge,
+            declared_in_public_class: true,
+            arity: methods.then_some(arity),
         });
     }
     Some(())
@@ -565,7 +658,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            class.static_members[2].descriptor,
+            class.static_members[2].descriptor.as_ref(),
             "([[I)Ljava/lang/String;"
         );
     }
@@ -583,6 +676,12 @@ mod tests {
                 name: "example".into(),
                 kind: JavaMemberKind::Method,
                 descriptor: descriptor.into(),
+                variable_arity: false,
+                synthetic: false,
+                object_fallback: false,
+                is_bridge: false,
+                declared_in_public_class: true,
+                arity: Some(2),
             };
             assert_eq!(member.detail(), detail);
         }

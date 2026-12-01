@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Static Clojure contracts, type checking, and project sessions for Parenox"
 
 [dependencies]
+parenox-classpath = { path = "../parenox-classpath" }
 parenox-frontend = { path = "../parenox-frontend", features = ["serde"] }
 parenox-types = { path = "../parenox-types" }
 serde = { version = "1", features = ["derive"] }

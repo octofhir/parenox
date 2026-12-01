@@ -5,7 +5,7 @@ mod maven;
 mod tree;
 
 pub use classfile::{JavaMember, JavaMemberKind};
-pub use jvm::{JavaClassSource, JavaClasspath};
+pub use jvm::{JavaClassSource, JavaClasspath, JavaFields, JavaOverloads, JavaSurface};
 pub use maven::manifest_jars;
 pub use tree::{JarNamespace, jar_namespaces, jar_source, namespace_resource};
 

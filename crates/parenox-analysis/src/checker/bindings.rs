@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::env::Selector;
 use super::jvm_primitives::{JvmPrimitive, JvmValueClass};
 use super::maps::{Lookup, literal_map_in_source_order};
-use super::metadata::java_type_hint;
+use super::metadata::{JavaTypeHint, java_type_hint};
 use super::{Checker, Env, Value};
 use crate::Diagnostic;
 use crate::reader::{Form, Kind, Span};
@@ -435,14 +435,21 @@ impl Checker<'_> {
         let class = pattern.symbol().map_or(JvmValueClass::Unknown, |_| {
             self.compiler_value_class(init, env)
         });
-        let invalid_hint = (matches!(class, JvmValueClass::Primitive(_))
-            && java_type_hint(pattern).is_some())
-        .then(|| pattern.metadata(":tag").unwrap().span);
+        let binding_hint = java_type_hint(pattern).and_then(|_| pattern.metadata(":tag"));
+        let invalid_hint = binding_hint.filter(|_| matches!(class, JvmValueClass::Primitive(_)));
         let value = self.infer_path(init, env, reachable && invalid_hint.is_none(), false);
-        if let Some(span) = invalid_hint {
+        let invalid_hint = invalid_hint.or_else(|| {
+            binding_hint.filter(|_| {
+                env.java_hint(init).is_none()
+                    && self
+                        .java_expression_descriptor(init, &value, env)
+                        .is_some_and(|descriptor| descriptor.len() == 1)
+            })
+        });
+        if let Some(hint) = invalid_hint {
             self.error(
                 "PNX1001",
-                span,
+                hint.span,
                 "Can't type hint a local with a primitive initializer",
             );
         }
@@ -461,12 +468,28 @@ impl Checker<'_> {
                         .map(|guard| (name, guard))
                 });
             // Read the initializer's class selection in the previous scope.
-            let inherited_hint = pattern
+            let unhinted = pattern
                 .symbol()
-                .filter(|_| pattern.metadata(":tag").is_none())
+                .filter(|_| pattern.metadata(":tag").is_none());
+            let descriptor = unhinted
+                .filter(|_| reachable && returns && init.metadata(":tag").is_none())
+                .and_then(|name| {
+                    checker
+                        .java_binding_descriptor(init, &value, env)
+                        .map(|descriptor| (name, descriptor))
+                });
+            let inherited_hint = unhinted
                 .and_then(|name| {
                     env.java_hint(init)
                         .map(|hint| (name, hint.map(str::to_owned)))
+                })
+                .or_else(|| {
+                    // Keep the existing named-class hints for `do` and `if`
+                    // without forwarding exact primitive or array descriptors.
+                    let (name, _) = descriptor.as_ref()?;
+                    checker
+                        .java_result_class(init, &value, env)
+                        .map(|class| (*name, JavaTypeHint::Symbol(class.into_owned())))
                 });
             checker.bind_selected(pattern, value, env, source, defaults);
             if let Some((name, guard)) = result_guard {
@@ -474,6 +497,9 @@ impl Checker<'_> {
             }
             if let Some((name, hint)) = inherited_hint {
                 env.set_java_hint(name, hint);
+            }
+            if let Some((name, descriptor)) = descriptor {
+                env.set_jvm_descriptor(name, descriptor);
             }
             if class != JvmValueClass::Unknown {
                 env.set_jvm_class(pattern.symbol().unwrap(), class);

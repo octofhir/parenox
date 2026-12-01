@@ -3,10 +3,10 @@ use parenox::{Session, Source};
 #[test]
 fn known_core_vars_without_a_model_report_a_coverage_gap() {
     let source = r#"
-        (ns demo (:refer-clojure :exclude [keyword] :rename {map-indexed indexed}))
+        (ns demo (:refer-clojure :exclude [find-keyword] :rename {map-indexed indexed}))
         (defn use-core {:t/sig '[:-> any?]} []
-          [clojure.core/keyword (indexed :x [{:x 1}])])
-        (defn excluded {:t/sig '[:-> any?]} [] (keyword "a"))
+          [clojure.core/find-keyword (indexed :x [{:x 1}])])
+        (defn excluded {:t/sig '[:-> any?]} [] (find-keyword "a"))
         (defn shadowed {:t/sig '[:-> number?]} []
           (let [indexed (fn [x] (inc x))] (indexed 10)))
     "#;
@@ -26,9 +26,9 @@ fn known_core_vars_without_a_model_report_a_coverage_gap() {
     assert_eq!(
         findings,
         [
-            ("PNX9001", "clojure.core/keyword"),
+            ("PNX9001", "clojure.core/find-keyword"),
             ("PNX9001", "indexed"),
-            ("PNX2304", "keyword"),
+            ("PNX2304", "find-keyword"),
         ],
         "{report:#?}"
     );
@@ -36,11 +36,11 @@ fn known_core_vars_without_a_model_report_a_coverage_gap() {
 
 #[test]
 fn the_core_catalog_distinguishes_opaque_macros_vars_and_missing_names() {
-    let source = r#"(ns demo (:refer-clojure :exclude [symbol]))
+    let source = r#"(ns demo (:refer-clojure :exclude [gensym]))
         (defn resource {:t/sig '[:-> t/any]} []
           (with-open [input (java.io.StringReader. "text")] (slurp input)))
-        (defn known {:t/sig '[:-> t/any]} [] (clojure.core/symbol "text"))
-        (defn excluded {:t/sig '[:-> t/any]} [] (symbol "text"))
+        (defn known {:t/sig '[:-> t/any]} [] (clojure.core/gensym "text"))
+        (defn excluded {:t/sig '[:-> t/any]} [] (gensym "text"))
         (defn misspelled {:t/sig '[:-> t/any]} [] (misspelld "text"))
         (defn local {:t/sig '[:-> number?]} []
           (let [with-open (fn [x] (inc x))] (with-open 3)))
@@ -61,8 +61,8 @@ fn the_core_catalog_distinguishes_opaque_macros_vars_and_missing_names() {
         findings,
         [
             ("PNX9001", "with-open"),
-            ("PNX9001", "clojure.core/symbol"),
-            ("PNX2304", "symbol"),
+            ("PNX9001", "clojure.core/gensym"),
+            ("PNX2304", "gensym"),
             ("PNX2304", "misspelld"),
             ("PNX2304", "with-open"),
         ],

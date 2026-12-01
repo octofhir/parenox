@@ -79,6 +79,15 @@ struct ScopedFunction {
     definition: usize,
 }
 
+// Keep the lookup order for redefinitions: functions, literal Vars, other Vars, macros.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NamedSource {
+    Function(usize),
+    Literal(usize),
+    Unchecked(usize),
+    Macro(usize),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Names {
     pub(super) namespace: String,
@@ -271,6 +280,7 @@ pub(crate) struct Declarations {
     pub(super) unchecked_dispatches: Option<Arc<UncheckedDispatches>>,
     scoped_functions: Vec<ScopedFunction>,
     macros: Vec<usize>,
+    named_sources: BTreeMap<String, Vec<NamedSource>>,
     unmodeled_calls: Vec<usize>,
     pub(super) forward_vars: BTreeMap<String, DeclaredVar>,
     types: Vec<TypeDeclaration>,
@@ -641,19 +651,39 @@ impl Declarations {
         self.function_source(index).form(forms)
     }
 
+    fn add_named_source(&mut self, items: &[Form], source: NamedSource) {
+        match source {
+            NamedSource::Function(index) => self.functions.push(index),
+            NamedSource::Literal(index) => self.literal_vars.push(index),
+            NamedSource::Unchecked(index) => self.unchecked_vars.push(index),
+            NamedSource::Macro(index) => self.macros.push(index),
+        }
+        let Some(name) = items.get(1).and_then(Form::symbol) else {
+            return;
+        };
+        // Update during the declaration scan: macro shadowing checks also use
+        // this index and must only see definitions collected so far.
+        let sources = self.named_sources.entry(name.into()).or_default();
+        sources.insert(sources.partition_point(|entry| *entry < source), source);
+    }
+
     pub(super) fn source_declarations<'a>(
         &'a self,
         forms: &'a [Form],
         local: &'a str,
     ) -> impl Iterator<Item = SourceDeclaration<'a>> + 'a {
         let named = self
-            .functions
-            .iter()
-            .map(|index| (index, true))
-            .chain(self.literal_vars.iter().map(|index| (index, false)))
-            .chain(self.unchecked_vars.iter().map(|index| (index, false)))
-            .chain(self.macros.iter().map(|index| (index, false)))
-            .filter_map(move |(&index, function)| {
+            .named_sources
+            .get(local)
+            .into_iter()
+            .flatten()
+            .map(|source| match *source {
+                NamedSource::Function(index) => (index, true),
+                NamedSource::Literal(index)
+                | NamedSource::Unchecked(index)
+                | NamedSource::Macro(index) => (index, false),
+            })
+            .filter_map(move |(index, function)| {
                 let form = if function {
                     self.function_form(forms, index)
                 } else {
@@ -662,8 +692,7 @@ impl Declarations {
                 let Kind::List(items) = &form.without_metadata().kind else {
                     return None;
                 };
-                let name = items.get(1)?;
-                (name.symbol() == Some(local)).then_some(if function {
+                Some(if function {
                     SourceDeclaration::Function(items)
                 } else {
                     SourceDeclaration::Value(items)
@@ -671,8 +700,10 @@ impl Declarations {
             });
         let positional = local.strip_prefix("->");
         let named_map = local.strip_prefix("map->");
-        let factories = self
-            .type_declarations(forms)
+        let factories = (positional.is_some() || named_map.is_some())
+            .then(|| self.type_declarations(forms))
+            .into_iter()
+            .flatten()
             .filter_map(move |(kind, name, fields)| {
                 let symbol = name.symbol()?;
                 let arity = if positional == Some(symbol) {
@@ -1081,7 +1112,7 @@ impl Declarations {
             match op {
                 "ns" | "clojure.core/ns" => continue,
                 "def" => {
-                    model.literal_vars.push(index);
+                    model.add_named_source(xs, NamedSource::Literal(index));
                     if let [_, name, ..] = xs.as_slice()
                         && xs.len() <= 4
                     {
@@ -1134,7 +1165,7 @@ impl Declarations {
                 }
                 "clojure.core/letfn" if model.read_letfn_specs(forms, xs) => {}
                 "clojure.core/defn" | "clojure.core/defn-" => {
-                    model.functions.push(index);
+                    model.add_named_source(xs, NamedSource::Function(index));
                     if let [_, name, tail @ ..] = xs.as_slice()
                         && name.symbol().is_some_and(|name| {
                             model.source_macro(name, Some(form.span.start.offset))
@@ -1196,7 +1227,7 @@ impl Declarations {
                             model.opaque_var_surface = true;
                         }
                         "clojure.core/defmacro" => {
-                            model.macros.push(index);
+                            model.add_named_source(xs, NamedSource::Macro(index));
                             if let Some(name) = xs.get(1).and_then(Form::symbol) {
                                 let private = model.private_var(xs);
                                 let offset = form.span.end.offset;
@@ -1214,7 +1245,7 @@ impl Declarations {
                             model.opaque_var_surface = true;
                         }
                         "clojure.core/defonce" | "clojure.core/defmulti" => {
-                            model.unchecked_vars.push(index);
+                            model.add_named_source(xs, NamedSource::Unchecked(index));
                             let marker = if qualified == "clojure.core/defmulti" {
                                 multimethod_parts(&xs[2..])
                                     .0
@@ -1442,8 +1473,8 @@ impl Declarations {
         let marker =
             attributes.find_map(|[key, value]| (key.keyword() == Some(":macro")).then_some(value));
         self.replace_source_macro(name, marker, definition.span);
-        self.functions.push(index);
         self.with_test_functions.push(index);
+        self.add_named_source(parts, NamedSource::Function(index));
         if !tests.is_empty() {
             self.diagnostics.push(Diagnostic::analysis_gap(
                 "PNX9001",

@@ -443,9 +443,9 @@ fn unmodeled_jvm_forms_keep_their_syntax_and_eager_operand_resolution() {
     let source = r#"(ns demo)
 (defn member {:t/sig '[t/any :-> t/any]} [file] (.getName file))
 (defn nested {:t/sig '[t/any :-> t/any]} [file] (. file (getName) ignored))
-(defn constructor {:t/sig '[:-> t/any]} [] (java.io.File. "document.txt"))
-(defn new-form {:t/sig '[:-> t/any]} [] (new java.io.File unknown-file))
-(defn static-field {:t/sig '[:-> t/any]} [] (. java.io.File separator))
+(defn constructor {:t/sig '[:-> t/any]} [] (missing.File. "document.txt"))
+(defn new-form {:t/sig '[:-> t/any]} [] (new missing.File unknown-file))
+(defn static-field {:t/sig '[:-> t/any]} [] (. fixtures.AbsentFile separator))
 (defn malformed {:t/sig '[:-> t/any]} [] (.getName))
 (defn malformed-new {:t/sig '[:-> t/any]} [] (new "java.io.File"))
 (defn nested-length {:t/sig '[:-> #{:match}]} []
@@ -467,10 +467,10 @@ fn unmodeled_jvm_forms_keep_their_syntax_and_eager_operand_resolution() {
         [
             ("PNX9001", "(.getName file)"),
             ("PNX9001", "(. file (getName) ignored)"),
-            ("PNX9001", "(java.io.File. \"document.txt\")"),
-            ("PNX9001", "(new java.io.File unknown-file)"),
+            ("PNX9001", "(missing.File. \"document.txt\")"),
+            ("PNX9001", "(new missing.File unknown-file)"),
             ("PNX2304", "unknown-file"),
-            ("PNX9001", "(. java.io.File separator)"),
+            ("PNX9001", "(. fixtures.AbsentFile separator)"),
             ("PNX1001", "(.getName)"),
             ("PNX1001", "(new \"java.io.File\")"),
         ],
@@ -609,16 +609,16 @@ fn jvm_array_class_values_follow_their_component_namespace() {
 fn qualified_jvm_members_yield_to_loaded_namespaces_and_keep_operand_spans() {
     let app = Source {
         path: "app.clj",
-        source: r#"(ns demo (:import [java.io File]))
-(defn static-call {:t/sig '[:-> t/any]} [] (String/valueOf 1))
-(defn instance-call {:t/sig '[:-> t/any]} [] (String/.length "text"))
-(defn construct {:t/sig '[:-> t/any]} [] (File/new missing-path))
-(defn static-field {:t/sig '[:-> t/any]} [] Integer/MAX_VALUE)
+        source: r#"(ns demo (:import [fixtures AbsentFile AbsentString]))
+(defn static-call {:t/sig '[:-> t/any]} [] (^{:param-tags [long]} AbsentString/valueOf 1))
+(defn instance-call {:t/sig '[:-> t/any]} [] (^{:param-tags []} AbsentString/.length "text"))
+(defn construct {:t/sig '[:-> t/any]} [] (AbsentFile/new missing-path))
+(defn static-field {:t/sig '[:-> t/any]} [] AbsentFile/VALUE)
 (defn stable {:t/sig '[:-> number?]} [] 1)"#,
     };
     let shadow = Source {
         path: "shadow.clj",
-        source: "(ns String) (defn valueOf {:t/sig '[number? :-> number?]} [x] x)",
+        source: "(ns AbsentString) (defn valueOf {:t/sig '[number? :-> number?]} [x] x)",
     };
     let findings = |report: &parenox::ProjectReport| {
         report.files[0]
@@ -640,11 +640,17 @@ fn qualified_jvm_members_yield_to_loaded_namespaces_and_keep_operand_spans() {
     assert_eq!(
         findings(&original),
         [
-            ("PNX9001".into(), "(String/valueOf 1)"),
-            ("PNX9001".into(), "(String/.length \"text\")"),
-            ("PNX9001".into(), "(File/new missing-path)"),
+            (
+                "PNX9001".into(),
+                "(^{:param-tags [long]} AbsentString/valueOf 1)"
+            ),
+            (
+                "PNX9001".into(),
+                "(^{:param-tags []} AbsentString/.length \"text\")"
+            ),
+            ("PNX9001".into(), "(AbsentFile/new missing-path)"),
             ("PNX2304".into(), "missing-path"),
-            ("PNX9001".into(), "Integer/MAX_VALUE"),
+            ("PNX9001".into(), "AbsentFile/VALUE"),
         ],
         "{original:#?}"
     );
@@ -653,10 +659,10 @@ fn qualified_jvm_members_yield_to_loaded_namespaces_and_keep_operand_spans() {
     assert_eq!(
         findings(&warm),
         [
-            ("PNX2304".into(), "String/.length"),
-            ("PNX9001".into(), "(File/new missing-path)"),
+            ("PNX2304".into(), "AbsentString/.length"),
+            ("PNX9001".into(), "(AbsentFile/new missing-path)"),
             ("PNX2304".into(), "missing-path"),
-            ("PNX9001".into(), "Integer/MAX_VALUE"),
+            ("PNX9001".into(), "AbsentFile/VALUE"),
         ],
         "{warm:#?}"
     );
@@ -1712,7 +1718,7 @@ fn string_search_reports_analysis_gaps_for_unknown_values_and_unmodeled_overload
         (defn shadowed-hint {:t/sig '[string? :-> boolean?]} [^String url]
           (let [url {}] (.startsWith url "http")))
         (defn other-class {:t/sig '[map? :-> boolean?]} [m]
-          (let [^java.nio.file.Path path (:path m)] (.startsWith path "dir")))"#;
+          (let [^java.nio.file.Path path (:path m)] (.startsWith path (:other m))))"#;
     let report = Session::default().check("urls.clj", source);
     assert!(!report.complete, "{report:#?}");
     // The untyped map lookups also report their own missing type.
@@ -1729,7 +1735,7 @@ fn string_search_reports_analysis_gaps_for_unknown_values_and_unmodeled_overload
         "97",
         r#"(.startsWith "abc" "b" 1)"#,
         r#"(.startsWith url "http")"#,
-        r#"(.startsWith path "dir")"#,
+        r#"(.startsWith path (:other m))"#,
     ]) {
         assert_eq!(gap.code, "PNX9001");
         assert_eq!(gap.severity, "warning");

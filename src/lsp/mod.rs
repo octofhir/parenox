@@ -357,6 +357,7 @@ fn request(
             "renameProvider":{"prepareProvider":true},"linkedEditingRangeProvider":true,
             "callHierarchyProvider":true,"semanticTokensProvider":semantic::capability(),
             "referencesProvider":true,"documentHighlightProvider":true,
+            "documentLinkProvider":{"resolveProvider":false},
             "codeLensProvider":{"resolveProvider":true},
             "documentSymbolProvider":true,"workspaceSymbolProvider":true,
             "completionProvider":{"resolveProvider":true,"triggerCharacters":[":","/","."]},
@@ -527,6 +528,10 @@ fn request(
         },
         "textDocument/documentHighlight" => match serde_json::from_value(params) {
             Ok(params) => json!(workspace.highlights(params)),
+            Err(error) => return send_error(output, id, -32602, &error.to_string()),
+        },
+        "textDocument/documentLink" => match serde_json::from_value(params) {
+            Ok(params) => json!(workspace.document_links(params).unwrap_or_default()),
             Err(error) => return send_error(output, id, -32602, &error.to_string()),
         },
         "textDocument/documentSymbol" => match serde_json::from_value(params) {

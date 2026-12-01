@@ -312,7 +312,7 @@ fn encode_externs(entries: &SpecGraph<'_>, existing: &ExternCache) -> Result<Str
     let edn = out.finish().map_err(|err| err.to_string())?;
     let path = "<proposed externs>";
     let mut snapshot = FileCache::default();
-    snapshot.update(&edn, path, FileKind::Externs);
+    snapshot.read(&edn, path, FileKind::Externs);
     if let Some(diagnostic) = snapshot.parse_error {
         return Err(diagnostic.message);
     }

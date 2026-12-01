@@ -11,12 +11,16 @@ use parenox_frontend::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 pub enum IndentRule {
     Block,
     Align,
+    /// Align this many leading arguments, then use block indentation.
+    BodyAfter(usize),
 }
 
 #[derive(Clone, Debug)]
 pub struct FormatOptions {
     pub indent_width: u8,
     pub insert_final_newline: bool,
+    /// Keep top-level Clojure `comment` forms as written.
+    pub preserve_comment_forms: bool,
     pub indent_rules: BTreeMap<String, IndentRule>,
 }
 
@@ -25,6 +29,7 @@ impl Default for FormatOptions {
         Self {
             indent_width: 2,
             insert_final_newline: true,
+            preserve_comment_forms: false,
             indent_rules: BTreeMap::new(),
         }
     }
@@ -58,7 +63,8 @@ pub fn format(
 
 /// Format only the physical lines in a byte range. The range must start and
 /// end at line boundaries or EOF. Invalid and empty ranges leave the text
-/// unchanged. Preceding lines retain their original layout as context.
+/// unchanged. Preceding lines retain their original layout as context. Reader
+/// errors outside the selection are allowed only at safe top-level boundaries.
 pub fn format_lines(
     source: &str,
     language: Language,
@@ -95,7 +101,12 @@ fn format_layout(
         Language::Clojure => reader::parse(source),
         Language::Edn => reader::parse_edn(source),
     };
-    if !parsed.errors.is_empty() {
+    let syntax = parsed.syntax();
+    if !parsed.errors.is_empty()
+        && !selection
+            .as_ref()
+            .is_some_and(|range| selection_survived_recovery(&syntax, &parsed.errors, range))
+    {
         return Err(parsed.errors.remove(0));
     }
     let mut layout = Layout {
@@ -106,7 +117,7 @@ fn format_layout(
         column: 0,
         selection,
     };
-    layout.node(&parsed.syntax(), language == Language::Edn);
+    layout.node(&syntax, language == Language::Edn);
     if layout.selection.is_none()
         && options.insert_final_newline
         && !layout.out.is_empty()
@@ -117,12 +128,93 @@ fn format_layout(
     Ok(layout.out)
 }
 
+fn selection_survived_recovery(
+    syntax: &SyntaxNode,
+    errors: &[ReadError],
+    selection: &Range<usize>,
+) -> bool {
+    if errors.iter().any(|error| {
+        let start = error.span.start.offset;
+        let end = error.span.end.offset;
+        selection.contains(&start) || (start < selection.start && selection.start < end)
+    }) {
+        return false;
+    }
+
+    let damaged = |element: &SyntaxElement| {
+        matches!(element.kind(), SyntaxKind::Error | SyntaxKind::ErrorToken)
+    };
+    for form in syntax.children_with_tokens() {
+        let range = form.text_range();
+        if usize::from(range.start()) >= selection.end {
+            break;
+        }
+        let invalid = damaged(&form)
+            || form.as_node().is_some_and(|node| {
+                node.descendants_with_tokens()
+                    .any(|element| damaged(&element))
+            });
+        if invalid
+            && (usize::from(range.end()) > selection.start || !is_isolated_reader_error(&form))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_isolated_reader_error(form: &SyntaxElement) -> bool {
+    use SyntaxKind::*;
+
+    let Some(node) = form.as_node().filter(|node| node.kind() == Error) else {
+        return false;
+    };
+    let Some(first) = node.first_child_or_token() else {
+        return false;
+    };
+    let expected_close = match first.kind() {
+        OpenParen | OpenAnonymousFunction => CloseParen,
+        OpenBracket => CloseBracket,
+        OpenBrace | OpenSet => CloseBrace,
+        ErrorToken => {
+            // A stray closer at the root cannot be a prefix for the next form.
+            return first
+                .as_token()
+                .is_some_and(|token| matches!(token.text(), ")" | "]" | "}"))
+                && first.text_range() == node.text_range();
+        }
+        // A malformed prefix, literal, or unclassified error may own part of
+        // the recovered tail. Only resume after a proved outer delimiter.
+        _ => return false,
+    };
+    node.last_child_or_token()
+        .is_some_and(|last| last.kind() == expected_close)
+}
+
 fn newline(source: &str) -> &str {
     match source.find(['\r', '\n']) {
         Some(offset) if source[offset..].starts_with("\r\n") => "\r\n",
         Some(offset) if source.as_bytes()[offset] == b'\r' => "\r",
         _ => "\n",
     }
+}
+
+fn is_top_level_comment(node: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+
+    node.parent().is_some_and(|parent| parent.kind() == Root)
+        && node
+            .children_with_tokens()
+            .skip(1) // Opening paren.
+            .find(|child| !child.kind().is_trivia() && child.kind() != Discard)
+            .and_then(SyntaxElement::into_token)
+            .is_some_and(|head| {
+                head.kind() == Symbol
+                    && matches!(
+                        head.text(),
+                        "comment" | "clojure.core/comment" | "cljs.core/comment"
+                    )
+            })
 }
 
 struct Layout<'a> {
@@ -138,14 +230,16 @@ impl<'a> Layout<'a> {
     fn node(&mut self, node: &SyntaxNode, data: bool) {
         match node.kind() {
             SyntaxKind::Root => self.sequence(node, false, data),
+            SyntaxKind::List
+                if self.options.preserve_comment_forms && !data && is_top_level_comment(node) =>
+            {
+                self.verbatim(node);
+            }
             SyntaxKind::List | SyntaxKind::AnonymousFunction => self.sequence(node, true, data),
             SyntaxKind::Vector | SyntaxKind::Map | SyntaxKind::Set => {
                 self.sequence(node, false, data)
             }
-            SyntaxKind::Discard => {
-                let range = node.text_range();
-                self.push(&self.source[usize::from(range.start())..usize::from(range.end())]);
-            }
+            SyntaxKind::Discard | SyntaxKind::Error => self.verbatim(node),
             kind => {
                 // A prefix can require adjacency to its operand. Keep its own
                 // tokens intact and only format collections inside the node.
@@ -155,6 +249,11 @@ impl<'a> Layout<'a> {
                 }
             }
         }
+    }
+
+    fn verbatim(&mut self, node: &SyntaxNode) {
+        let range = node.text_range();
+        self.push(&self.source[usize::from(range.start())..usize::from(range.end())]);
     }
 
     fn element(&mut self, element: SyntaxElement, data: bool) {
@@ -168,11 +267,13 @@ impl<'a> Layout<'a> {
         use SyntaxKind::*;
 
         let opening_column = self.column;
+        let block_indent = opening_column + usize::from(self.options.indent_width.max(1));
         let mut indent = 0;
         let mut previous = None;
         let mut whitespace = None;
         let mut forms = 0;
         let mut align = None;
+        let mut body_after = None;
         for element in node.children_with_tokens() {
             let kind = element.kind();
             if kind == Whitespace {
@@ -196,12 +297,22 @@ impl<'a> Layout<'a> {
             } else {
                 if !matches!(kind, Comment | Comma | Discard) && !closing {
                     if call && !data && forms == 0 && kind == Symbol {
-                        indent = opening_column + usize::from(self.options.indent_width.max(1));
-                        if self.rule(self.text(&element)) == IndentRule::Align {
-                            align = Some(self.line);
+                        indent = block_indent;
+                        match self.rule(self.text(&element)) {
+                            IndentRule::Block | IndentRule::BodyAfter(0) => {}
+                            IndentRule::Align => align = Some(self.line),
+                            IndentRule::BodyAfter(count) => {
+                                align = Some(self.line);
+                                body_after = Some(count);
+                            }
                         }
                     } else if forms == 1 && align == Some(self.line) {
                         indent = self.column;
+                    }
+                    // `forms` counts the head, so its current value is the
+                    // one-based position of this argument, before incrementing.
+                    if body_after == Some(forms) {
+                        indent = block_indent;
                     }
                     forms += 1;
                 }

@@ -165,13 +165,38 @@ fn shipped_java_class_name(name: &str) -> bool {
 }
 
 impl Model {
+    pub(in crate::checker) fn java_hint_class<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        let name = self.class_name(name);
+        implicit_java_class(name).or_else(|| qualified_java_name(name).then_some(name))
+    }
+
     pub(in crate::checker) fn known_java_member(&self, symbol: &str, globals: &Globals) -> bool {
-        let Some((qualifier, _)) = symbol.split_once('/') else {
+        let Some((qualifier, member)) = symbol.split_once('/') else {
             return false;
         };
-        self.known_java_class(qualifier)
-            && array_class_component(symbol).is_none()
-            && self.unshadowed_java_qualifier(qualifier, globals)
+        let known = self.known_java_class(qualifier);
+        let qualifies_as_class = || {
+            qualifier
+                .rsplit_once('.')
+                .is_some_and(|(_, class)| class.starts_with(|ch: char| ch.is_uppercase()))
+                && qualified_java_name(qualifier)
+        };
+        if !known && !qualifies_as_class() {
+            return false;
+        }
+        if array_class_component(symbol).is_some()
+            || !self.unshadowed_java_qualifier(qualifier, globals)
+        {
+            return false;
+        }
+        known
+            || globals.java.as_ref().is_some_and(|java| {
+                if member == "new" {
+                    java.constructors(qualifier).is_some()
+                } else {
+                    java.surface(qualifier, member.starts_with('.')).is_some()
+                }
+            })
     }
 
     pub(in crate::checker) fn known_java_array_class(&self, name: &str, globals: &Globals) -> bool {

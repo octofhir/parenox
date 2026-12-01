@@ -242,12 +242,13 @@ fn wide_extern_signatures_preserve_exact_values_and_classes_without_source() {
 fn wide_exact_values_do_not_become_i32_nth_indices() {
     let body = r#"
 (defn vector-cast {:t/sig '[:-> #{:zero}]} [] ([:zero] 4294967296))
-(defn nth-gap {:t/sig '[:-> any?]} [] (nth [:zero] 4294967296 :outside))
+(defn nth-out-of-range {:t/sig '[:-> any?]} [] (nth [:zero] 4294967296 :outside))
 "#;
     let report = check(body);
     let [finding] = report.diagnostics.as_slice() else {
         panic!("{report:#?}");
     };
-    assert_eq!(finding.code, "PNX9001", "{finding:#?}");
-    assert!(finding.message.contains("i32 range"), "{finding:#?}");
+    assert_eq!(finding.code, "PNX2801", "{finding:#?}");
+    assert_eq!(finding.severity, "error");
+    assert!(finding.message.contains("JVM int range"), "{finding:#?}");
 }

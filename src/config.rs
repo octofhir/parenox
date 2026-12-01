@@ -262,6 +262,16 @@ fn format_options(path: &Path, source: &str, form: &Form) -> Result<FormatOption
                 };
                 options.insert_final_newline = enabled;
             }
+            Some(":preserve-comment-forms?") => {
+                let Kind::Bool(enabled) = value.kind else {
+                    return Err(invalid(
+                        path,
+                        value.span,
+                        ":preserve-comment-forms? must be a Boolean",
+                    ));
+                };
+                options.preserve_comment_forms = enabled;
+            }
             Some(":indent-rules") => {
                 let Some(rules) = value.map() else {
                     return Err(invalid(
@@ -274,24 +284,41 @@ fn format_options(path: &Path, source: &str, form: &Form) -> Result<FormatOption
                     let Some(name) = name.symbol() else {
                         return Err(invalid(path, name.span, "indent rule keys must be symbols"));
                     };
-                    let rule = match rule.keyword() {
-                        Some(":block") => IndentRule::Block,
-                        Some(":align") => IndentRule::Align,
-                        _ => {
-                            return Err(invalid(
-                                path,
-                                rule.span,
-                                "indent rules must be :block or :align",
-                            ));
-                        }
-                    };
-                    options.indent_rules.insert(name.into(), rule);
+                    options
+                        .indent_rules
+                        .insert(name.into(), format_indent_rule(path, source, rule)?);
                 }
             }
             _ => return Err(invalid(path, key.span, "unknown :format setting")),
         }
     }
     Ok(options)
+}
+
+fn format_indent_rule(path: &Path, source: &str, rule: &Form) -> Result<IndentRule, String> {
+    match rule.keyword() {
+        Some(":block") => Ok(IndentRule::Block),
+        Some(":align") => Ok(IndentRule::Align),
+        _ => {
+            if let Some([key, count]) = rule.map()
+                && key.keyword() == Some(":body-after")
+            {
+                let raw = &source[count.span.start.offset..count.span.end.offset];
+                return raw.parse().map(IndentRule::BodyAfter).map_err(|_| {
+                    invalid(
+                        path,
+                        count.span,
+                        ":body-after must be a non-negative decimal integer",
+                    )
+                });
+            }
+            Err(invalid(
+                path,
+                rule.span,
+                "indent rules must be :block, :align, or {:body-after N}",
+            ))
+        }
+    }
 }
 
 fn read_map(path: &Path) -> Result<Vec<Form>, String> {

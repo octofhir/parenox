@@ -1,14 +1,25 @@
 //! Core functions supported by the Parenox evaluator.
 use std::io::Write;
 
-use super::Value;
+use super::{Value, equality, lookup, update};
 
 #[derive(Clone, Copy)]
 pub(super) enum Builtin {
-    Add,
+    Arithmetic(IntegerBinary),
+    Less,
+    Equal,
+    NotEqual,
+    Not,
     Inc,
     Str,
     Keyword,
+    Count,
+    First,
+    Get,
+    GetIn,
+    Contains,
+    Assoc,
+    Dissoc,
     Println,
     Prn,
 }
@@ -16,31 +27,65 @@ pub(super) enum Builtin {
 impl Builtin {
     pub(super) fn named(name: &str) -> Option<Self> {
         Some(match name {
-            "+" => Self::Add,
+            "<" => Self::Less,
+            "=" => Self::Equal,
+            "not=" => Self::NotEqual,
+            "not" => Self::Not,
             "inc" => Self::Inc,
             "str" => Self::Str,
             "keyword" => Self::Keyword,
+            "count" => Self::Count,
+            "first" => Self::First,
+            "get" => Self::Get,
+            "get-in" => Self::GetIn,
+            "contains?" => Self::Contains,
+            "assoc" => Self::Assoc,
+            "dissoc" => Self::Dissoc,
             "println" => Self::Println,
             "prn" => Self::Prn,
-            _ => return None,
+            _ => Self::Arithmetic(IntegerBinary::named(name)?),
         })
     }
 
     pub(super) fn check_inline_arity(self, count: usize) -> Result<(), String> {
-        if matches!(self, Self::Inc) && count != 1 {
-            return Err(arity("inc", count));
+        if count != 1 {
+            match self {
+                Self::Inc => return Err(arity("inc", count)),
+                Self::Count => return Err(arity("count", count)),
+                _ => {}
+            }
         }
         Ok(())
     }
 
     pub(super) fn apply(self, args: &[Value], output: &mut dyn Write) -> Result<Value, String> {
         match self {
-            Self::Add => args
-                .iter()
-                .try_fold(0i64, |total, arg| {
-                    total.checked_add(integer(arg)?).ok_or_else(overflow)
-                })
-                .map(Value::Integer),
+            Self::Arithmetic(operation) => operation.apply(args).map(Value::Integer),
+            Self::Less => {
+                if args.is_empty() {
+                    return Err(arity("<", 0));
+                }
+                for pair in args.windows(2) {
+                    if integer(&pair[0])? >= integer(&pair[1])? {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            Self::Equal | Self::NotEqual => {
+                let negated = matches!(self, Self::NotEqual);
+                if args.is_empty() {
+                    return Err(arity(if negated { "not=" } else { "=" }, 0));
+                }
+                let same = args
+                    .windows(2)
+                    .all(|pair| equality::equivalent(&pair[0], &pair[1]));
+                Ok(Value::Bool(same != negated))
+            }
+            Self::Not => match args {
+                [value] => Ok(Value::Bool(!value.truthy())),
+                _ => Err(arity("not", args.len())),
+            },
             Self::Inc => match args {
                 [value] => integer(value)?
                     .checked_add(1)
@@ -66,12 +111,106 @@ impl Builtin {
                 [_, _] => Err("keyword requires a string namespace and name".into()),
                 _ => Err(arity("keyword", args.len())),
             },
+            Self::Count => {
+                let count = match args {
+                    [Value::Nil] => 0,
+                    [Value::String(text)] => text.encode_utf16().count(),
+                    [Value::Vector(values) | Value::List(values)] => values.items().len(),
+                    [Value::Map(entries)] => entries.items().len(),
+                    [_] => {
+                        return Err(
+                            "Parenox count supports nil, strings, vectors, lists and maps".into(),
+                        );
+                    }
+                    _ => return Err(arity("count", args.len())),
+                };
+                Ok(Value::Integer(count as i64))
+            }
+            Self::First => match args {
+                [Value::Nil] => Ok(Value::Nil),
+                [Value::Vector(values) | Value::List(values)] => {
+                    Ok(values.items().first().cloned().unwrap_or(Value::Nil))
+                }
+                [_] => Err("Parenox first supports nil, vectors and lists".into()),
+                _ => Err(arity("first", args.len())),
+            },
+            Self::Get => match args {
+                [collection, key, fallback @ ..] if fallback.len() <= 1 => {
+                    Ok(lookup::get(collection, key)?
+                        .or_else(|| fallback.first())
+                        .cloned()
+                        .unwrap_or(Value::Nil))
+                }
+                _ => Err(arity("get", args.len())),
+            },
+            Self::GetIn => match args {
+                [collection, path, fallback @ ..] if fallback.len() <= 1 => {
+                    Ok(lookup::get_in(collection, path)?
+                        .or_else(|| fallback.first())
+                        .cloned()
+                        .unwrap_or(Value::Nil))
+                }
+                _ => Err(arity("get-in", args.len())),
+            },
+            Self::Contains => match args {
+                [collection, key] => lookup::contains(collection, key).map(Value::Bool),
+                _ => Err(arity("contains?", args.len())),
+            },
+            Self::Assoc => match args {
+                [collection, pairs @ ..] if pairs.len() >= 2 => update::assoc(collection, pairs),
+                _ => Err(arity("assoc", args.len())),
+            },
+            Self::Dissoc => match args {
+                [collection, keys @ ..] => update::dissoc(collection, keys),
+                _ => Err(arity("dissoc", args.len())),
+            },
             Self::Println | Self::Prn => {
                 print_line(output, args, matches!(self, Self::Prn))
-                    .map_err(|error| format!("write eval output: {error}"))?;
+                    .map_err(|error| format!("write Clojure output: {error}"))?;
                 Ok(Value::Nil)
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IntegerBinary {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+impl IntegerBinary {
+    pub(super) fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "+" => Self::Add,
+            "-" => Self::Subtract,
+            "*" => Self::Multiply,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn checked(self, left: i64, right: i64) -> Option<i64> {
+        match self {
+            Self::Add => left.checked_add(right),
+            Self::Subtract => left.checked_sub(right),
+            Self::Multiply => left.checked_mul(right),
+        }
+    }
+
+    fn apply(self, args: &[Value]) -> Result<i64, String> {
+        let (initial, operands) = match self {
+            Self::Add => (0, args),
+            Self::Multiply => (1, args),
+            Self::Subtract => match args {
+                [] => return Err(arity("-", 0)),
+                [value] => return integer(value)?.checked_neg().ok_or_else(overflow),
+                [value, rest @ ..] => (integer(value)?, rest),
+            },
+        };
+        operands.iter().try_fold(initial, |left, right| {
+            self.checked(left, integer(right)?).ok_or_else(overflow)
+        })
     }
 }
 
@@ -83,7 +222,7 @@ fn integer(value: &Value) -> Result<i64, String> {
     }
 }
 
-fn overflow() -> String {
+pub(super) fn overflow() -> String {
     "long overflow".into()
 }
 

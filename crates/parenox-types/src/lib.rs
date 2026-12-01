@@ -247,6 +247,12 @@ pub enum Type {
     Pattern,
     JvmIterator,
     JvmClass,
+    /// A non-nil reference. Constructors prove the runtime class; a method
+    /// descriptor only bounds it by a class or interface.
+    JvmObject {
+        class: Arc<str>,
+        exact: bool,
+    },
     JvmAtom,
     JvmMultiFn,
     RecordFactory {
@@ -516,7 +522,11 @@ impl Type {
     /// Values whose runtime class remains open after nil and truthiness guards.
     pub fn is_opaque_value(&self) -> bool {
         match self {
-            Type::Any | Type::Unknown | Type::SpecValue | Type::SpecTruthy => true,
+            Type::Any
+            | Type::Unknown
+            | Type::SpecValue
+            | Type::SpecTruthy
+            | Type::JvmObject { .. } => true,
             Type::Union(parts) => {
                 parts.contains(&Type::SpecTruthy)
                     && parts.iter().all(|part| match part {
@@ -552,6 +562,7 @@ impl Type {
         match self {
             Type::Nil => Type::Nil,
             Type::Boolean | Type::Bool(false) => Type::Bool(false),
+            Type::JvmObject { exact: false, .. } => self.clone(),
             Type::Union(xs) => Type::union(xs.iter().map(Type::falsey)),
             Type::Any | Type::Unknown | Type::SpecValue => {
                 Type::union([Type::Nil, Type::Bool(false)])
@@ -647,6 +658,7 @@ impl fmt::Display for Type {
             Type::Uuid => write!(f, "UUID"),
             Type::JvmIterator => write!(f, "java.util.Iterator"),
             Type::JvmClass => write!(f, "java.lang.Class"),
+            Type::JvmObject { class, .. } => fmt::Display::fmt(class, f),
             Type::JvmAtom => write!(f, "clojure.lang.Atom"),
             Type::JvmMultiFn => write!(f, "clojure.lang.MultiFn"),
             Type::RecordFactory { fields, input } => write!(

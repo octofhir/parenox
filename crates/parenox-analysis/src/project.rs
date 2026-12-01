@@ -17,7 +17,9 @@ pub use symbols::{SourceSymbol, SourceSymbolKind};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -208,10 +210,11 @@ impl FileCache {
         self.known_var_surface.take();
     }
 
-    fn update(&mut self, source: &str, path: &str, kind: FileKind) -> bool {
-        if self.parsed && self.source.as_ref() == source && self.kind == kind {
-            return false;
-        }
+    fn needs_read(&self, source: &str, kind: FileKind) -> bool {
+        !self.parsed || self.kind != kind || self.source.as_ref() != source
+    }
+
+    fn read(&mut self, source: &str, path: &str, kind: FileKind) {
         self.source = Arc::from(source);
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
@@ -304,7 +307,6 @@ impl FileCache {
                 self.parse_error = Some(error.into());
             }
         }
-        true
     }
 
     fn navigation_source(&self) -> Option<(&Declarations, &[Form])> {
@@ -354,10 +356,65 @@ impl FileCache {
     }
 }
 
+fn read_changed_files(entries: &mut [(Source<'_>, FileCache)], count: usize) -> Vec<bool> {
+    let mut parsed = vec![false; entries.len()];
+    let mut changed = Vec::new();
+    let mut bytes = 0usize;
+    for (index, ((source, cache), parsed)) in entries.iter_mut().zip(&mut parsed).enumerate() {
+        let kind = if index < count {
+            FileKind::Source
+        } else {
+            FileKind::Externs
+        };
+        if cache.needs_read(source.source, kind) {
+            *parsed = true;
+            bytes = bytes.saturating_add(source.source.len());
+            changed.push((*source, cache, kind));
+        }
+    }
+    // Keep small batches (especially editor edits) on the caller's thread.
+    let workers = if changed.len() >= 8 && bytes >= 128 * 1024 {
+        thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min(changed.len())
+    } else {
+        1
+    };
+    if workers == 1 {
+        for (source, cache, kind) in changed {
+            cache.read(source.source, source.path, kind);
+        }
+    } else {
+        // Start larger files first. Each job owns a disjoint mutable cache;
+        // project resolution still consumes the original file order.
+        changed.sort_unstable_by_key(|(source, _, _)| source.source.len());
+        let work = Mutex::new(changed);
+        let read = || loop {
+            let job = work.lock().unwrap().pop();
+            let Some((source, cache, kind)) = job else {
+                break;
+            };
+            cache.read(source.source, source.path, kind);
+        };
+        thread::scope(|scope| {
+            for _ in 1..workers {
+                // If a worker cannot start, the remaining workers take its jobs.
+                if thread::Builder::new().spawn_scoped(scope, read).is_err() {
+                    break;
+                }
+            }
+            read();
+        });
+    }
+    parsed
+}
+
 /// In-memory source snapshots. No checked project code is executed.
 #[derive(Default)]
 pub struct Session {
     check_unannotated: bool,
+    java: Arc<crate::java::JavaAnalysis>,
     project_suppressions: BTreeMap<String, crate::ProjectSuppression>,
     files: BTreeMap<String, FileCache>,
     specs: SpecCache,
@@ -367,6 +424,23 @@ pub struct Session {
 }
 
 impl Session {
+    /// Refresh the ordered local JVM classpath and invalidate cached checks when
+    /// an archive changes. Returns whether the classpath changed. The lazy
+    /// bytecode index also uses the local JDK.
+    /// Changes inside directory entries are not tracked.
+    pub fn set_java_classpath(&mut self, paths: Vec<PathBuf>) -> bool {
+        let Some(java) = self.java.refreshed(paths) else {
+            return false;
+        };
+        self.java = Arc::new(java);
+        self.query_globals = None;
+        for cache in self.files.values_mut() {
+            cache.model = None;
+            cache.interface = None;
+        }
+        true
+    }
+
     /// Replace report filters without invalidating cached analysis.
     pub fn set_project_suppressions(&mut self, rules: BTreeMap<String, crate::ProjectSuppression>) {
         self.project_suppressions = rules;
@@ -530,25 +604,19 @@ impl Session {
         let started = Instant::now();
         self.query_globals = None;
         self.snapshot += 1;
-        let mut entries = Vec::new();
-        let mut reports = Vec::new();
-        let mut paths = BTreeSet::new();
         let count = sources.len();
         let checked_end = count + externs.len();
-        for (index, source) in sources
+        let mut entries: Vec<_> = sources
             .iter()
             .chain(externs)
             .chain(dependencies)
             .copied()
-            .enumerate()
-        {
-            let kind = if index < count {
-                FileKind::Source
-            } else {
-                FileKind::Externs
-            };
-            let mut cache = self.files.remove(source.path).unwrap_or_default();
-            let parsed = cache.update(source.source, source.path, kind);
+            .map(|source| (source, self.files.remove(source.path).unwrap_or_default()))
+            .collect();
+        let parsed = read_changed_files(&mut entries, count);
+        let mut reports = Vec::with_capacity(entries.len());
+        let mut paths = BTreeSet::new();
+        for (index, ((source, cache), parsed)) in entries.iter_mut().zip(parsed).enumerate() {
             // Type queries can depend on externs or other edited files.
             cache.hover_types.take();
             cache.checked_calls.take();
@@ -587,7 +655,6 @@ impl Session {
                     ..Stats::default()
                 },
             });
-            entries.push((source, cache));
         }
         data_readers::check_conflicts(entries[..count].iter().zip(&mut reports).filter_map(
             |((source, cache), report)| {
@@ -718,6 +785,7 @@ impl Session {
             }
         }
         let mut globals = Globals::default();
+        globals.java = Some(self.java.clone());
         for namespace in namespaces.keys() {
             globals.register_namespace(namespace);
         }

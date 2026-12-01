@@ -1,0 +1,1683 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use parenox::{Report, Session};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+struct Classpath(PathBuf);
+
+impl Classpath {
+    fn new(name: &str) -> Self {
+        let directory =
+            std::env::temp_dir().join(format!("parenox-jvm-{name}-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let classpath = Self(directory);
+        // Stand-ins for machines without a local JDK. No test loads these classes.
+        classpath.write("java/lang/Object", None, &[], &[]);
+        classpath.write("java/lang/String", Some("java/lang/Object"), &[], &[]);
+        classpath.write(
+            "java/util/Map",
+            Some("java/lang/Object"),
+            &[],
+            &[(0x0401, "get", "(Ljava/lang/Object;)Ljava/lang/Object;")],
+        );
+        classpath
+    }
+
+    fn write(
+        &self,
+        class: &str,
+        parent: Option<&str>,
+        fields: &[(&str, &str)],
+        methods: &[(u16, &str, &str)],
+    ) {
+        let fields: Vec<_> = fields.iter().map(|&(name, ty)| (1, name, ty)).collect();
+        self.write_members(class, parent, &fields, methods);
+    }
+
+    fn write_members(
+        &self,
+        class: &str,
+        parent: Option<&str>,
+        fields: &[(u16, &str, &str)],
+        methods: &[(u16, &str, &str)],
+    ) {
+        let mut pool = Vec::new();
+        let mut count = 1u16;
+        let mut entry = |tag: u8, value: &[u8]| {
+            pool.push(tag);
+            if tag == 1 {
+                pool.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+            }
+            pool.extend(value);
+            count += 1;
+            count - 1
+        };
+        let mut class_entry = |name: &str| {
+            let name = entry(1, name.as_bytes());
+            entry(7, &name.to_be_bytes())
+        };
+        let name = class_entry(class);
+        let parent = parent.map_or(0, class_entry);
+        let mut definitions = Vec::new();
+        for (fields, members) in [(true, fields), (false, methods)] {
+            definitions.extend(u16::try_from(members.len()).unwrap().to_be_bytes());
+            for &(flags, name, ty) in members {
+                assert_eq!(ty.starts_with('('), !fields);
+                let name = entry(1, name.as_bytes());
+                let ty = entry(1, ty.as_bytes());
+                for value in [flags, name, ty, 0] {
+                    definitions.extend(value.to_be_bytes());
+                }
+            }
+        }
+        let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52];
+        bytes.extend(count.to_be_bytes());
+        bytes.extend(pool);
+        for value in [0x0421, name, parent, 0] {
+            bytes.extend(value.to_be_bytes());
+        }
+        bytes.extend(definitions);
+        bytes.extend(0u16.to_be_bytes());
+        let path = self.0.join(format!("{class}.class"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn session(&self) -> Session {
+        let mut session = Session::default().with_unannotated_bodies(true);
+        session.set_java_classpath(vec![self.0.clone()]);
+        session
+    }
+
+    fn archive(&self, path: &Path, classes: &[&str]) {
+        let mut archive = ZipWriter::new(fs::File::create(path).unwrap());
+        for class in classes {
+            let resource = format!("{class}.class");
+            archive
+                .start_file(
+                    &resource,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .unwrap();
+            archive
+                .write_all(&fs::read(self.0.join(resource)).unwrap())
+                .unwrap();
+        }
+        archive.finish().unwrap();
+    }
+}
+
+impl Drop for Classpath {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str> {
+    report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code == code)
+        .map(|finding| &source[finding.span.start.offset..finding.span.end.offset])
+        .collect()
+}
+
+#[test]
+fn direct_methods_use_inherited_descriptors_and_keep_reflective_dispatch_open() {
+    let classes = Classpath::new("methods");
+    classes.write(
+        "fixtures/Base",
+        Some("java/lang/Object"),
+        &[("year", "I")],
+        &[
+            (0x0401, "plusDays", "(J)Lfixtures/Calendar;"),
+            (0x0401, "getYear", "()I"),
+            (0x0401, "pick", "(I)I"),
+            (0x0401, "pick", "(Ljava/lang/String;)I"),
+            (0x0481, "tags", "([Ljava/lang/String;)V"),
+        ],
+    );
+    classes.write("fixtures/Calendar", Some("fixtures/Base"), &[], &[]);
+    let source = r#"(ns demo (:import [fixtures Calendar]))
+(defn invalid [^Calendar date] (.plusDays date "30"))
+(defn valid {:t/sig '[t/any :-> int?]} [^Calendar date]
+  (. date (getYear)))
+(defn qualified [^Calendar date] (Calendar/.plusDays date false))
+(defn unknown [{:keys [date]}] (.plusDays date "30"))
+(defn overloaded {:t/sig '[t/any :-> t/any]} [^Calendar date] (.pick date false))
+(defn reflected {:t/sig '[t/any :-> t/any]} [^Calendar date] (.getYears date))
+(defn long-dot {:t/sig '[t/any :-> t/any]} [^Calendar date] (. date (getYaer)))
+(defn positioned [^Calendar date] (Calendar/.getYears date))
+(defn field {:t/sig '[t/any :-> t/any]} [^Calendar date] (.year date))
+(defn varargs {:t/sig '[t/any :-> t/any]} [^Calendar date] (.tags date "a" "b"))
+(defn short-circuit {:t/sig '[t/any :-> t/any]} [^Calendar date]
+  (.plusDays date (do (throw (ex-info "stop" {})) "not evaluated")))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["\"30\"", "false"],
+        "{report:#?}"
+    );
+    assert!(
+        findings(source, &report, "PNX2339").is_empty(),
+        "{report:#?}"
+    );
+    let suggestions = report
+        .diagnostics
+        .iter()
+        .flat_map(|finding| {
+            finding.suggestions.iter().map(move |suggestion| {
+                assert_eq!(finding.severity, "warning");
+                assert_eq!(suggestion.applicability, "requires-review");
+                suggestion.replacement.as_str()
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(suggestions, [".getYear", "getYear", "Calendar/.getYear"]);
+    for (line, word) in [(7, "overload"), (12, "varargs")] {
+        assert!(
+            report.diagnostics.iter().any(|finding| {
+                finding.span.start.line == line && finding.message.contains(word)
+            }),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
+fn reads_java_fields_and_respects_the_method_precedence_of_each_form() {
+    let classes = Classpath::new("field-reads");
+    let class = "fixtures/Fields";
+    let parent = "fixtures/ParentFields";
+    classes.write_members(
+        parent,
+        Some("java/lang/Object"),
+        &[(0x0019, "LIMIT", "J"), (1, "inherited", "Z")],
+        &[],
+    );
+    classes.write_members(
+        class,
+        Some(parent),
+        &[
+            (0x0009, "COUNT", "I"),
+            (0x0019, "SAME", "I"),
+            (0x0019, "PARAMS", "I"),
+            (0x0019, "LABEL", "Ljava/lang/String;"),
+            (0x0009, "HOLDER", "Lfixtures/Fields;"),
+            (1, "count", "J"),
+            (1, "next", "Lfixtures/Fields;"),
+            (1, "array", "[I"),
+            (2, "privateField", "I"),
+        ],
+        &[
+            (1, "<init>", "()V"),
+            (1, "count", "()Z"),
+            (1, "array", "(I)Z"),
+            (0x0009, "SAME", "()Z"),
+            (0x0009, "PARAMS", "(I)Z"),
+        ],
+    );
+    let jar = classes.0.join("fields.jar");
+    classes.write("java/lang/Class", Some("java/lang/Object"), &[], &[]);
+    classes.archive(
+        &jar,
+        &[class, parent, "java/lang/Object", "java/lang/Class"],
+    );
+    let mut session = Session::default();
+    session.set_java_classpath(vec![jar]);
+    let valid = r#"(ns demo (:require [clojure.spec.alpha :as s]) (:import [fixtures Fields]))
+(defn a {:t/sig '[:-> int?]} [] Fields/COUNT)
+(defn b {:t/sig '[:-> int?]} [] (Fields/COUNT))
+(defn c {:t/sig '[:-> int?]} [] (. Fields LIMIT))
+(defn d {:t/sig '[:-> int?]} [] (. Fields -SAME))
+(defn e {:t/sig '[:-> int?]} [] Fields/SAME)
+(defn f {:t/sig '[:-> boolean?]} [] (Fields/SAME))
+(defn g {:t/sig '[:-> boolean?]} [] (. Fields SAME))
+(defn h {:t/sig '[:-> boolean?]} [] (. Fields (SAME)))
+(defn i {:t/sig '[:-> int?]} [] (. Fields PARAMS))
+(defn j {:t/sig '[:-> int?]} [] (.-count (Fields.)))
+(defn k {:t/sig '[:-> int?]} [] (. (Fields.) -count))
+(defn l {:t/sig '[:-> boolean?]} [] (.count (Fields.)))
+(defn m {:t/sig '[:-> boolean?]} [] (. (Fields.) (count)))
+(defn n {:t/sig '[:-> boolean?]} [] (.-inherited (Fields.)))
+(defn o {:t/sig '[:-> (s/nilable string?)]} [] Fields/LABEL)
+(defn p {:t/sig '[:-> int?]} [] (if-some [xs (.array (Fields.))] (aset-int xs 0 1) 0))
+(defn q {:t/sig '[:-> int?]} [] ^{:param-tags []} Fields/COUNT)"#;
+    let report = session.check("demo.clj", valid);
+    assert!(
+        report.ok && report.complete && report.diagnostics.is_empty(),
+        "{report:#?}"
+    );
+
+    let invalid = r#"(ns demo (:import [fixtures Fields]))
+(defn a {:t/sig '[:-> int?]} [] (.-privateField (Fields.)))
+(defn b {:t/sig '[:-> int?]} [] (. Fields -count))
+(defn c {:t/sig '[:-> string?]} [] Fields/LABEL)
+(defn d {:t/sig '[:-> int?]} [] (.-count Fields/HOLDER))
+(defn e {:t/sig '[:-> int?]} [] (.-count (.-next (Fields.))))
+(defn f {:t/sig '[:-> boolean?]} [] (Fields/PARAMS))
+(defn g {:t/sig '[:-> boolean?]} [] (. (Fields.) (array)))
+(defn h {:t/sig '[:-> int?]} [] (.-SAME Fields))"#;
+    let report = session.check("demo.clj", invalid);
+    assert_eq!(
+        findings(invalid, &report, "PNX2339"),
+        [".-privateField", "-count", ".-SAME"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(invalid, &report, "PNX2322"),
+        ["Fields/LABEL", "Fields/HOLDER", "(.-next (Fields.))"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(invalid, &report, "PNX2554").len(),
+        2,
+        "{report:#?}"
+    );
+    assert!(report.complete, "{report:#?}");
+}
+
+#[test]
+fn selects_overloads_from_exact_field_and_method_descriptors_in_chains() {
+    let classes = Classpath::new("result-descriptors");
+    let class = "fixtures/Probe";
+    classes.write_members(
+        class,
+        Some("java/lang/Object"),
+        &[
+            (0x0009, "COUNT", "I"),
+            (0x0009, "OBJECT", "Ljava/lang/Object;"),
+            (0x0009, "STRINGS", "[Ljava/lang/String;"),
+            (1, "id", "J"),
+        ],
+        &[
+            (1, "<init>", "()V"),
+            (1, "<init>", "([Ljava/lang/String;)V"),
+            (1, "<init>", "([Ljava/lang/Object;)V"),
+            (1, "idValue", "()I"),
+            (0x0009, "count", "()I"),
+            (0x0009, "large", "()J"),
+            (0x0009, "ints", "()[I"),
+            (0x0009, "chars", "()[C"),
+            (0x0009, "probe", "()Lfixtures/Probe;"),
+            (0x0009, "objects", "()[[Ljava/lang/String;"),
+            (0x0009, "primitive", "(I)I"),
+            (0x0009, "primitive", "(J)Z"),
+            (0x0009, "primitive", "(Z)C"),
+            (0x0009, "primitive", "(Ljava/lang/Boolean;)V"),
+            (0x0009, "array", "([I)I"),
+            (0x0009, "array", "([C)C"),
+            (0x0009, "array", "([Ljava/lang/String;)I"),
+            (0x0009, "array", "([Ljava/lang/Object;)Z"),
+            (0x0009, "array", "([[Ljava/lang/String;)Z"),
+            (0x0009, "reference", "(Lfixtures/Probe;)I"),
+            (0x0009, "reference", "(Ljava/lang/String;)Z"),
+            (0x0009, "reference", "(Ljava/lang/Object;)C"),
+        ],
+    );
+    let archive = classes.0.join("results.jar");
+    classes.archive(&archive, &[class, "java/lang/Object", "java/lang/String"]);
+    let mut session = Session::default();
+    session.set_java_classpath(vec![archive]);
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> int?]} [] (Probe/primitive Probe/COUNT))
+(defn b {:t/sig '[:-> int?]} [] (Probe/primitive (Probe/count)))
+(defn c {:t/sig '[:-> boolean?]} [] (Probe/primitive (Probe/large)))
+(defn d {:t/sig '[:-> boolean?]} [] (Probe/primitive (.-id (Probe.))))
+(defn e {:t/sig '[:-> int?]} [] (Probe/primitive (.idValue (Probe.))))
+(defn f {:t/sig '[:-> int?]} [] (Probe/primitive (.length "abc")))
+(defn g {:t/sig '[:-> char?]} [] (Probe/primitive (.startsWith "abc" "a")))
+(defn h {:t/sig '[:-> int?]} [] (Probe/array (Probe/ints)))
+(defn i {:t/sig '[:-> char?]} [] (Probe/array (Probe/chars)))
+(defn j {:t/sig '[:-> int?]} [] (Probe/array Probe/STRINGS))
+(defn k {:t/sig '[:-> boolean?]} [] (Probe/array (Probe/objects)))
+(defn l {:t/sig '[:-> t/any]} [] (Probe. Probe/STRINGS))
+(defn m {:t/sig '[:-> int?]} [] (Probe/reference (Probe/probe)))
+(defn n {:t/sig '[:-> char?]} [] (Probe/reference Probe/OBJECT))"#;
+    let valid = session.check("demo.clj", source);
+    assert!(
+        valid.ok && valid.complete && valid.diagnostics.is_empty(),
+        "{valid:#?}"
+    );
+
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} []
+  (let [p (identity (Probe.))] (Probe/primitive (.idValue p))))
+(defn b {:t/sig '[boolean? :-> t/any]} [flag]
+  (Probe/primitive (if flag (Probe/count) (Probe/large))))
+(defn c {:t/sig '[:-> int?]} [] (.idValue (Probe/probe)))"#;
+    let incomplete = session.check("demo.clj", source);
+    assert_eq!(
+        findings(source, &incomplete, "PNX9001"),
+        [
+            "(Probe/primitive (.idValue p))",
+            "(Probe/primitive (if flag (Probe/count) (Probe/large)))",
+        ],
+        "{incomplete:#?}"
+    );
+    assert_eq!(
+        findings(source, &incomplete, "PNX2322"),
+        ["(Probe/probe)"],
+        "{incomplete:#?}"
+    );
+
+    let wrappers = r#"(ns demo (:import [fixtures Probe]))
+(defn- helper. [] (Probe/count))
+(defmacro .identity [x] x)
+(defn helper-call {:t/sig '[:-> t/any]} [] (Probe/primitive (demo/helper.)))
+(defn macro-call {:t/sig '[:-> t/any]} [] (Probe/primitive (.identity (Probe/count))))"#;
+    let report = session.check("demo.clj", wrappers);
+    let gaps = findings(wrappers, &report, "PNX9001");
+    assert!(
+        gaps.contains(&"(Probe/primitive (demo/helper.))"),
+        "{report:#?}"
+    );
+    assert!(
+        gaps.contains(&"(Probe/primitive (.identity (Probe/count)))"),
+        "{report:#?}"
+    );
+
+    let mut repeated = String::from(
+        "(ns demo (:import [fixtures Probe]))\n\
+         (defn- pass-through [x] x)\n\
+         (defn repeated {:t/sig '[:-> t/any]} [] (do\n",
+    );
+    for _ in 0..270 {
+        repeated.push_str("(pass-through (Probe/count))\n");
+    }
+    repeated.push_str("))");
+    let report = session.check("demo.clj", &repeated);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn simple_let_aliases_preserve_compiler_descriptors_without_treating_flow_as_hints() {
+    let classes = Classpath::new("descriptor-locals");
+    let class = "fixtures/Probe";
+    classes.write_members(
+        class,
+        Some("java/lang/Object"),
+        &[
+            (0x0009, "COUNT", "I"),
+            (0x0009, "STRINGS", "[Ljava/lang/String;"),
+            (0x0009, "BOXED", "Ljava/lang/Integer;"),
+            (1, "id", "J"),
+        ],
+        &[
+            (1, "<init>", "()V"),
+            (1, "<init>", "([Ljava/lang/String;)V"),
+            (1, "<init>", "([Ljava/lang/Object;)V"),
+            (1, "idValue", "()I"),
+            (0x0009, "value", "()Lfixtures/Probe;"),
+            (0x0009, "count", "()I"),
+            (0x0009, "large", "()J"),
+            (0x0009, "flag", "()Z"),
+            (0x0009, "chars", "()[C"),
+            (0x0009, "nested", "()[[Ljava/lang/String;"),
+            (0x0009, "primitive", "(I)I"),
+            (0x0009, "primitive", "(J)Z"),
+            (0x0009, "primitive", "(Z)C"),
+            (0x0009, "primitive", "(Ljava/lang/Integer;)Z"),
+            (0x0009, "array", "([C)C"),
+            (0x0009, "array", "([Ljava/lang/String;)I"),
+            (0x0009, "array", "([Ljava/lang/Object;)Z"),
+            (0x0009, "array", "([[Ljava/lang/String;)I"),
+            (0x0009, "array", "(Ljava/lang/Object;)C"),
+            (0x0009, "reference", "(Lfixtures/Probe;)I"),
+            (0x0009, "reference", "(Ljava/lang/Object;)Z"),
+        ],
+    );
+    let jar = classes.0.join("locals.jar");
+    classes.archive(&jar, &[class, "java/lang/Object", "java/lang/String"]);
+    let mut session = Session::default();
+    session.set_java_classpath(vec![jar]);
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> int?]} []
+  (let [first Probe/COUNT alias first] (Probe/primitive alias)))
+(defn b {:t/sig '[:-> boolean?]} []
+  (let* [first (Probe/large) alias first] (Probe/primitive alias)))
+(defn c {:t/sig '[:-> char?]} []
+  (let [value (Probe/flag)] (Probe/primitive value)))
+(defn d {:t/sig '[:-> boolean?]} []
+  (let [value Probe/BOXED] (Probe/primitive value)))
+(defn e {:t/sig '[:-> boolean?]} []
+  (let [p (Probe.) value (.-id p)] (Probe/primitive value)))
+(defn f {:t/sig '[:-> char?]} []
+  (let [value (Probe/chars) alias value] (Probe/array alias)))
+(defn g {:t/sig '[:-> int?]} []
+  (let [value Probe/STRINGS alias value] (Probe/array alias)))
+(defn h {:t/sig '[:-> int?]} []
+  (let [value (Probe/nested) alias value] (Probe/array alias)))
+(defn i {:t/sig '[:-> t/any]} []
+  (let [value Probe/STRINGS alias value] (Probe. alias)))
+(defn j {:t/sig '[:-> char?]} []
+  (let [value Probe/STRINGS ^Object boxed value alias boxed] (Probe/array alias)))
+(defn k {:t/sig '[:-> int?]} []
+  (let [value (Probe/value) alias value] (Probe/reference alias)))
+(defn l {:t/sig '[:-> int?]} []
+  (let [value Probe/COUNT alias value value (Probe/large)] (Probe/primitive alias)))
+(defn m {:t/sig '[:-> boolean?]} []
+  (let [value Probe/COUNT alias value value (Probe/large)] (Probe/primitive value)))
+(defn n {:t/sig '[:-> int?]} []
+  (let [value Probe/COUNT] (Probe/primitive ^int value)))
+(defn named-do {:t/sig '[:-> int?]} []
+  (let [value (Probe/value) alias (do value)] (Probe/reference alias)))
+(defn named-if {:t/sig '[boolean? :-> int?]} [flag]
+  (let [value (Probe/value) alias (if flag value nil)] (Probe/reference alias)))"#;
+    let report = session.check("demo.clj", source);
+    assert!(
+        report.ok && report.complete && report.diagnostics.is_empty(),
+        "{report:#?}"
+    );
+
+    let negative = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} []
+  (let [value Probe/COUNT value (identity value)] (Probe/primitive value)))
+(defn b {:t/sig '[:-> t/any]} []
+  (let [[value] [(Probe/count)]] (Probe/primitive value)))
+(defn c {:t/sig '[boolean? :-> t/any]} [again]
+  (loop [value Probe/COUNT] (if again (recur "boxed") (Probe/primitive value))))
+(defn d {:t/sig '[:-> int?]} []
+  (let [value (Probe/value) alias value] (.idValue alias)))
+(defn e {:t/sig '[:-> t/any]} []
+  (let [^long value (Probe/count)] (Probe/primitive value)))
+(defn f {:t/sig '[:-> t/any]} []
+  (let [value Probe/COUNT] (Probe/primitive ^long value)))"#;
+    let report = session.check("demo.clj", negative);
+    assert_eq!(
+        findings(negative, &report, "PNX9001"),
+        [
+            "(Probe/primitive value)",
+            "(Probe/primitive value)",
+            "(Probe/primitive value)",
+            "(Probe/primitive ^long value)",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(findings(negative, &report, "PNX2322"), ["alias"]);
+    assert_eq!(findings(negative, &report, "PNX1001"), ["long"]);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn jvm_let_descriptors_match_pinned_clojure() {
+    let probe = r#"(do
+  (assert (= "1.13.0-alpha11" (clojure-version)))
+  (assert (= Integer/MIN_VALUE
+             (let [x Integer/MIN_VALUE alias x] (Math/abs alias))))
+  (assert (= Integer
+             (let* [x (Integer/numberOfLeadingZeros (int 5)) alias x]
+               (class (Math/abs alias)))))
+  (assert (= "abc"
+             (let [x (.toCharArray "abc") alias x] (String/valueOf alias))))
+  (assert (.startsWith (let [x (.toCharArray "abc") ^Object alias x]
+                         (String/valueOf alias))
+                       "[C@"))
+  (assert (= Long (loop [x Integer/MIN_VALUE] (class (Math/abs x))))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-M", "-e", probe])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn simple_loops_stabilize_jvm_classes_over_all_lexical_recur_edges() {
+    let classes = Classpath::new("loop-descriptors");
+    let class = "fixtures/Probe";
+    classes.write_members(
+        class,
+        Some("java/lang/Object"),
+        &[
+            (9, "COUNT", "I"),
+            (9, "FRACTION", "F"),
+            (9, "BYTE", "B"),
+            (9, "SHORT", "S"),
+            (9, "CHAR", "C"),
+            (9, "FLAG", "Z"),
+            (9, "STRINGS", "[Ljava/lang/String;"),
+        ],
+        &[
+            (9, "named", "()Lfixtures/Probe;"),
+            (9, "pick", "(I)C"),
+            (9, "pick", "(J)I"),
+            (9, "pick", "(F)C"),
+            (9, "pick", "(D)Z"),
+            (9, "pick", "(B)Z"),
+            (9, "pick", "(S)I"),
+            (9, "pick", "(C)C"),
+            (9, "pick", "(Z)Z"),
+            (9, "pick", "([Ljava/lang/String;)I"),
+            (9, "pick", "([Ljava/lang/Object;)Z"),
+            (9, "pick", "(Lfixtures/Probe;)I"),
+            (9, "pick", "(Ljava/lang/Object;)C"),
+            (1, "idValue", "()I"),
+        ],
+    );
+    let jar = classes.0.join("loops.jar");
+    classes.archive(&jar, &[class, "java/lang/Object", "java/lang/String"]);
+    let mut session = Session::default();
+    session.set_java_classpath(vec![jar]);
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> int?]} []
+  (loop [value Probe/COUNT] (Probe/pick value)))
+(defn b {:t/sig '[:-> boolean?]} []
+  (loop* [value Probe/FRACTION again true]
+    (if again (recur value false) (Probe/pick value))))
+(defn c {:t/sig '[:-> boolean?]} []
+  (loop [value Probe/BYTE again true] (if again (recur value false) (Probe/pick value))))
+(defn d {:t/sig '[:-> int?]} []
+  (loop [value Probe/SHORT] (Probe/pick value)))
+(defn e {:t/sig '[:-> char?]} []
+  (loop [value Probe/CHAR] (Probe/pick value)))
+(defn f {:t/sig '[:-> boolean?]} []
+  (loop [value Probe/FLAG again true] (if again (recur value false) (Probe/pick value))))
+(defn g {:t/sig '[:-> int?]} []
+  (loop [value Probe/STRINGS again true] (if again (recur nil false) (Probe/pick value))))
+(defn h {:t/sig '[:-> int?]} []
+  (loop [value (Probe/named) again true] (if again (recur nil false) (Probe/pick value))))
+(defn i {:t/sig '[:-> int?]} []
+  (loop [value Probe/COUNT again true]
+    (if again
+      (let [value (int 5) alias value] (recur alias false))
+      (Probe/pick value))))
+(defn j {:t/sig '[:-> int?]} []
+  (loop [value Probe/COUNT]
+    (if false
+      (loop [value Probe/COUNT] (if false (recur "inner") value))
+      (Probe/pick value))))
+(defn k {:t/sig '[:-> int?]} []
+  (loop [value Probe/COUNT alias value again true]
+    (if again (recur (inc value) alias false) (Probe/pick alias))))
+(defn l {:t/sig '[:-> boolean?]} []
+  (loop [value Probe/FRACTION again true]
+    (if again (recur (dec value) false) (Probe/pick value))))"#;
+    let report = session.check("demo.clj", source);
+    assert!(
+        report.ok && report.complete && report.diagnostics.is_empty(),
+        "{report:#?}"
+    );
+
+    let negative = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} []
+  (loop [value Probe/COUNT] (if false (recur "dead but boxed") (Probe/pick value))))
+(defn b {:t/sig '[:-> t/any]} []
+  (loop [value Probe/COUNT dependent Probe/COUNT]
+    (if false (recur "dead but boxed" value) (Probe/pick dependent))))
+(defn c {:t/sig '[:-> t/any]} []
+  (loop [value Probe/COUNT]
+    (if false (let [value "shadow"] (recur value)) (Probe/pick value))))
+(defn d {:t/sig '[:-> t/any]} []
+  (loop [value Probe/STRINGS] (if false (recur "wrong array") (Probe/pick value))))
+(defn e {:t/sig '[:-> int?]} []
+  (loop [value (Probe/named) again true] (if again (recur nil false) (.idValue value))))
+(defn f {:t/sig '[:-> t/any]} []
+  (loop [value Probe/COUNT alias value]
+    (if false (recur "boxed first" alias) (Probe/pick alias))))"#;
+    let report = session.check("demo.clj", negative);
+    assert_eq!(
+        findings(negative, &report, "PNX9001"),
+        [
+            "(Probe/pick value)",
+            "(Probe/pick dependent)",
+            "(Probe/pick value)",
+            "(Probe/pick value)",
+            "(Probe/pick alias)",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(negative, &report, "PNX2322"),
+        ["value"],
+        "{report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn jvm_loop_descriptors_match_pinned_clojure() {
+    let probe = r#"(do
+  (assert (= "1.13.0-alpha11" (clojure-version)))
+  (assert (= 2147483648
+             (loop [x Integer/MIN_VALUE] (Math/abs x))))
+  (assert (= Double
+             (loop* [x (Float/parseFloat "3") again true]
+               (if again (recur (float 2.0) false) (class (Math/abs x))))))
+  (assert (= -2
+             (loop [x Integer/MIN_VALUE again true]
+               (if again (recur (int -2) false) x))))
+  (assert (= [Byte Short Character Boolean]
+             [(loop [x Byte/MAX_VALUE] (class x))
+              (loop [x Short/MAX_VALUE] (class x))
+              (loop [x Character/MAX_VALUE] (class x))
+              (loop [x (Boolean/parseBoolean "true")] (class x))]))
+  (assert (= Integer
+             (loop [x Integer/MAX_VALUE] (if false (recur "boxed") (class x)))))
+  (assert (= Float
+             (loop [x Float/MAX_VALUE] (if false (recur "boxed") (class x)))))
+  (assert (= Long
+             (loop [x Integer/MIN_VALUE alias x again true]
+               (if again (recur (inc x) alias false) (class (Math/abs alias))))))
+  (assert (= Double
+             (loop [x Float/MAX_VALUE again true]
+               (if again (recur (dec x) false) (class (Math/abs x))))))
+  (assert (= Integer
+             (loop [x Integer/MAX_VALUE alias x]
+               (if false (recur "boxed" alias) (class alias)))))
+  (assert (= :char-array
+             (try (loop [x (.toCharArray "abc") again true]
+                    (if again (recur nil false) (String/valueOf x)))
+                  (catch NullPointerException _ :char-array)))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-M", "-e", probe])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn compound_jvm_classes_keep_written_branch_types_separate_from_runtime_flow() {
+    let classes = Classpath::new("compound-descriptors");
+    let class = "fixtures/Probe";
+    classes.write_members(
+        class,
+        Some("java/lang/Object"),
+        &[
+            (9, "INT", "I"),
+            (9, "LONG", "J"),
+            (9, "BOXED", "Ljava/lang/Integer;"),
+            (9, "CHARS", "[C"),
+            (9, "OBJECT", "Ljava/lang/Object;"),
+        ],
+        &[
+            (9, "number", "()I"),
+            (9, "words", "()Ljava/lang/String;"),
+            (9, "named", "()Lfixtures/Probe;"),
+            (9, "chars", "()[C"),
+            (9, "pick", "(I)I"),
+            (9, "pick", "(J)Z"),
+            (9, "pick", "(Ljava/lang/Integer;)C"),
+            (9, "pick", "([C)I"),
+            (9, "pick", "(Ljava/lang/String;)I"),
+            (9, "pick", "(Lfixtures/Probe;)I"),
+            (9, "pick", "(Ljava/lang/Object;)Z"),
+            (1, "idValue", "()I"),
+        ],
+    );
+    let jar = classes.0.join("compounds.jar");
+    classes.archive(&jar, &[class, "java/lang/Object", "java/lang/String"]);
+    let mut session = Session::default();
+    session.set_java_classpath(vec![jar]);
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> int?]} []
+  (Probe/pick (do (identity :prefix) Probe/INT)))
+(defn b {:t/sig '[boolean? :-> int?]} [flag]
+  (Probe/pick (if flag Probe/INT (Probe/number))))
+(defn c {:t/sig '[boolean? :-> int?]} [flag]
+  (let [value (if flag (Probe/number) (int 5))]
+    (Probe/pick value)))
+(defn d {:t/sig '[:-> int?]} []
+  (Probe/pick (if true Probe/INT (Probe/number))))
+(defn e {:t/sig '[:-> int?]} []
+  (Probe/pick (if false (Probe/number) Probe/INT)))
+(defn f {:t/sig '[boolean? :-> int?]} [flag]
+  (Probe/pick (if flag Probe/CHARS (Probe/chars))))
+(defn g {:t/sig '[boolean? :-> int?]} [flag]
+  (let [value (if flag Probe/CHARS)] (Probe/pick value)))
+(defn h {:t/sig '[:-> int?]} []
+  (Probe/pick (if true nil (Probe/chars))))
+(defn i {:t/sig '[:-> int?]} []
+  (Probe/pick (let [local Probe/INT] local)))
+(defn j {:t/sig '[:-> int?]} []
+  (Probe/pick (let* [local (Probe/number)] (do local))))
+(defn k {:t/sig '[boolean? :-> int?]} [flag]
+  (let [label (Probe/words)]
+    (Probe/pick (if flag label (Probe/words)))))"#;
+    let report = session.check("demo.clj", source);
+    assert!(
+        report.ok && report.complete && report.diagnostics.is_empty(),
+        "{report:#?}"
+    );
+
+    let negative = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} []
+  (Probe/pick (if true Probe/INT Probe/LONG)))
+(defn b {:t/sig '[:-> t/any]} []
+  (Probe/pick (if true Probe/INT Probe/BOXED)))
+(defn c {:t/sig '[:-> t/any]} []
+  (Probe/pick (if true Probe/INT nil)))
+(defn d {:t/sig '[:-> t/any]} []
+  (Probe/pick (if true (Probe/words) Probe/OBJECT)))
+(defn e {:t/sig '[boolean? :-> t/any]} [flag]
+  (Probe/pick (if flag Probe/INT (identity Probe/INT))))
+(defn f {:t/sig '[:-> int?]} []
+  (.idValue (if true nil (Probe/named))))"#;
+    let report = session.check("demo.clj", negative);
+    assert_eq!(
+        findings(negative, &report, "PNX9001"),
+        [
+            "(Probe/pick (if true Probe/INT Probe/LONG))",
+            "(Probe/pick (if true Probe/INT Probe/BOXED))",
+            "(Probe/pick (if true Probe/INT nil))",
+            "(Probe/pick (if true (Probe/words) Probe/OBJECT))",
+            "(Probe/pick (if flag Probe/INT (identity Probe/INT)))",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(negative, &report, "PNX2322"),
+        ["(if true nil (Probe/named))"],
+        "{report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn jvm_compound_descriptors_match_pinned_clojure() {
+    let probe = r#"(do
+  (assert (= "1.13.0-alpha11" (clojure-version)))
+  (assert (= Integer/MIN_VALUE (Math/abs (do (identity :prefix) Integer/MIN_VALUE))))
+  (assert (= Integer/MIN_VALUE (Math/abs (let [n Integer/MIN_VALUE] n))))
+  (assert (= Integer (class (Math/abs (if true Integer/MIN_VALUE (Integer/parseInt "-4"))))))
+  (assert (= "xyz"
+             ((fn [flag] (String. (if flag (.toCharArray "abc") (.toCharArray "xyz"))))
+              false)))
+  (assert (= :char-array
+             (try (String/valueOf (if true nil (.toCharArray "abc")))
+                  (catch NullPointerException _ :char-array))))
+  (doseq [form ['(Math/abs (if true Integer/MIN_VALUE Long/MAX_VALUE))
+                '(Math/abs (if true Integer/MIN_VALUE (Integer/valueOf (int 0))))
+                '(Math/abs (if true Integer/MIN_VALUE nil))]]
+    (let [warnings (java.io.StringWriter.)]
+      (binding [*err* warnings *warn-on-reflection* true] (eval form))
+      (assert (.contains (.toString warnings) "Reflection warning")))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-M", "-e", probe])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn array_reads_use_the_jvm_inliner_class_without_losing_component_flow_facts() {
+    let classes = Classpath::new("jvm-array-read");
+    let class = "fixtures/Probe";
+    classes.write_members(
+        class,
+        Some("java/lang/Object"),
+        &[(9, "NUMBERS", "[I"), (9, "WORDS", "[Ljava/lang/String;")],
+        &[
+            (9, "matrix", "()[[I"),
+            (9, "pick", "(I)I"),
+            (9, "pick", "(J)Z"),
+            (9, "pick", "(C)C"),
+            (9, "pick", "(Ljava/lang/String;)I"),
+            (9, "pick", "([I)C"),
+            (9, "pick", "(Ljava/lang/Object;)Z"),
+        ],
+    );
+    let jar = classes.0.join("arrays.jar");
+    classes.archive(&jar, &[class, "java/lang/Object", "java/lang/String"]);
+    let mut session = Session::default();
+    session.set_java_classpath(vec![jar]);
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]) (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> int?]} [] (Probe/pick (aget (int-array [7]) 0)))
+(defn b {:t/sig '[:-> int?]} [] (Probe/pick (clojure.core/alength (long-array [7]))))
+(defn c {:t/sig '[:-> char?]} [] (Probe/pick (aget (char-array [\a]) 0)))
+(defn d {:t/sig '[:-> int?]} []
+  (let [xs (int-array [7]) n (alength xs)]
+    (Probe/pick n)))
+(defn e {:t/sig '[:-> int?]} []
+  (let [xs Probe/NUMBERS]
+    (if (nil? xs) 0 (Probe/pick (aget xs 0)))))
+(defn f {:t/sig '[:-> boolean?]} []
+  (let [xs Probe/WORDS]
+    (if (nil? xs) false (Probe/pick (aget xs 0)))))
+(defn g {:t/sig '[:-> (s/nilable string?)]} []
+  (let [xs Probe/WORDS]
+    (if (nil? xs) nil (aget xs 0))))
+(defn h {:t/sig '[:-> boolean?]} []
+  (let [xs (Probe/matrix)]
+    (if (nil? xs) false (Probe/pick (aget xs 0)))))
+(defn i {:t/sig '[:-> int?]} []
+  (let [xs (Probe/matrix)]
+    (if (nil? xs) 0
+      (let [row (aget xs 0)]
+        (if (nil? row) 0 (Probe/pick (aget ^ints row 0)))))))"#;
+    let report = session.check("demo.clj", source);
+    assert!(
+        report.ok && report.complete && report.diagnostics.is_empty(),
+        "{report:#?}"
+    );
+
+    let negative = r#"(ns demo (:require [clojure.string :as str]) (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} [] (Probe/pick (aget (identity (int-array [7])) 0)))
+(defn b {:t/sig '[:-> t/any]} [] (Probe/pick (alength (identity (int-array [7])))))
+(defn c {:t/sig '[:-> t/any]} [] (Probe/pick (apply aget [(int-array [7]) 0])))
+(defn d {:t/sig '[:-> int?]} [] (Probe/pick (aget (int-array [7]) 5)))
+(defn e {:t/sig '[:-> int?]} []
+  (let [xs Probe/NUMBERS] (Probe/pick (aget xs 0))))
+(defn f {:t/sig '[:-> string?]} []
+  (let [xs Probe/WORDS]
+    (if (nil? xs) "empty" (str/upper-case (aget xs 0)))))"#;
+    let report = session.check("demo.clj", negative);
+    assert_eq!(
+        findings(negative, &report, "PNX9001"),
+        [
+            "(Probe/pick (aget (identity (int-array [7])) 0))",
+            "(Probe/pick (alength (identity (int-array [7]))))",
+            "(Probe/pick (apply aget [(int-array [7]) 0]))",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(findings(negative, &report, "PNX2801"), ["5"], "{report:#?}");
+    assert_eq!(
+        findings(negative, &report, "PNX2322"),
+        ["xs", "(aget xs 0)"],
+        "{report:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn jvm_array_read_descriptors_match_pinned_clojure() {
+    let probe = r#"(do
+  (assert (= "1.13.0-alpha11" (clojure-version)))
+  (assert (= Integer (class (Math/abs (aget (int-array [-7]) 0)))))
+  (assert (= Integer (class (Math/abs (alength (long-array [7]))))))
+  (assert (= Integer (let [xs (int-array [7])] (class (Math/abs (aget xs 0))))))
+  (let [^char/2 matrix (make-array Character/TYPE 1 1)]
+    (assert (.startsWith (String/valueOf (aget matrix 0)) "[C@"))
+    (assert (= Character (class (aget ^chars (aget matrix 0) 0)))))
+  (doseq [form ['(Math/abs (aget (identity (int-array [7])) 0))
+                '(Math/abs (alength (identity (int-array [7]))))
+                '(Math/abs (apply aget [(int-array [7]) 0]))]]
+    (let [warnings (java.io.StringWriter.)]
+      (binding [*err* warnings *warn-on-reflection* true] (eval form))
+      (assert (.contains (.toString warnings) "Reflection warning")))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-M", "-e", probe])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn overloads_pick_exact_and_more_specific_signatures_without_guessing() {
+    let classes = Classpath::new("overloads");
+    classes.write("fixtures/Parent", Some("java/lang/Object"), &[], &[]);
+    classes.write("fixtures/Child", Some("fixtures/Parent"), &[], &[]);
+    classes.write("fixtures/Other", Some("java/lang/Object"), &[], &[]);
+    classes.write(
+        "fixtures/Probe",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0401, "pick", "(I)Z"),
+            (0x0401, "pick", "(J)I"),
+            (0x0401, "pick", "(Ljava/lang/String;)I"),
+            (0x0401, "pick", "(Ljava/lang/Object;)Z"),
+            (0x0401, "specific", "(Lfixtures/Parent;)Z"),
+            (0x0401, "specific", "(Lfixtures/Child;)I"),
+            (0x0401, "ambiguous", "(Lfixtures/Child;)I"),
+            (0x0401, "ambiguous", "(Lfixtures/Other;)Z"),
+            (0x0401, "cross", "(Lfixtures/Child;Lfixtures/Parent;)I"),
+            (0x0401, "cross", "(Lfixtures/Parent;Lfixtures/Child;)Z"),
+            (0x0401, "bridge", "(Ljava/lang/String;)I"),
+            (0x1041, "bridge", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+            (0x0009, "staticPick", "(J)I"),
+            (0x0009, "staticPick", "(I)Z"),
+        ],
+    );
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[t/any :-> int?]} [^Probe p] (.pick p 1))
+(defn b {:t/sig '[t/any :-> boolean?]} [^Probe p] (Probe/.pick p (int 1)))
+(defn c {:t/sig '[t/any string? :-> int?]} [^Probe p ^String x] (.pick p x))
+(defn d {:t/sig '[t/any :-> int?]} [^Probe p] (.specific p nil))
+(defn e {:t/sig '[:-> boolean?]} [] (Probe/staticPick (int 1)))
+(defn f {:t/sig '[t/any :-> int?]} [^Probe p] (.bridge p "one"))
+(defn g {:t/sig '[t/any :-> t/any]} [^Probe p] (.ambiguous p nil))
+(defn h {:t/sig '[t/any :-> t/any]} [^Probe p] (Probe/.cross p nil nil))
+(defn i {:t/sig '[t/any t/any :-> t/any]} [^Probe p x] (.pick p x))
+(defn wrong {:t/sig '[t/any :-> int?]} [^Probe p] (.pick p (int 1)))"#;
+    let report = classes.session().check("demo.clj", source);
+    let rows = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                finding.severity,
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("PNX1001", "error", ".ambiguous"),
+            ("PNX1001", "error", "Probe/.cross"),
+            ("PNX9001", "warning", "(.pick p x)"),
+            ("PNX2322", "error", "(.pick p (int 1))"),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn varargs_require_one_explicit_array_and_can_compete_with_fixed_overloads() {
+    let classes = Classpath::new("varargs");
+    classes.write(
+        "fixtures/Probe",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0481, "pick", "([I)I"),
+            (0x0481, "pick", "([Ljava/lang/Object;)Z"),
+            (0x0401, "pick", "(Ljava/lang/String;)C"),
+            (0x0481, "nested", "([[I)I"),
+            (0x0481, "nested", "([Ljava/lang/Object;)Z"),
+            (0x0089, "format", "(Ljava/lang/String;[Ljava/lang/Object;)I"),
+            (0x0481, "strings", "([Ljava/lang/String;)I"),
+        ],
+    );
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[t/any :-> int?]} [^Probe p] (.pick p (int-array [1 2])))
+(defn b {:t/sig '[t/any :-> boolean?]} [^Probe p] (.pick p (object-array 0)))
+(defn c {:t/sig '[t/any :-> char?]} [^Probe p] (.pick p "one"))
+(defn covariant {:t/sig '[t/any :-> int?]} [^Probe p] (.nested p nil))
+(defn d {:t/sig '[:-> int?]} [] (Probe/format "one" (object-array [1])))
+(defn empty-but-explicitly-null {:t/sig '[:-> int?]} [] (Probe/format "one" nil))
+(defn spread {:t/sig '[:-> t/any]} [] (Probe/format "%s %s" "a" "b"))
+(defn missing {:t/sig '[:-> t/any]} [] (Probe/format "one"))
+(defn single {:t/sig '[:-> t/any]} [] (Probe/format "%s" "a"))
+(defn wrong-array {:t/sig '[:-> t/any]} [] (Probe/format "%s" (int-array [1])))
+(defn wrong-component {:t/sig '[t/any :-> t/any]} [^Probe p] (.strings p (object-array ["one"])))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2554"),
+        ["Probe/format", "Probe/format"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        [r#""a""#, "(int-array [1])", r#"(object-array ["one"])"#],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 5, "{report:#?}");
+    assert!(report.diagnostics.iter().all(|finding| {
+        finding
+            .help
+            .as_deref()
+            .is_some_and(|help| help.contains("one explicit JVM array"))
+    }));
+}
+
+#[test]
+fn java_constructors_share_overload_rules_but_are_not_inherited() {
+    let classes = Classpath::new("constructors");
+    classes.write(
+        "fixtures/Base",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0001, "<init>", "(III)V")],
+    );
+    classes.write("fixtures/Payload", Some("java/lang/Object"), &[], &[]);
+    classes.write(
+        "fixtures/Unimported",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0001, "<init>", "()V")],
+    );
+    classes.write(
+        "fixtures/Probe",
+        Some("fixtures/Base"),
+        &[],
+        &[
+            (0x0001, "<init>", "(J)V"),
+            (0x0001, "<init>", "(Ljava/lang/String;)V"),
+            (0x0001, "<init>", "(Lfixtures/Payload;)V"),
+            (0x0002, "<init>", "(IZ)V"),
+            (0x1001, "<init>", "(ZZZZ)V"),
+            (0x0081, "<init>", "(Ljava/lang/String;[I)V"),
+            (0x0008, "<clinit>", "()V"),
+        ],
+    );
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn a {:t/sig '[:-> t/any]} [] (Probe. "one"))
+(defn b {:t/sig '[:-> t/any]} [] (new Probe 1))
+(defn c {:t/sig '[:-> t/any]} [] (fixtures.Probe/new "one" (int-array [1 2])))
+(defn qualified {:t/sig '[:-> t/any]} [] (^[] fixtures.Unimported/new))
+(defn chosen {:t/sig '[:-> t/any]} [] (^[String] Probe/new nil))
+(defn synthetic {:t/sig '[:-> t/any]} [] (Probe. true false true false))
+(defn ambiguous {:t/sig '[:-> t/any]} [] (Probe. nil))
+(defn spread {:t/sig '[:-> t/any]} [] (new Probe "one" 2))
+(defn inherited {:t/sig '[:-> t/any]} [] (new Probe 1 2 3))
+(defn private-ctor {:t/sig '[:-> t/any]} [] (^[int boolean] Probe/new 1 true))
+(defn tagged-synthetic {:t/sig '[:-> t/any]} [] (^[boolean boolean boolean boolean] Probe/new true false true false))
+(defn after-throw {:t/sig '[:-> t/any]} [] (new Probe (throw (ex-info "stop" {})) 1 2))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX1001"),
+        [
+            "Probe.",
+            "[int boolean]",
+            "[boolean boolean boolean boolean]"
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX2554"),
+        ["Probe"],
+        "{report:#?}"
+    );
+    assert_eq!(findings(source, &report, "PNX2322"), ["2"], "{report:#?}");
+    assert_eq!(report.diagnostics.len(), 5, "{report:#?}");
+}
+
+#[test]
+fn parameter_tags_select_one_signature_before_checking_call_arguments() {
+    let classes = Classpath::new("parameter-tags");
+    classes.write("fixtures/Payload", Some("java/lang/Object"), &[], &[]);
+    classes.write(
+        "fixtures/Probe",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0401, "pick", "(Ljava/lang/String;)I"),
+            (0x0401, "pick", "(Lfixtures/Payload;)Z"),
+            (0x0401, "route", "(Ljava/lang/String;J)I"),
+            (0x0401, "route", "(Ljava/lang/String;Ljava/lang/String;)Z"),
+            (0x0009, "staticPick", "(J)Z"),
+            (0x0009, "staticPick", "(Ljava/lang/String;)I"),
+            (0x0009, "array", "([I)I"),
+            (0x0009, "array", "([Ljava/lang/Object;)Z"),
+            (0x1041, "bridge", "(Ljava/lang/Object;)I"),
+        ],
+    );
+    let source = r#"(ns demo (:import [fixtures Probe]))
+(defn picked {:t/sig '[t/any :-> int?]} [^Probe p] (^[String] Probe/.pick p nil))
+(defn wildcard {:t/sig '[t/any :-> int?]} [^Probe p] (^{:param-tags [_ long]} Probe/.route p nil 1))
+(defn textual {:t/sig '[:-> int?]} [] (^["java.lang.String"] Probe/staticPick nil))
+(defn array {:t/sig '[:-> int?]} [] (^[int/1] Probe/array (int-array [1])))
+(defn descriptor {:t/sig '[:-> int?]} [] (^["[I"] Probe/array (int-array [1])))
+(defn mismatch {:t/sig '[:-> t/any]} [] (^[long] Probe/staticPick "one"))
+(defn wrong-arity {:t/sig '[:-> t/any]} [] (^[long] Probe/staticPick))
+(defn still-ambiguous {:t/sig '[:-> t/any]} [] (^[_] Probe/staticPick 1))
+(defn no-match {:t/sig '[:-> t/any]} [] (^[Object] Probe/staticPick "one"))
+(defn bad-metadata {:t/sig '[:-> t/any]} [] (^{:param-tags :wrong} Probe/staticPick 1))
+(defn bad-tag {:t/sig '[:-> t/any]} [] (^[1] Probe/staticPick 1))
+(defn bridge {:t/sig '[t/any :-> t/any]} [^Probe p] (^[Object] Probe/.bridge p nil))
+(defn unqualified {:t/sig '[t/any :-> t/any]} [^Probe p] (^[String] .pick p nil))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        [r#""one""#],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX2554"),
+        ["Probe/staticPick"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX1001"),
+        ["[_]", "[Object]", ":wrong", "1", "[Object]", ".pick"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 8, "{report:#?}");
+}
+
+#[test]
+fn tagged_jvm_values_work_as_callbacks_and_local_functions() {
+    let classes = Classpath::new("jvm-callbacks");
+    classes.write(
+        "java/lang/String",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0001, "<init>", "(Ljava/lang/String;)V"),
+            (0x0001, "length", "()I"),
+        ],
+    );
+    classes.write(
+        "fixtures/Probe",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0009, "parse", "(Ljava/lang/String;)I"),
+            (0x0009, "parse", "(J)Z"),
+            (0x0089, "pack", "(Ljava/lang/String;[Ljava/lang/Object;)I"),
+            (0x0001, "size", "()I"),
+        ],
+    );
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]) (:import [fixtures Probe]))
+(defn parse-all {:t/sig '[:-> (s/coll-of int? :kind vector?)]} []
+  (mapv ^[String] Probe/parse ["1" "2"]))
+(defn lengths {:t/sig '[:-> (s/coll-of int? :kind vector?)]} []
+  (mapv ^[] String/.length ["a" "bc"]))
+(defn make-string {:t/sig '[:-> string?]} []
+  (let [make ^{:param-tags [String]} String/new] (make "hi")))
+(defn long-overload {:t/sig '[:-> boolean?]} []
+  (let [parse ^[long] Probe/parse] (parse 1)))
+(defn pack {:t/sig '[:-> int?]} []
+  (let [pack-args ^[String objects] Probe/pack] (pack-args "x" (object-array 0))))
+(defn bad-argument {:t/sig '[:-> t/any]} []
+  (let [parse ^[String] Probe/parse] (parse 42)))
+(defn nil-receiver {:t/sig '[:-> t/any]} []
+  (let [length ^[] String/.length] (length nil)))
+(defn arity {:t/sig '[:-> t/any]} []
+  (let [make ^[String] String/new] (make)))
+(defn ambiguous {:t/sig '[:-> t/any]} [] (let [f ^[_] Probe/parse] f))
+(defn untagged {:t/sig '[:-> t/any]} [] Probe/parse)
+(defn nominal-receiver {:t/sig '[:-> t/any]} [] ^[] Probe/.size)"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["42", "nil"],
+        "{report:#?}"
+    );
+    assert_eq!(findings(source, &report, "PNX2554").len(), 1, "{report:#?}");
+    assert_eq!(findings(source, &report, "PNX1001"), ["[_]"], "{report:#?}");
+    assert_eq!(
+        findings(source, &report, "PNX9001"),
+        ["Probe/parse", "Probe/.size"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 6, "{report:#?}");
+    assert!(report.diagnostics.iter().any(|finding| {
+        finding.code == "PNX2322"
+            && finding
+                .contract
+                .as_ref()
+                .is_some_and(|origin| origin.name == "fixtures.Probe/parse")
+    }));
+}
+
+#[test]
+fn java_results_feed_chains_without_erasing_nil_or_compiler_dispatch() {
+    let classes = Classpath::new("jvm-chains");
+    classes.write(
+        "fixtures/Named",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0001, "<init>", "(Ljava/lang/String;)V"),
+            (0x0001, "getName", "()Ljava/lang/String;"),
+            (0x0001, "getParent", "()Lfixtures/Named;"),
+            (0x0001, "select", "(J)I"),
+            (0x0001, "select", "(Ljava/lang/String;)Z"),
+        ],
+    );
+    classes.write(
+        "fixtures/Child",
+        Some("fixtures/Named"),
+        &[],
+        &[(0x0001, "<init>", "()V")],
+    );
+    classes.write(
+        "fixtures/Other",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0001, "<init>", "()V")],
+    );
+    classes.write(
+        "fixtures/Factory",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0009, "open", "()Lfixtures/Child;"),
+            (0x0009, "flag", "()Ljava/io/Serializable;"),
+            (0x0009, "count", "(Lfixtures/Named;)I"),
+            (0x0009, "pick", "(Lfixtures/Named;)Z"),
+            (0x0009, "pick", "(Lfixtures/Child;)I"),
+        ],
+    );
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s])
+  (:import [fixtures Named Child Other Factory]))
+(defn direct {:t/sig '[:-> (s/nilable string?)]} [] (.getName (Named. "a")))
+(defn inherited {:t/sig '[:-> int?]} []
+  (let [entry (Child.) alias entry] (.select alias 1)))
+(defn guarded {:t/sig '[:-> (s/nilable string?)]} []
+  (when-some [parent (.getParent (Child.))] (.getName parent)))
+(defn guarded-string {:t/sig '[:-> (s/nilable number?)]} []
+  (when-some [name (.getName (Child.))] (.length name)))
+(defn subtype {:t/sig '[:-> int?]} [] (Factory/count (Child.)))
+(defn nested-overload {:t/sig '[:-> int?]} [] (Factory/pick (Factory/open)))
+(defn erased-overload {:t/sig '[:-> t/any]} [] (Factory/pick (identity (Child.))))
+(defn reflected-result {:t/sig '[:-> t/any]} []
+  (Factory/pick (.getParent (identity (Child.)))))
+(defn nullable {:t/sig '[:-> t/any]} [] (.getName (Factory/open)))
+(defn misspelled {:t/sig '[:-> t/any]} [] (.getNmae (Child.)))
+(defn upper-bound {:t/sig '[:-> t/any]} []
+  (when-some [entry (Factory/open)] (.getNmae entry)))
+(defn wrong-class {:t/sig '[:-> t/any]} [] (Factory/count (Other.)))
+(defn not-always-true {:t/sig '[:-> #{true}]} [] (boolean (Factory/flag)))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX9001"),
+        [
+            "(Factory/pick (identity (Child.)))",
+            "(Factory/pick (.getParent (identity (Child.))))",
+            ".getNmae",
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX2339"),
+        [".getNmae"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["(Factory/open)", "(Other.)", "(boolean (Factory/flag))"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 7, "{report:#?}");
+    assert!(report.diagnostics.iter().any(|finding| {
+        finding.code == "PNX2339"
+            && finding
+                .suggestions
+                .iter()
+                .any(|edit| edit.replacement == ".getName")
+    }));
+}
+
+#[test]
+fn java_map_get_preserves_nil_evidence_and_respects_the_nil_guard() {
+    let classes = Classpath::new("map");
+    classes.write(
+        "fixtures/Counter",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "get", "(Ljava/lang/Object;)I")],
+    );
+    let source = r#"(ns demo (:import [java.util Map] [fixtures Counter]))
+(defn unchecked-lookup [^Map headers]
+  (.length ^String (.get headers "request-id")))
+(defn guarded {:t/sig '[t/any :-> t/any]} [^Map headers]
+  (when-some [value (.get headers "request-id")] (.length ^String value)))
+(defn literal {:t/sig '[:-> number?]} []
+  (.length ^String (.get ^Map {"id" "a"} "id")))
+(defn another-get {:t/sig '[t/any :-> t/any]} [value]
+  (.get value "request-id"))
+(defn not-a-map {:t/sig '[t/any :-> int?]} [^Counter c] (.get c "count"))"#;
+    let report = classes.session().check("demo.clj", source);
+    let [nil] = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code == "PNX2322")
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| panic!("{report:#?}"));
+    let nil: &parenox::Diagnostic = nil;
+    assert_eq!(nil.span.start.line, 3);
+    assert!(nil.actual.as_deref().is_some_and(|ty| ty.contains("Nil")));
+    assert!(
+        nil.notes
+            .iter()
+            .any(|note| note.contains("Map.get may return nil"))
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|finding| matches!(finding.span.start.line, 7 | 10)),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn cli_reads_the_explicit_classpath_and_blames_the_java_argument() {
+    let classes = Classpath::new("cli");
+    classes.write(
+        "fixtures/Day",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "plusDays", "(J)Lfixtures/Day;")],
+    );
+    let src = classes.0.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(
+        src.join("days.clj"),
+        r#"(ns days (:import [fixtures Day]))
+(defn advance [^Day date] (.plusDays date "tomorrow"))"#,
+    )
+    .unwrap();
+    fs::write(
+        classes.0.join("classpath.txt"),
+        std::env::join_paths([&src, &classes.0])
+            .unwrap()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&classes.0)
+        .args([
+            "check",
+            "--classpath",
+            "classpath.txt",
+            "--check-unannotated",
+            "--allow-incomplete",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["code"] == "PNX2322"
+                    && finding["contract"]["name"] == "fixtures.Day/.plusDays"
+            }),
+        "{report}"
+    );
+}
+
+#[test]
+fn missing_classpath_metadata_stays_incomplete_and_new_classpath_invalidates_reused_checks() {
+    let classes = Classpath::new("classpath");
+    let other = Classpath::new("alternate");
+    classes.write(
+        "fixtures/Counter",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "advance", "(J)I")],
+    );
+    other.write(
+        "fixtures/Counter",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "advance", "(Ljava/lang/String;)I")],
+    );
+    let source = r#"(ns demo (:import [fixtures Counter]))
+(defn version {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c "one"))"#;
+    let unresolved = Session::default().check("demo.clj", source);
+    assert!(
+        unresolved
+            .diagnostics
+            .iter()
+            .all(|finding| finding.severity == "warning")
+    );
+    assert!(!unresolved.complete);
+
+    let mut session = classes.session();
+    let first = session.check("demo.clj", source);
+    assert_eq!(findings(source, &first, "PNX2322"), ["\"one\""]);
+    let warm = session.check("demo.clj", source);
+    assert_eq!(warm.stats.reused_functions, 1);
+    session.set_java_classpath(vec![other.0.clone()]);
+    let refreshed = session.check("demo.clj", source);
+    assert!(refreshed.ok && refreshed.complete, "{refreshed:#?}");
+    assert_eq!(refreshed.stats.reused_parses, 1);
+    assert_eq!(refreshed.stats.checked_functions, 1);
+}
+
+#[test]
+fn session_refreshes_replaced_and_missing_archives_without_reparsing_sources() {
+    let classes = Classpath::new("replaced-jar");
+    let class = "fixtures/Counter";
+    let entries = [class, "java/lang/Object"];
+    let jar = classes.0.join("dependency.jar");
+    let replacement = classes.0.join("replacement.jar");
+    let paths = vec![jar.clone()];
+    let source = r#"(ns demo (:import [fixtures Counter]))
+(defn version {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))"#;
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(J)I")],
+    );
+    classes.archive(&jar, &entries);
+
+    let mut session = Session::default();
+    assert!(session.set_java_classpath(paths.clone()));
+    let first = session.check("demo.clj", source);
+    assert!(first.complete, "{first:#?}");
+    assert_eq!(findings(source, &first, "PNX2322"), ["true"]);
+
+    assert!(!session.set_java_classpath(paths.clone()));
+    let warm = session.check("demo.clj", source);
+    assert_eq!(warm.stats.reused_functions, 1);
+    assert_eq!(warm.stats.checked_functions, 0);
+
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Z)I")],
+    );
+    classes.archive(&replacement, &entries);
+    let original = fs::metadata(&jar).unwrap();
+    assert_eq!(original.len(), fs::metadata(&replacement).unwrap().len());
+    #[cfg(unix)]
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(original.modified().unwrap())
+        .unwrap();
+    fs::rename(&replacement, &jar).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        original.modified().unwrap(),
+        fs::metadata(&jar).unwrap().modified().unwrap()
+    );
+    assert!(session.set_java_classpath(paths.clone()));
+    let replaced = session.check("demo.clj", source);
+    assert!(replaced.ok && replaced.complete, "{replaced:#?}");
+    assert_eq!(replaced.stats.reused_parses, 1);
+    assert_eq!(replaced.stats.checked_functions, 1);
+
+    fs::remove_file(&jar).unwrap();
+    assert!(session.set_java_classpath(paths.clone()));
+    let missing = session.check("demo.clj", source);
+    assert!(!missing.complete, "{missing:#?}");
+    assert_eq!(missing.stats.checked_functions, 1);
+    assert!(!session.set_java_classpath(paths.clone()));
+    let still_missing = session.check("demo.clj", source);
+    assert_eq!(still_missing.stats.reused_functions, 1);
+
+    classes.archive(&jar, &entries);
+    assert!(session.set_java_classpath(paths));
+    let restored = session.check("demo.clj", source);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+    assert_eq!(restored.stats.reused_parses, 1);
+    assert_eq!(restored.stats.checked_functions, 1);
+}
+
+#[test]
+fn session_resolves_shadowed_classes_in_classpath_order() {
+    let classes = Classpath::new("ordered-jars");
+    let class = "fixtures/Counter";
+    let entries = [class, "java/lang/Object"];
+    let first_jar = classes.0.join("first.jar");
+    let second_jar = classes.0.join("second.jar");
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(J)I")],
+    );
+    classes.archive(&first_jar, &entries);
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Ljava/lang/String;)I")],
+    );
+    classes.archive(&second_jar, &entries);
+    let source = r#"(ns demo (:import [fixtures Counter]))
+(defn version {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c "one"))"#;
+
+    let mut session = Session::default();
+    session.set_java_classpath(vec![first_jar.clone(), second_jar.clone()]);
+    let first = session.check("demo.clj", source);
+    assert_eq!(findings(source, &first, "PNX2322"), ["\"one\""]);
+    session.set_java_classpath(vec![second_jar, first_jar]);
+    let reordered = session.check("demo.clj", source);
+    assert!(reordered.ok && reordered.complete, "{reordered:#?}");
+    assert_eq!(reordered.stats.checked_functions, 1);
+}
+
+#[test]
+fn jvm_metadata_remains_available_across_a_large_session() {
+    let classes = Classpath::new("index-capacity");
+    let mut source = String::from("(ns index-capacity)\n");
+    for index in 0..300 {
+        classes.write(
+            &format!("fixtures/Indexed{index}"),
+            Some("java/lang/Object"),
+            &[],
+            &[
+                (0x0001, "<init>", "()V"),
+                (0x0001, "read", "(J)I"),
+                (0x0009, "parse", "(J)I"),
+            ],
+        );
+        writeln!(
+            source,
+            "(defn probe-{index} {{:t/sig '[:-> t/any]}} [] \
+             [(.read (new fixtures.Indexed{index}) 1) (fixtures.Indexed{index}/parse 1)])"
+        )
+        .unwrap();
+    }
+
+    let mut session = classes.session();
+    let cold = session.check("index_capacity.clj", &source);
+    assert!(
+        cold.ok && cold.complete && cold.diagnostics.is_empty(),
+        "{:?}",
+        &cold.diagnostics[..cold.diagnostics.len().min(5)]
+    );
+    assert_eq!(cold.stats.checked_functions, 300);
+    let warm = session.check("index_capacity.clj", &source);
+    assert!(warm.complete && warm.diagnostics.is_empty());
+    assert_eq!(warm.stats.reused_functions, 300);
+
+    // A different file cannot reuse the previous function results. Check both
+    // the first and the last class, including argument validation.
+    let revisit = r#"(ns revisit)
+(defn invalid-first {:t/sig '[:-> t/any]} [] (.read (new fixtures.Indexed0) "first"))
+(defn invalid-last {:t/sig '[:-> t/any]} [] (fixtures.Indexed299/parse "last"))"#;
+    let checked = session.check("revisit.clj", revisit);
+    assert_eq!(checked.stats.checked_functions, 2);
+    assert_eq!(
+        findings(revisit, &checked, "PNX2322"),
+        ["\"first\"", "\"last\""]
+    );
+    assert_eq!(checked.diagnostics.len(), 2, "{checked:#?}");
+}
+
+#[test]
+fn unavailable_classes_do_not_exhaust_the_jvm_index() {
+    let classes = Classpath::new("index-misses");
+    classes.write(
+        "fixtures/Readable",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0001, "read", "(J)I")],
+    );
+    let mut missing = String::from("(ns missing-classes)\n");
+    for index in 0..270 {
+        // A malformed local class is an unavailable lookup without a scan
+        // through all installed JDK archives.
+        fs::write(classes.0.join(format!("fixtures/Missing{index}.class")), []).unwrap();
+        writeln!(
+            missing,
+            "(defn check-{index} {{:t/sig '[t/any :-> t/any]}} [^fixtures.Missing{index} value] \
+             (.read value 1))"
+        )
+        .unwrap();
+    }
+    let mut session = classes.session();
+    let unresolved = session.check("missing_classes.clj", &missing);
+    assert!(!unresolved.complete);
+    assert!(
+        unresolved
+            .diagnostics
+            .iter()
+            .all(|finding| finding.severity == "warning")
+    );
+    assert_eq!(findings(&missing, &unresolved, "PNX9001").len(), 270);
+
+    let source = r#"(ns available)
+(defn read-value {:t/sig '[t/any :-> int?]} [^fixtures.Readable value] (.read value 1))"#;
+    let available = session.check("available.clj", source);
+    assert!(available.ok && available.complete, "{available:#?}");
+    assert!(available.diagnostics.is_empty(), "{available:#?}");
+}
+
+#[test]
+fn missing_members_are_errors_only_for_proven_receivers_with_metadata() {
+    let classes = Classpath::new("absence");
+    classes.write(
+        "java/lang/String",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "substring", "(I)Ljava/lang/String;")],
+    );
+    classes.write("fixtures/Incomplete", Some("missing/Parent"), &[], &[]);
+    let source = r#"(ns demo (:import [fixtures Incomplete]))
+(defn exact {:t/sig '[:-> t/any]} [] (.subtring "hello" 1))
+(defn reflective {:t/sig '[t/any :-> t/any]} [^String value] (.subtring value 1))
+(defn incomplete {:t/sig '[t/any :-> t/any]} [^Incomplete value] (.subtring value 1))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2339"),
+        [".subtring"],
+        "{report:#?}"
+    );
+    let rows = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.span.start.line,
+                finding.severity,
+                finding
+                    .suggestions
+                    .first()
+                    .map(|edit| edit.replacement.as_str()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            (2, "error", Some(".substring")),
+            (3, "warning", Some(".substring")),
+            (4, "warning", None),
+        ],
+        "{report:#?}"
+    );
+}

@@ -261,6 +261,25 @@ struct Value {
     literal_container: Option<LiteralContainer>,
     pattern_captures: Option<PatternCaptures>,
     rejection: Option<CallRejection>,
+    jvm_result: Option<Arc<JvmResult>>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct JvmResult {
+    // Field/class descriptor or full method descriptor from the class file.
+    descriptor: Arc<str>,
+    // Runtime type flow can carry a Value through calls and bindings; the
+    // compiler descriptor only belongs to the direct source expression.
+    offset: usize,
+}
+
+impl JvmResult {
+    fn new(descriptor: Arc<str>, span: Span) -> Arc<Self> {
+        Arc::new(Self {
+            descriptor,
+            offset: span.start.offset,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -288,6 +307,7 @@ impl Value {
             literal_container: None,
             pattern_captures: None,
             rejection: None,
+            jvm_result: None,
         }
     }
 
@@ -639,6 +659,7 @@ struct Checker<'a> {
     spec_inputs: BTreeMap<String, SpecInput>,
     active_helpers: Vec<String>,
     thread_depth: usize,
+    discarded_result: Option<usize>,
     path_reachable: bool,
     specializations: BTreeMap<(String, Vec<Value>, bool), calls::Specialization>,
     recur_target: Option<RecurTarget>,
@@ -673,6 +694,7 @@ impl<'a> Checker<'a> {
             spec_inputs: BTreeMap::new(),
             active_helpers: Vec::new(),
             thread_depth: 0,
+            discarded_result: None,
             path_reachable: true,
             specializations: BTreeMap::new(),
             recur_target: None,
@@ -912,6 +934,42 @@ impl Checker<'_> {
         value
     }
 
+    fn take_discarded_result(&mut self, span: Span) -> bool {
+        if self.discarded_result == Some(span.start.offset) {
+            self.discarded_result = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn body_discarding_result(&mut self, body: &[Form], env: &Env) -> Value {
+        // Only terminal let and cond-> forms consume this context.
+        let Some((last, prefix)) = body.split_last() else {
+            return self.body(body, env, true);
+        };
+        if !matches!(
+            &last.kind,
+            Kind::List(items) if items.first().is_some_and(|head|
+                head.symbol() == Some("let*")
+                    || matches!(
+                        self.standard_core_name(head, env).as_deref(),
+                        Some("clojure.core/let" | "clojure.core/cond->")
+                    )
+            )
+        ) {
+            return self.body(body, env, true);
+        }
+        let reachable = self.body_prefix_returns(prefix, env, true);
+        let previous = self.discarded_result.replace(last.span.start.offset);
+        let mut result = self.infer_path(last, env, reachable, true);
+        self.discarded_result = previous;
+        if result.stops_evaluation() {
+            result.narrow(Type::Never);
+        }
+        result
+    }
+
     fn body_prefix_returns(&mut self, prefix: &[Form], env: &Env, reachable: bool) -> bool {
         let mut reachable = reachable && env.reachable();
         for form in prefix {
@@ -1061,7 +1119,11 @@ impl Checker<'_> {
                         )
                         .unwrap_or(value);
                 }
-                let mut value = self.infer_position(target, env, tail);
+                let mut value = if let Some((name, tags)) = bare.symbol().zip(form.metadata(":param-tags")) {
+                    self.symbol_value(name, bare.span, env, Some(tags))
+                } else {
+                    self.infer_position(target, env, tail)
+                };
                 value.literal_container = None;
                 value
             }
@@ -1070,7 +1132,7 @@ impl Checker<'_> {
                 "Tagged literal #{} has no declared reader semantics; its reader function was not executed",
                 tag.symbol().unwrap())),
             Kind::Keyword(k) => Value::new(Type::Key(self.model.key(k))),
-            Kind::Symbol(name) | Kind::AnonymousArgument(name) => self.symbol_value(name, form.span, env),
+            Kind::Symbol(name) | Kind::AnonymousArgument(name) => self.symbol_value(name, form.span, env, None),
             Kind::Vector(xs) => {
                 let prove_origin = xs.len() <= MAX_TUPLE_ITEMS
                     && !xs.iter().any(has_evaluated_metadata);
@@ -1100,7 +1162,7 @@ impl Checker<'_> {
     }
 
     // Keep symbol resolution's temporaries out of the recursive expression frame.
-    fn symbol_value(&mut self, name: &str, span: Span, env: &Env) -> Value {
+    fn symbol_value(&mut self, name: &str, span: Span, env: &Env, tags: Option<&Form>) -> Value {
         self.observe_completion(span, env);
         if let Some(value) = env.get(name) {
             if self.path_reachable
@@ -1247,7 +1309,7 @@ impl Checker<'_> {
                 return Value::new(Type::Unknown);
             }
             if self.model.known_java_member(name, self.globals) {
-                return self.unchecked_form(span, "JVM member values are not checked");
+                return self.jvm_member_value(name, span, tags);
             }
             let external = self.model.has_unavailable_value_scope(name, self.globals);
             self.error(

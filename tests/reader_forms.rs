@@ -335,7 +335,6 @@ fn references_report_type_coverage_without_a_reader_error() {
     assert_eq!(
         findings,
         [
-            ("PNX9001", "warning", "(atom 42)"),
             ("PNX9001", "warning", "@state"),
             ("PNX9001", "warning", "#'read-state"),
             ("PNX1001", "error", "#'nil"),

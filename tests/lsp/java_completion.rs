@@ -1,5 +1,112 @@
+use super::java_definition::{class_file, java_lsp, write_archive};
 use super::*;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+#[test]
+fn watched_jar_replacement_refreshes_java_diagnostics_without_editing_source() {
+    let fixture = Fixture::new("java archive watcher");
+    let root = fixture.0.canonicalize().unwrap();
+    let source_path = root.join("src/demo.clj");
+    let source = "(ns demo (:import [fixture.jvm Widget]))\n\
+                  (defn check-visit {:t/sig '[:-> t/any]} [] (Widget/visit true))\n";
+    fs::write(&source_path, source).unwrap();
+    fs::create_dir(root.join("lib")).unwrap();
+    let archive_name = "lib/widget.jar";
+    let archive = root.join(archive_name);
+    let replacement = root.join("replacement.jar");
+    let classpath = root.join("classpath.txt");
+    fs::write(
+        &classpath,
+        std::env::join_paths([Path::new("src"), Path::new(archive_name)])
+            .unwrap()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    let write_jar = |path: &Path, descriptor| {
+        write_archive(
+            path,
+            [
+                (
+                    "fixture/jvm/Widget.class",
+                    widget_class_with_visit("fixture/jvm/Widget", "count", true, descriptor),
+                ),
+                (
+                    "java/lang/Object.class",
+                    class_file("java/lang/Object", true),
+                ),
+            ],
+        );
+    };
+    write_jar(&archive, "(I)V");
+    let mut child = java_lsp(&root, &root.join("no-jdk"), Some(&classpath));
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "rootUri":uri(&root),"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}}
+        }}),
+    );
+    assert_eq!(read_message(&mut output).unwrap()["id"], 1);
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+    );
+    let register = read_message(&mut output).unwrap();
+    assert_eq!(register["method"], "client/registerCapability");
+    let watchers = register["params"]["registrations"][0]["registerOptions"]["watchers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        watchers
+            .iter()
+            .filter_map(|watcher| watcher["globPattern"].as_str())
+            .filter(|pattern| pattern.ends_with(".jar"))
+            .collect::<Vec<_>>(),
+        [archive_name],
+    );
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":register["id"],"result":null}),
+    );
+    let document = uri(&source_path);
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":document,"version":1,"languageId":"clojure","text":source}
+        }}),
+    );
+    let broken = read_message(&mut output).unwrap();
+    assert_eq!(broken["method"], "textDocument/publishDiagnostics");
+    assert_eq!(broken["params"]["uri"], document);
+    assert_eq!(broken["params"]["diagnostics"][0]["code"], "PNX2322");
+
+    write_jar(&replacement, "(Z)V");
+    fs::rename(replacement, &archive).unwrap();
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{
+            "changes":[{"uri":uri(&archive),"type":2}]
+        }}),
+    );
+    send_message(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+    );
+    let fixed = read_message(&mut output).unwrap();
+    assert_eq!(
+        fixed["method"], "textDocument/publishDiagnostics",
+        "{fixed}"
+    );
+    assert_eq!(fixed["params"]["uri"], document);
+    assert_eq!(fixed["params"]["version"], 1);
+    assert_eq!(fixed["params"]["diagnostics"], json!([]));
+    assert_eq!(read_message(&mut output).unwrap()["id"], 2);
+    send_message(&mut input, &json!({"jsonrpc":"2.0","method":"exit"}));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(fs::read_to_string(source_path).unwrap(), source);
+}
 
 #[test]
 fn completes_static_java_members_from_jars_and_class_directories() {
@@ -238,6 +345,10 @@ fn completes_java_import_tokens_in_saved_and_unfinished_source() {
 }
 
 fn widget_class(name: &str, field: &str, public: bool) -> Vec<u8> {
+    widget_class_with_visit(name, field, public, "(I)V")
+}
+
+fn widget_class_with_visit(name: &str, field: &str, public: bool, descriptor: &str) -> Vec<u8> {
     // The native methods keep this small class file independent of javac.
     let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
     let strings = [
@@ -248,7 +359,7 @@ fn widget_class(name: &str, field: &str, public: bool) -> Vec<u8> {
         "I",
         "visit",
         "()V",
-        "(I)V",
+        descriptor,
         "instanceCall",
         "secret",
     ];

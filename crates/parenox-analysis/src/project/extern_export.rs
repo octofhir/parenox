@@ -116,7 +116,7 @@ fn encode_and_verify<'a>(entries: &'a [Entry<'a>]) -> Result<String, (&'a Entry<
     let edn = edn.finish().map_err(|reason| (last, reason.to_string()))?;
 
     let mut snapshot = FileCache::default();
-    snapshot.update(&edn, SNAPSHOT_PATH, FileKind::Externs);
+    snapshot.read(&edn, SNAPSHOT_PATH, FileKind::Externs);
     let locate = |diagnostic: &Diagnostic| {
         let position = diagnostic.span.start.offset;
         let index = offsets

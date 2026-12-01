@@ -4,6 +4,127 @@ use std::collections::{BTreeMap, BTreeSet};
 const EXTERNS: &str = include_str!("../examples/clinic/externs.edn");
 
 #[test]
+fn untyped_calls_track_private_and_ambiguous_definitions_after_edits() {
+    let app = Source {
+        path: "app.clj",
+        source: "(ns app (:require [library :as lib]))\n(defn run [] (lib/run))",
+    };
+    let mut session = Session::default();
+    for (definition, expected) in [
+        ("(do (defn run [x] (identity x)))", Some("PNX2554")),
+        ("(def run 0) (defn run [x] (identity x))", None),
+        ("(defn- run [x] (identity x))", Some("PNX2304")),
+        ("(defn run [] (identity nil))", None),
+        ("(do (defn run [x] (identity x)))", Some("PNX2554")),
+    ] {
+        let provider = format!("(ns library)\n{definition}");
+        let sources = [
+            app,
+            Source {
+                path: "library.clj",
+                source: &provider,
+            },
+        ];
+        let warm = session.check_project(&sources, None);
+        let cold = Session::default().check_project(&sources, None);
+        let errors = |report: &ProjectReport| {
+            report.files[0]
+                .diagnostics
+                .iter()
+                .filter(|finding| finding.severity == "error")
+                .map(|finding| {
+                    let span = finding.span;
+                    (
+                        finding.code.clone(),
+                        &app.source[span.start.offset..span.end.offset],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(errors(&warm), errors(&cold), "{warm:#?}");
+        assert_eq!(
+            errors(&warm),
+            expected.map(|code| (code.to_owned(), "lib/run")).as_slice(),
+            "{warm:#?}"
+        );
+    }
+}
+
+#[test]
+fn large_snapshots_keep_reader_modes_report_order_and_reuse() {
+    let client = Source {
+        path: "client.clj",
+        source: "(ns client (:require [platform :as p]))
+                 (defn run {:t/sig '[:-> string?]} [] (p/result))",
+    };
+    let platform = Source {
+        path: "platform.cljc",
+        source: r#"(ns platform)
+                     #?(:clj (defn result {:t/sig '[:-> string?]} [] (foreign/result))
+                        :cljs (defn result {:t/sig '[:-> int?]} [] 0))"#,
+    };
+    let externs = Source {
+        path: "contracts.edn",
+        source: "{foreign/result [[:-> string?]]}",
+    };
+    let broken = Source {
+        path: "broken.clj",
+        source: "(ns broken) (",
+    };
+    let padding = "x".repeat(17 * 1024);
+    let fillers: Vec<_> = (0..8)
+        .map(|index| {
+            (
+                format!("filler{index}.clj"),
+                format!("(ns filler{index})\n;{padding}"),
+            )
+        })
+        .collect();
+    let mut sources = vec![client, broken, platform];
+    sources.extend(fillers.iter().map(|(path, source)| Source { path, source }));
+
+    let mut session = Session::default();
+    let report = session.check_project(&sources, Some(externs));
+    assert_eq!(
+        report
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        sources
+            .iter()
+            .chain([&externs])
+            .map(|source| source.path)
+            .collect::<Vec<_>>()
+    );
+    let [error] = report.files[1].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert!(error.message.contains("Unclosed"), "{error:?}");
+    assert!(
+        report
+            .files
+            .iter()
+            .enumerate()
+            .all(|(index, file)| index == 1 || file.ok),
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.parsed_files, sources.len() + 1);
+    assert_eq!(report.stats.checked_functions, 2);
+
+    let edited = Source {
+        source: "(ns broken)",
+        ..broken
+    };
+    sources[1] = edited;
+    let report = session.check_project(&sources, Some(externs));
+    assert!(report.ok && report.complete, "{report:#?}");
+    assert_eq!(report.stats.parsed_files, 1);
+    assert_eq!(report.stats.reused_parses, sources.len());
+    assert_eq!(report.stats.reused_functions, 2);
+}
+
+#[test]
 fn transitive_requires_recheck_unchanged_alias_only_spec_declarations() {
     let app = Source {
         path: "app.clj",
