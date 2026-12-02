@@ -154,6 +154,20 @@ Direct calls to these functions check arity before evaluating
 their arguments. Calls through a function value evaluate arguments
 first, then check arity.
 
+## Sequence endpoints
+
+`last` returns the last item, or `nil` for an empty sequence.
+`butlast` returns `nil` for zero or one item. Otherwise it returns a
+chunked sequence of all but the last item, not a vector. Lists,
+vectors, maps, map entries, queues and `nil` are supported. When
+reading a map, both functions use its ordered `MapEntry` sequence.
+
+Both calls exhaust a lazy input before returning, including any
+final empty thunk. Discarding the last item in `butlast` does not
+skip its effects. Repeated traversal reuses memoized results.
+For an unknown-length input, `butlast` can materialize up to 262144
+result items; `last` does not buffer the sequence.
+
 ## Deferred sequences
 
 `lazy-seq` compiles its body as a closure without running it. The

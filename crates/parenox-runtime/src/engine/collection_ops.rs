@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use super::update::assoc_map_entry;
-use super::value::{Map, Value};
+use super::value::{Collection, Map, Value};
 
 pub(super) fn map_entry_at(map: &Map, index: usize) -> Result<Value, String> {
     map.items().get(index).map_or(Ok(Value::Nil), map_entry)
@@ -18,6 +18,51 @@ pub(super) fn map_seq(map: &Map, skip: usize) -> Result<Value, String> {
         .map(map_entry)
         .collect::<Result<Vec<_>, _>>()?;
     Value::list(items).ok_or_else(nesting_limit)
+}
+
+pub(super) fn last(value: &Value) -> Result<Value, String> {
+    if let Value::Map(map) = value {
+        return map.items().last().map_or(Ok(Value::Nil), map_entry);
+    }
+    Ok(tail_items(value, "last")?
+        .last()
+        .cloned()
+        .unwrap_or(Value::Nil))
+}
+
+pub(super) fn butlast(value: &Value) -> Result<Value, String> {
+    let prefix = if let Value::Map(map) = value {
+        let entries = map.items();
+        entries[..entries.len().saturating_sub(1)]
+            .iter()
+            .map(map_entry)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let items = tail_items(value, "butlast")?;
+        items[..items.len().saturating_sub(1)].to_vec()
+    };
+    butlast_items(prefix)
+}
+
+pub(super) fn butlast_items(prefix: Vec<Value>) -> Result<Value, String> {
+    if prefix.is_empty() {
+        return Ok(Value::Nil);
+    }
+    // Clojure takes seq of the vector it accumulated, retaining chunking.
+    Collection::sequence(prefix, true)
+        .map(Value::List)
+        .ok_or_else(nesting_limit)
+}
+
+fn tail_items<'a>(value: &'a Value, name: &str) -> Result<&'a [Value], String> {
+    match value {
+        Value::Nil => Ok(&[]),
+        Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => Ok(items.items()),
+        Value::Queue(queue) => Ok(queue.items()),
+        _ => Err(format!(
+            "Parenox {name} supports nil, lists, vectors, map entries, maps and queues"
+        )),
+    }
 }
 
 fn map_entry((key, value): &(Value, Value)) -> Result<Value, String> {

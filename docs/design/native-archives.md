@@ -139,8 +139,8 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
 Native Parenox resolves the same Maven coordinate and compiles past
-`deep-merge`. It stops in `mapply` at
-`medley/core.cljc:297:43: Unsupported function or macro: butlast`
+`mapply`. It stops in `collate-by` at
+`medley/core.cljc:320:30: Unable to resolve symbol: identity`
 and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 

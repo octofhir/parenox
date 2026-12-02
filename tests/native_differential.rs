@@ -1542,3 +1542,92 @@ fn cons_invalid_types_fail_at_the_same_demand_boundary_as_jvm() {
         assert!(own_error.contains(native_error), "{own_error}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn last_and_butlast_match_pinned_jvm_demand_and_chunking() {
+    let project = Project::pinned("sequence-ends");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-sequence-ends.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    let mut expected = concat!(
+        "[:empty [nil nil] [nil nil] [nil nil] [nil nil] [nil nil]]\n",
+        "[:one [nil nil] [7 nil] [:only nil] [nil nil]]\n",
+        "[:nil-last [nil (1)] [nil (1)] [nil (1)]]\n",
+        "[:map :b false true ([:a nil] [nil :found]) :a :found true]\n",
+        "[:entry [1 (:k)]]\n[:indirect [3 (1 2)]]\n",
+        ":map-created\n[:mapped 0]\n[:mapped 1]\n[:mapped nil]\n",
+        "[:mapped-last nil]\n[:mapped-memo (0 1) nil (0 1)]\n",
+        ":streams-created\n:start-last\n[:terminal :last]\n[:stream-last :final :final]\n",
+        ":start-butlast\n[:terminal :butlast]\n[:stream-butlast (nil) (nil)]\n",
+    )
+    .to_owned();
+    for label in [":list", ":mapped", ":stream"] {
+        writeln!(
+            expected,
+            "[:chunk-created {label}]\n[:chunk-step {label} 0]\n[:chunk-step {label} 31]\n\
+             [:chunk-first {label} 0]\n[:chunk-step {label} 32]\n[:chunk-count {label} 34]"
+        )
+        .unwrap();
+    }
+    assert_eq!(jvm.stdout, expected.as_bytes());
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn last_and_butlast_report_errors_after_argument_effects() {
+    let project = Project::pinned("sequence-ends-errors");
+    for (form, expected_output, jvm_error, native_error) in [
+        (
+            "(last)",
+            ":before\n",
+            "Wrong number of args (0)",
+            "Wrong number of args (0)",
+        ),
+        (
+            "(butlast (do (prn :left) '(1)) (do (prn :right) nil))",
+            ":before\n:left\n:right\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "((fn [op] (op (do (prn :left) nil) (do (prn :right) nil))) last)",
+            ":before\n:left\n:right\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "(last (do (prn :scalar) 42))",
+            ":before\n:scalar\n",
+            "Don't know how to create ISeq",
+            "Parenox last supports",
+        ),
+        (
+            "((fn [op] (op (do (prn :scalar) 42))) butlast)",
+            ":before\n:scalar\n",
+            "Don't know how to create ISeq",
+            "Parenox butlast supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_stderr = String::from_utf8_lossy(&jvm.stderr);
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(jvm_stderr.contains(jvm_error), "{form}: {jvm_stderr}");
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}

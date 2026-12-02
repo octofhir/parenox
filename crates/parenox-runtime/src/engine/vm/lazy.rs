@@ -3,7 +3,10 @@ use std::mem;
 use std::sync::Arc;
 
 use super::{Builtin, CallSite, CodeFrame, Deadline, RunError, Span, Value, apply::LazyCall, pop};
-use crate::engine::lazy::{LazyMapId, LazyMaps};
+use crate::engine::{
+    collection_ops::butlast_items,
+    lazy::{LazyMapId, LazyMaps},
+};
 
 pub(super) enum Access {
     Item(usize),
@@ -11,6 +14,11 @@ pub(super) enum Access {
     Count,
     Empty,
     Rest,
+    Last(Value),
+    ButLast {
+        prefix: Vec<Value>,
+        last: Option<Value>,
+    },
     Apply(LazyCall),
 }
 
@@ -25,6 +33,11 @@ impl Access {
             Builtin::Count => Self::Count,
             Builtin::IsEmpty => Self::Empty,
             Builtin::Rest => Self::Rest,
+            Builtin::Last => Self::Last(Value::Nil),
+            Builtin::ButLast => Self::ButLast {
+                prefix: Vec::new(),
+                last: None,
+            },
             _ => unreachable!("builtin consumes a lazy map"),
         }
     }
@@ -33,7 +46,7 @@ impl Access {
         match self {
             Self::Item(skip) | Self::Seq(skip) => (id.offset() + skip + 1).min(len),
             Self::Empty | Self::Rest => (id.offset() + 1).min(len),
-            Self::Count => len,
+            Self::Count | Self::Last(_) | Self::ButLast { .. } => len,
             Self::Apply(call) => id.offset() + call.forced_tail,
         }
     }
@@ -133,6 +146,12 @@ impl Demand {
             Access::Empty => Value::Bool(id.offset() == len),
             Access::Rest if id.offset() + 1 < len => Value::LazyMap(id.advance(1)),
             Access::Rest => super::stream::empty_list(),
+            Access::Last(_) if id.offset() < len => maps
+                .value(id.advance(len - id.offset() - 1))
+                .expect("last item of realized map")
+                .clone(),
+            Access::Last(_) => Value::Nil,
+            Access::ButLast { .. } => self.butlast::<TIMED>(maps, deadline)?,
             Access::Apply(call) => {
                 return call
                     .prepare::<TIMED>(id, self.base, maps, &self.site(), deadline)
@@ -140,6 +159,41 @@ impl Demand {
             }
         };
         Ok(Completion::Value(value))
+    }
+
+    fn butlast<const TIMED: bool>(
+        &self,
+        maps: &LazyMaps,
+        deadline: Deadline,
+    ) -> Result<Value, RunError> {
+        let [prefix, tail] = maps.realized_tail(self.id);
+        // An apply-rest view may have a strict prefix as well as a mapped
+        // suffix. Drop only the final value across both slices.
+        let slices = if let Some((_, rest)) = tail.split_last() {
+            [prefix, rest]
+        } else if let Some((_, rest)) = prefix.split_last() {
+            [rest, &[]]
+        } else {
+            return Ok(Value::Nil);
+        };
+        if TIMED {
+            deadline.check()?;
+        }
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(slices[0].len() + slices[1].len())
+            .map_err(|error| self.error(format!("Cannot stage butlast result: {error}")))?;
+        for slice in slices {
+            if TIMED {
+                for chunk in slice.chunks(usize::from(super::INSTRUCTIONS_PER_POLL)) {
+                    deadline.check()?;
+                    items.extend_from_slice(chunk);
+                }
+            } else {
+                items.extend_from_slice(slice);
+            }
+        }
+        butlast_items(items).map_err(|error| self.error(error))
     }
 
     pub(super) fn resume<const TIMED: bool>(

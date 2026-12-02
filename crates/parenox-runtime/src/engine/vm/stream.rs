@@ -1,6 +1,6 @@
 //! Demand for lazy sequences of unknown length. Thunk returns and concat
 //! operands normalize in the same continuation, never on the Rust call stack.
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use super::{CallSite, Deadline, Engine, RunError, Span, Value, lazy::Access, pop};
 use crate::engine::{
@@ -8,6 +8,10 @@ use crate::engine::{
     concat::Concat,
     lazy::{LazyMapId, LazySeqId, LazySeqState},
 };
+
+// A productive cycle need not allocate any new cells while it is traversed.
+// Bound materialized output separately from the sequence arena itself.
+const BUTLAST_LIMIT: usize = 256 * 1024;
 
 pub(super) enum Step {
     Continue,
@@ -186,7 +190,7 @@ impl Demand {
                         }
                     }
                 } else {
-                    return Ok(self.access(ready, engine));
+                    return self.access(ready, engine);
                 }
             }
         };
@@ -194,16 +198,25 @@ impl Demand {
         Ok(Step::Continue)
     }
 
-    fn access(&mut self, ready: Value, engine: &Engine) -> Step {
+    fn access(&mut self, ready: Value, engine: &Engine) -> Result<Step, RunError> {
+        let path = &self.path;
+        let span = self.span;
+        let error = |message| {
+            RunError::new(super::Phase::Execution, message).at_file(path.to_string(), Some(span))
+        };
         if matches!(ready, Value::Nil) {
-            return Step::Done(match self.access {
+            return Ok(Step::Done(match &mut self.access {
                 Access::Rest => empty_list(),
                 Access::Count => Value::Integer(self.counted as i64),
                 Access::Empty => Value::Bool(true),
+                Access::Last(last) => mem::replace(last, Value::Nil),
+                Access::ButLast { prefix, .. } => {
+                    collection_ops::butlast_items(mem::take(prefix)).map_err(error)?
+                }
                 _ => Value::Nil,
-            });
+            }));
         }
-        match &mut self.access {
+        Ok(match &mut self.access {
             Access::Seq(0) => Step::Done(ready),
             Access::Item(0) => Step::Done(split(&ready, engine).0),
             Access::Rest => {
@@ -217,10 +230,39 @@ impl Demand {
             Access::Empty => Step::Done(Value::Bool(false)),
             Access::Count => {
                 if let Value::List(items) = &ready {
-                    return Step::Done(Value::Integer((self.counted + items.items().len()) as i64));
+                    return Ok(Step::Done(Value::Integer(
+                        (self.counted + items.items().len()) as i64,
+                    )));
                 }
                 self.counted += 1;
                 self.cursor = Some(Cursor::Source(split(&ready, engine).1));
+                Step::Continue
+            }
+            Access::Last(last) => {
+                if let Value::List(items) = &ready {
+                    return Ok(Step::Done(
+                        items.items().last().expect("nonempty ready list").clone(),
+                    ));
+                }
+                let (head, tail) = split(&ready, engine);
+                *last = head;
+                self.cursor = Some(Cursor::Source(tail));
+                Step::Continue
+            }
+            Access::ButLast { prefix, last } => {
+                let (head, tail) = split(&ready, engine);
+                if let Some(previous) = last.replace(head) {
+                    if prefix.len() == BUTLAST_LIMIT {
+                        return Err(error(format!(
+                            "Parenox butlast item limit ({BUTLAST_LIMIT}) exceeded"
+                        )));
+                    }
+                    prefix
+                        .try_reserve(1)
+                        .map_err(|cause| error(format!("Cannot stage butlast result: {cause}")))?;
+                    prefix.push(previous);
+                }
+                self.cursor = Some(Cursor::Source(tail));
                 Step::Continue
             }
             Access::Seq(skip) | Access::Item(skip) => {
@@ -229,7 +271,7 @@ impl Demand {
                 Step::Continue
             }
             Access::Apply(_) => unreachable!("unknown lazy apply is unsupported"),
-        }
+        })
     }
 }
 

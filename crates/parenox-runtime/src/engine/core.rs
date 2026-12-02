@@ -27,6 +27,8 @@ pub(super) enum Builtin {
     Second,
     Seq,
     Rest,
+    Last,
+    ButLast,
     Cons,
     LazySeq,
     Concat,
@@ -90,6 +92,8 @@ impl Builtin {
             "second" => Self::Second,
             "seq" => Self::Seq,
             "rest" => Self::Rest,
+            "last" => Self::Last,
+            "butlast" => Self::ButLast,
             "cons" => Self::Cons,
             "concat" => Self::Concat,
             "next" => Self::Next,
@@ -153,6 +157,8 @@ impl Builtin {
                 | Self::Second
                 | Self::Seq
                 | Self::Rest
+                | Self::Last
+                | Self::ButLast
                 | Self::Next
                 | Self::Nnext
                 | Self::IsEmpty
@@ -385,6 +391,14 @@ impl Builtin {
                     Ok(suffix)
                 }
             }
+            Self::Last => match args {
+                [value] => collection_ops::last(value),
+                _ => Err(arity("last", args.len())),
+            },
+            Self::ButLast => match args {
+                [value] => collection_ops::butlast(value),
+                _ => Err(arity("butlast", args.len())),
+            },
             Self::IsEmpty => {
                 let empty = match args {
                     [Value::Nil] => true,
