@@ -1,5 +1,5 @@
 use super::{
-    FormatOptions, FormatSnapshot, Language, SequenceIndent, SyntaxKind, SyntaxNode,
+    FormatOptions, FormatSnapshot, IndentContext, Language, SequenceIndent, SyntaxKind, SyntaxNode,
     is_top_level_comment, matching_close, reader, selection_survived_recovery,
 };
 use std::ops::Range;
@@ -65,7 +65,7 @@ fn indent(
         start,
         end,
     }
-    .inside(&syntax, source.language == Language::Edn)?;
+    .inside(&syntax, IndentContext::for_language(source.language))?;
 
     // Whitespace between a lone CR and a lone LF is their only separator.
     // Never delete it, or insert indentation into an existing CRLF.
@@ -128,16 +128,18 @@ struct Location<'a> {
 }
 
 impl Location<'_> {
-    fn inside(&self, node: &SyntaxNode, data: bool) -> Option<usize> {
+    fn inside(&self, node: &SyntaxNode, context: IndentContext) -> Option<usize> {
         use SyntaxKind::*;
 
         if node.kind() == Discard
-            || self.options.preserve_comment_forms && !data && is_top_level_comment(node)
+            || self.options.preserve_comment_forms
+                && context == IndentContext::Code
+                && is_top_level_comment(node)
         {
             return None;
         }
 
-        let data = data || matches!(node.kind(), Quote | SyntaxQuote);
+        let context = context.in_prefix(node.kind());
         let opener = node.first_child_or_token().map(|e| e.kind());
         if node.kind() != Root && opener.and_then(matching_close).is_none() {
             // Whitespace that belongs to a reader prefix is not a gap between
@@ -146,11 +148,12 @@ impl Location<'_> {
                 usize::from(child.text_range().start()) < self.start
                     && usize::from(child.text_range().end()) > self.start
             })?;
-            return self.inside(&child, data);
+            return self.inside(&child, context);
         }
 
         let opening_column = self.position(usize::from(node.text_range().start())).1;
-        let call = !data && matches!(opener, Some(OpenParen | OpenAnonymousFunction));
+        let call = context == IndentContext::Code
+            && matches!(opener, Some(OpenParen | OpenAnonymousFunction));
         let mut indent = SequenceIndent::new(self.options, opening_column, call);
         for element in node.children_with_tokens() {
             let range = element.text_range();
@@ -168,7 +171,7 @@ impl Location<'_> {
             // new blank line at EOF. That line still belongs to the collection.
             if end > self.start || kind == Error && end == self.start {
                 if kind != Whitespace {
-                    return self.inside(element.as_node()?, data);
+                    return self.inside(element.as_node()?, context);
                 }
                 if end > self.end {
                     return Some(indent.current);

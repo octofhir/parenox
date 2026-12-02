@@ -111,7 +111,7 @@ fn format_layout(
         column: 0,
         selection,
     };
-    layout.node(&syntax, source.language == Language::Edn);
+    layout.node(&syntax, IndentContext::for_language(source.language));
     if layout.selection.is_none()
         && options.insert_final_newline
         && !layout.out.is_empty()
@@ -208,6 +208,37 @@ fn is_top_level_comment(node: &SyntaxNode) -> bool {
             })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndentContext {
+    Code,
+    Quoted,
+    SyntaxQuote(usize),
+}
+
+impl IndentContext {
+    fn for_language(language: Language) -> Self {
+        match language {
+            Language::Clojure => Self::Code,
+            Language::Edn => Self::Quoted,
+        }
+    }
+
+    fn in_prefix(self, kind: SyntaxKind) -> Self {
+        use SyntaxKind::{Quote, SyntaxQuote, Unquote, UnquoteSplicing};
+
+        match (self, kind) {
+            // Within a syntax quote, plain quote is part of the template and
+            // does not stop an unquote from reaching that template.
+            (Self::Quoted, _) | (Self::Code, Quote) => Self::Quoted,
+            (Self::Code, SyntaxQuote) => Self::SyntaxQuote(1),
+            (Self::SyntaxQuote(depth), SyntaxQuote) => Self::SyntaxQuote(depth + 1),
+            (Self::SyntaxQuote(1), Unquote | UnquoteSplicing) => Self::Code,
+            (Self::SyntaxQuote(depth), Unquote | UnquoteSplicing) => Self::SyntaxQuote(depth - 1),
+            _ => self,
+        }
+    }
+}
+
 struct Layout<'a> {
     source: &'a str,
     options: &'a FormatOptions,
@@ -218,25 +249,27 @@ struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
-    fn node(&mut self, node: &SyntaxNode, data: bool) {
+    fn node(&mut self, node: &SyntaxNode, context: IndentContext) {
         match node.kind() {
-            SyntaxKind::Root => self.sequence(node, false, data),
+            SyntaxKind::Root => self.sequence(node, false, context),
             SyntaxKind::List
-                if self.options.preserve_comment_forms && !data && is_top_level_comment(node) =>
+                if self.options.preserve_comment_forms
+                    && context == IndentContext::Code
+                    && is_top_level_comment(node) =>
             {
                 self.verbatim(node);
             }
-            SyntaxKind::List | SyntaxKind::AnonymousFunction => self.sequence(node, true, data),
+            SyntaxKind::List | SyntaxKind::AnonymousFunction => self.sequence(node, true, context),
             SyntaxKind::Vector | SyntaxKind::Map | SyntaxKind::Set => {
-                self.sequence(node, false, data)
+                self.sequence(node, false, context)
             }
             SyntaxKind::Discard | SyntaxKind::Error => self.verbatim(node),
             kind => {
                 // A prefix can require adjacency to its operand. Keep its own
                 // tokens intact and only format collections inside the node.
-                let data = data || matches!(kind, SyntaxKind::Quote | SyntaxKind::SyntaxQuote);
+                let context = context.in_prefix(kind);
                 for element in node.children_with_tokens() {
-                    self.element(element, data);
+                    self.element(element, context);
                 }
             }
         }
@@ -247,17 +280,21 @@ impl<'a> Layout<'a> {
         self.push(&self.source[usize::from(range.start())..usize::from(range.end())]);
     }
 
-    fn element(&mut self, element: SyntaxElement, data: bool) {
+    fn element(&mut self, element: SyntaxElement, context: IndentContext) {
         match element {
-            SyntaxElement::Node(node) => self.node(&node, data),
+            SyntaxElement::Node(node) => self.node(&node, context),
             SyntaxElement::Token(token) => self.push(token.text()),
         }
     }
 
-    fn sequence(&mut self, node: &SyntaxNode, call: bool, data: bool) {
+    fn sequence(&mut self, node: &SyntaxNode, call: bool, context: IndentContext) {
         use SyntaxKind::*;
 
-        let mut indent = SequenceIndent::new(self.options, self.column, call && !data);
+        let mut indent = SequenceIndent::new(
+            self.options,
+            self.column,
+            call && context == IndentContext::Code,
+        );
         let mut previous = None;
         let mut whitespace = None;
         for element in node.children_with_tokens() {
@@ -274,7 +311,7 @@ impl<'a> Layout<'a> {
                 usize::from(element.text_range().start()),
             );
             indent.observe(kind, self.text(&element), || (self.line, self.column));
-            self.element(element, data);
+            self.element(element, context);
             previous = Some(kind);
         }
         self.gap_at(

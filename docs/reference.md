@@ -231,7 +231,10 @@ indentation rules to adjust only the current line's leading spaces and tabs.
 It can indent an unfinished collection with missing closing delimiters at
 the end of the buffer, or an intact form separated from a reader error.
 It leaves ambiguous input alone, including
-unterminated strings and the contents of reader discards.
+unterminated strings and the contents of reader discards. Within syntax
+quotes, `~` and `~@` restore code indentation when they leave the last
+enclosing syntax quote. Outside syntax quotes, ordinary quotes keep data
+indentation.
 Formatting and selection requests share the syntax tree for an open
 buffer until the next accepted edit. After a check, they can reuse
 the tree built by the checker instead of parsing again. EDN, text with
@@ -322,6 +325,8 @@ expression in `(is (nil? expr))`. It does not expand user assertions.
 Enable `reduce-without-init` to flag recognized JVM `reduce` calls that
 omit the initial value, including a final `reduce` step of `->` or `->>`.
 It suggests choosing an initial value and does not rewrite the call.
+Both rules check the input, results and default of a recognized JVM
+`case`, not its literal dispatch labels.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.

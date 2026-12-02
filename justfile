@@ -46,9 +46,10 @@ pilot-check format="pretty": build
 pilot-contract-smoke coercer:
     PARENOX_LSP4CLJ_COERCER={{quote(coercer)}} cargo test --locked --release --test spec_contract_proposals pinned_lsp4clj_proposals -- --ignored --nocapture
 
-# Verify formatting is lossless and idempotent on the local pilot without writing to it.
+# Verify lossless whole-file and exact range formatting without modifying the pilot.
 pilot-format-smoke project="playground/clojure-lsp":
     PARENOX_FORMAT_PILOT={{quote(project)}} cargo test --locked --release --test formatter pilot_formatting_is_lossless_and_idempotent -- --ignored --nocapture
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp range_formatting_aligns_an_unquoted_call_in_the_clojure_lsp_pilot -- --ignored
 
 # Verify project search and references on the local pilot, including unopened source and test files.
 pilot-navigation-smoke project="playground/clojure-lsp":

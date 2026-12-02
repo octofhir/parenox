@@ -1356,10 +1356,12 @@ impl Declarations {
         uses_spec_composition
     }
 
-    /// Ordering edges for the narrow case where the only function body is a
-    /// direct call to the stock case macro. Leave the broader reference list
-    /// intact for navigation and interface invalidation.
-    pub(crate) fn dependencies_without_case_literals(&self, forms: &[Form]) -> Option<Vec<String>> {
+    /// Ordering edges for a simple function with proven inert macro data.
+    /// Keep the broader references for navigation and interface invalidation.
+    pub(crate) fn dependencies_without_macro_data(
+        &self,
+        forms: &[Form],
+    ) -> Option<(&'static str, Vec<String>)> {
         let [namespace, definition] = forms else {
             return None;
         };
@@ -1369,18 +1371,13 @@ impl Declarations {
         let [defn, name, params, body] = definition_forms.as_slice() else {
             return None;
         };
-        let Kind::List(case_forms) = &body.kind else {
-            return None;
-        };
-        let [case, input, clauses @ ..] = case_forms.as_slice() else {
+        let Kind::List(body_forms) = &body.kind else {
             return None;
         };
         if !matches!(&name.kind, Kind::Symbol(_))
             || !matches!(&params.kind, Kind::Vector(params) if params.iter().all(|param| {
                 matches!(&param.kind, Kind::Symbol(name) if name != "&")
             }))
-            || !matches!(&case.kind, Kind::Symbol(name) if name == "clojure.core/case")
-            || self.names.resolve_parts("clojure.core/case") != ("clojure.core", "case")
             || !self.is_unshadowed_core_operator(forms, defn, "defn")
             || !self.has_static_requirements(forms)
             || self.has_unchecked_dispatch(definition.span)
@@ -1388,7 +1385,6 @@ impl Declarations {
             return None;
         }
 
-        let (pairs, fallback) = clauses.as_chunks::<2>();
         let mut dependencies: BTreeSet<_> = self
             .names
             .required_libraries
@@ -1399,16 +1395,52 @@ impl Declarations {
             dependencies.insert(self.names.resolve_parts(symbol).0);
             true
         };
-        for form in [namespace, defn, name, params, case, input]
-            .into_iter()
-            .chain(pairs.iter().map(|[_, result]| result))
-            .chain(fallback)
-        {
+        for form in [namespace, defn, name, params] {
             symbols_match(form, &mut collect);
         }
+        let is_qualified_core = |head: &Form, qualified: &str, name: &str| {
+            matches!(&head.kind, Kind::Symbol(spelling) if spelling == qualified)
+                && self.names.resolve_parts(qualified) == ("clojure.core", name)
+        };
+        let macro_name = match body_forms.as_slice() {
+            [head, input, clauses @ ..] if is_qualified_core(head, "clojure.core/case", "case") => {
+                let (pairs, fallback) = clauses.as_chunks::<2>();
+                for form in [head, input]
+                    .into_iter()
+                    .chain(pairs.iter().map(|[_, result]| result))
+                    .chain(fallback)
+                {
+                    symbols_match(form, &mut collect);
+                }
+                "case"
+            }
+            [head, ..] if is_qualified_core(head, "clojure.core/comment", "comment") => {
+                symbols_match(head, &mut collect);
+                "comment"
+            }
+            [head, first, rest @ ..] if matches!(&head.kind, Kind::Symbol(name) if name == "do") => {
+                // Only the first expression: an earlier unknown macro could
+                // rebind comment during compilation.
+                let Kind::List(comment) = &first.kind else {
+                    return None;
+                };
+                let comment = comment
+                    .first()
+                    .filter(|head| is_qualified_core(head, "clojure.core/comment", "comment"))?;
+                for form in [head, comment].into_iter().chain(rest) {
+                    symbols_match(form, &mut collect);
+                }
+                "comment"
+            }
+            _ => return None,
+        };
         dependencies.remove(self.namespace());
-        (dependencies.len() < self.dependencies.len())
-            .then(|| dependencies.into_iter().map(str::to_owned).collect())
+        (dependencies.len() < self.dependencies.len()).then(|| {
+            (
+                macro_name,
+                dependencies.into_iter().map(str::to_owned).collect(),
+            )
+        })
     }
 
     fn read_unmodeled_call(&mut self, index: usize, op: &str, span: Span) {

@@ -708,6 +708,65 @@ fn enter_indents_past_an_isolated_reader_error_in_the_clojure_lsp_pilot() {
 }
 
 #[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn range_formatting_aligns_an_unquoted_call_in_the_clojure_lsp_pilot() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/test/clojure_lsp/feature/restructure_keys_test.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("unquote range formatting");
+    let buffer = fixture.0.join("src/restructure_keys_test.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        "              original-codes)))\r\n",
+        "                original-codes))) ; 🧪\r\n",
+        1,
+    );
+    let range = |id, character| {
+        let position = json!({"line":34,"character":character});
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/rangeFormatting","params":{
+            "textDocument":{"uri":file},
+            "range":{"start":position,"end":position},
+            "options":{"tabSize":2,"insertSpaces":true}
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+        range(2, 37), // Inside the emoji's UTF-16 surrogate pair.
+        range(3, 38), // At the end of the comment.
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    assert_eq!(response(&messages, 2), &json!([]));
+    let edits = response(&messages, 3);
+    assert_eq!(
+        edits,
+        &json!([{"range":{"start":{"line":34,"character":14},"end":{"line":34,"character":16}},"newText":""}])
+    );
+    let mut formatted = source.clone();
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    formatted.replace_range(
+        Lines::new(&source).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(
+        formatted,
+        original.replace('\n', "\r\n").replacen(
+            "              original-codes)))\r\n",
+            "              original-codes))) ; 🧪\r\n",
+            1,
+        )
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 #[ignore = "measures Enter and selection on the pinned Clojure LSP checkout"]
 fn clojure_lsp_pilot_syntax_latency() {
     let project = std::env::var_os("PARENOX_LSP_PILOT")

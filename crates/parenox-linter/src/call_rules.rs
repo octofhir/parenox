@@ -8,7 +8,7 @@ use parenox_frontend::reader::{Form, Kind, Span};
 
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
-use crate::{Code, Finding, Level, function_bodies, strip_first};
+use crate::{Code, Finding, Level, case_expressions, function_bodies, strip_first};
 use test_imports::{TestForm, TestImports};
 
 const CORE: &str = "clojure.core/";
@@ -238,6 +238,12 @@ impl Walk<'_, '_> {
             (Some("update-in"), [_, path, _, ..]) => self.path(path, "update"),
             (Some("reduce"), [_, _]) => return self.report_reduce(span),
             (Some("->" | "->>"), [_, .., last]) => return self.final_reduce_step(last),
+            (Some("case"), _) => {
+                for expression in case_expressions(args) {
+                    self.visit(expression);
+                }
+                return;
+            }
             (Some("let" | "loop"), _) => return self.visit_bindings(args),
             (Some("fn"), _) => return self.visit_fn(args),
             (Some("defn" | "defn-"), [name, tail @ ..]) if name.symbol().is_some() => {

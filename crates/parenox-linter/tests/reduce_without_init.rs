@@ -129,3 +129,74 @@ fn does_not_guess_about_redefined_root_bindings() {
 "#;
     assert!(sites(source).is_empty());
 }
+
+#[test]
+fn visits_stock_case_expressions_but_not_dispatch_constants() {
+    let source = r#"(ns checks)
+(defn fold [kind xs]
+  (case kind
+    (reduce fake xs) :label-data
+    :quoted '(reduce f xs)
+    :opaque (other/macro (reduce f xs))
+    :explicit (reduce f nil xs)
+    :work (reduce f xs)
+    (->> xs (reduce g))))
+(defn scrutinee [xs]
+  (clojure.core/case (reduce h xs)
+    :work (reduce i xs)))
+"#;
+    assert_eq!(
+        sites(source),
+        [
+            "(reduce f xs)",
+            "(reduce g)",
+            "(reduce h xs)",
+            "(reduce i xs)"
+        ],
+    );
+}
+
+#[test]
+fn ignores_referred_case_and_shadowed_reducers() {
+    let source = r#"(ns checks (:require [other :refer [case]]))
+(defn fold [kind xs]
+  (case kind :hit (reduce f xs))
+  (clojure.core/case kind :hit (reduce g xs)))
+"#;
+    assert_eq!(sites(source), ["(reduce g xs)"]);
+
+    let source = r#"(ns checks)
+(defn fold [kind xs]
+  (let [case user-case reduce user-fold]
+    (case kind :hit (clojure.core/reduce f xs))
+    (clojure.core/case kind :hit (reduce g xs))
+    (clojure.core/case kind :hit (clojure.core/reduce h xs))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce h xs)"]);
+}
+
+#[test]
+fn case_dispatch_remains_jvm_only_in_portable_sources() {
+    let source = r#"(ns checks)
+(defn fold [kind xs]
+  #?(:clj (case kind :hit (reduce jvm xs))
+     :cljs (case kind :hit (reduce js xs))))
+"#;
+    for branch in [":clj", ":both", ":cljs"] {
+        let config = Config::from_edn(&format!(
+            "{{:rules {{:reduce-without-init :warning}} :cljc-branches {branch}}}"
+        ))
+        .unwrap();
+        let findings = lint_with_config(source, Language::Cljc, &config);
+        let sites = findings
+            .iter()
+            .map(|finding| &source[finding.span.start.offset..finding.span.end.offset])
+            .collect::<Vec<_>>();
+        let expected = if branch == ":cljs" {
+            &[][..]
+        } else {
+            &["(reduce jvm xs)"]
+        };
+        assert_eq!(sites, expected, "{branch}");
+    }
+}

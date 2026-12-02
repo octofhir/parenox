@@ -345,13 +345,8 @@ impl Linter<'_> {
                 }
             }
             "case" => {
-                if let Some((test, branches)) = args.split_first() {
-                    self.visit(test);
-                    let (pairs, default) = branches.as_chunks::<2>();
-                    for [_, branch] in pairs {
-                        self.visit(branch);
-                    }
-                    self.visit_all(default);
+                for expression in case_expressions(args) {
+                    self.visit(expression);
                 }
             }
             // These core macros consume all of their arguments as expressions.
@@ -427,4 +422,14 @@ fn function_bodies(args: &[Form], mut visit: impl FnMut(&[Form])) {
             }
         }
     }
+}
+
+fn case_expressions(args: &[Form]) -> impl Iterator<Item = &Form> {
+    args.split_first().into_iter().flat_map(|(test, branches)| {
+        let (pairs, default) = branches.as_chunks::<2>();
+        // Dispatch labels, including lists of labels, are literal data.
+        std::iter::once(test)
+            .chain(pairs.iter().map(|[_, result]| result))
+            .chain(default)
+    })
 }

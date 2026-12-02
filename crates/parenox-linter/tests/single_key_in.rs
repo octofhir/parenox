@@ -270,3 +270,17 @@ fn ignores_alias_only_foreign_ambiguous_and_customized_test_calls() {
 "#;
     assert!(paths(source).is_empty());
 }
+
+#[test]
+fn checks_stock_case_results_but_not_labels_or_opaque_forms() {
+    let source = r#"(ns example)
+(defn lookup [kind m]
+  (case kind
+    (get-in m [:dispatch-data]) :literal
+    :quoted '(get-in m [:quoted])
+    :opaque (other/macro (get-in m [:macro-data]))
+    :known (get-in m [:known])
+    (clojure.core/assoc-in m [:default] 42)))
+"#;
+    assert_eq!(paths(source), ["[:known]", "[:default]"]);
+}

@@ -758,44 +758,51 @@ impl Session {
         let mut order = Vec::with_capacity(count);
         dependency_cycles::schedule(&consumers, &mut pending, &mut built, &mut order);
         if order.len() != count && !namespaces.contains_key("clojure.core") {
-            // The broad reference list can include names written as case data.
+            // The broad reference list can include names written as macro data.
             // Only revisit blocked edges; leave the normal schedule alone.
-            let mut literals = Vec::new();
+            let mut inert_edges = Vec::new();
             for (consumer, (_, cache)) in entries[..count].iter().enumerate() {
                 if built[consumer] {
                     continue;
                 }
                 if let Some(declarations) = &cache.declarations
-                    && let Some(live) =
-                        declarations.dependencies_without_case_literals(&cache.forms)
+                    && let Some((macro_name, live)) =
+                        declarations.dependencies_without_macro_data(&cache.forms)
                 {
                     for dependency in &declarations.dependencies {
                         if let Some(&owner) = namespaces.get(dependency)
                             && !built[owner]
                             && live.binary_search(dependency).is_err()
                         {
-                            literals.push((owner, consumer));
+                            inert_edges.push((owner, consumer, macro_name));
                         }
                     }
                 }
             }
-            if !literals.is_empty()
-                && !entries[..count].iter().any(|(_, cache)| {
-                    let mut rebinds_case = false;
+            if !inert_edges.is_empty() {
+                let mut rebound = BTreeSet::new();
+                for (_, cache) in &entries[..count] {
                     if let Some(declarations) = &cache.declarations {
                         declarations.collect_root_writes(&cache.forms, |namespace, name| {
-                            rebinds_case |=
-                                namespace == "clojure.core" && matches!(name, "case" | "defn");
+                            if namespace == "clojure.core"
+                                && let Some(name) = ["case", "comment", "defn"]
+                                    .into_iter()
+                                    .find(|macro_name| *macro_name == name)
+                            {
+                                rebound.insert(name);
+                            }
                         });
                     }
-                    rebinds_case
-                })
-            {
-                for (owner, consumer) in literals {
-                    consumers[owner].retain(|&index| index != consumer);
-                    pending[consumer] -= 1;
                 }
-                dependency_cycles::schedule(&consumers, &mut pending, &mut built, &mut order);
+                inert_edges
+                    .retain(|&(_, _, name)| !rebound.contains("defn") && !rebound.contains(name));
+                if !inert_edges.is_empty() {
+                    for (owner, consumer, _) in inert_edges {
+                        consumers[owner].retain(|&index| index != consumer);
+                        pending[consumer] -= 1;
+                    }
+                    dependency_cycles::schedule(&consumers, &mut pending, &mut built, &mut order);
+                }
             }
         }
         if order.len() != count {

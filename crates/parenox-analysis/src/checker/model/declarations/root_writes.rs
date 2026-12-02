@@ -8,7 +8,8 @@ impl Declarations {
         for form in forms {
             pending.push(form);
             while let Some(form) = pending.pop() {
-                let Kind::List(items) = &form.kind else {
+                // Metadata on the expression does not make its target inert.
+                let Kind::List(items) = &form.without_metadata().kind else {
                     continue;
                 };
                 let [head, tail @ ..] = items.as_slice() else {
