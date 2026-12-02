@@ -1,8 +1,8 @@
 # Native functions in Parenox
 
 Parenox uses the shared reader and CST. The existing evaluator still runs
-script forms. A supported `fn`, `fn*`, top-level `defn` or `defn-` lowers its body
-to instructions once per definition. Calling the resulting closure runs
+script forms. A supported `fn`, `fn*`, `#()`, top-level `defn` or `defn-` lowers
+its body to instructions once per definition. Calling the resulting closure runs
 those instructions in the same process, without invoking the JVM or clojurust.
 
 ## What to reuse
@@ -110,6 +110,32 @@ array at a new offset instead of copying the remaining items. The
 depth limit still accounts for the retained array, including its
 hidden prefix. `empty?` accepts lists, vectors, `nil` and maps.
 
+`#()` is lowered using the shared reader's parameter scope. `%` and `%1`
+are the same parameter, `%N` supplies all slots up to N, and `%&` binds
+the rest. Generated names do not collide with source locals. Quoting
+the literal produces a `fn*` form with generated symbols. Nested `#()`
+literals are rejected by the reader.
+
+## Lazy map
+
+`(map f coll)` accepts one list, vector, map entry or `nil`. Creating
+it does not call `f`; even an empty lazy sequence is truthy. `first`,
+`second`, `seq`, `next`, `nnext`, `empty?` and `count` demand values as
+needed. A list is mapped one item at a time; a vector or map entry
+realizes its current chunk of up to 32 items. Sequence views of a
+vector retain its chunk boundaries. Repeated reads reuse those results.
+
+The dispatcher calls the mapper on the same VM stack and under the
+same deadline as the consumer. It publishes only completed chunks.
+A later native evaluation can retry a failed chunk; the pinned JVM
+discards the failed thunk instead. Recursive demand for an in-progress
+chunk is an error. The session owns at most 1024 map plans and 262144
+memoized items. Handles do not own those plans or form reference cycles.
+
+Mapping multiple collections, mapping an already lazy sequence, map
+transducers, and direct printing and structural comparison of lazy
+values are not supported. Use the supported consumers to read them.
+
 ## Reduction
 
 The native `reduce` accepts lists, vectors, map entries and `nil`. Without
@@ -130,10 +156,18 @@ Maps, sets, strings and arbitrary seqable objects are not supported here.
 Vector keys are zero-based indices. Empty input returns the initial
 value; a `reduced` step ends the fold without calling later items.
 
+`every?` accepts lists, vectors, map entries, maps and `nil`. It
+calls the predicate left to right and stops at the first false or
+`nil` result. An empty input returns true without calling the predicate.
+A map passes actual entries, not vectors, to the predicate.
+
 `apply` evaluates its arguments before spreading the final list,
 vector, map entry or `nil`. It forwards fixed arguments first.
 The resulting call uses the ordinary VM dispatcher and does not
-reenter the Rust stack.
+reenter the Rust stack. If the last argument is a lazy map, `apply`
+supports fixed-arity closures and realizes the tail before the call
+or arity error. Variadic closures and built-ins do not support this
+lazy tail.
 
 ## Maps and metadata
 
@@ -210,8 +244,8 @@ clause. Fixed arities must be distinct and cannot exceed the number of
 required parameters in the variadic clause. A nonempty rest uses the
 native immutable sequence representation, not a JVM `ArraySeq`.
 Apart from flat vector bindings in `let` and `if-let`, destructuring remains
-unsupported. Pre/post conditions, `#()` and arbitrary macro evaluation
-remain unsupported. Errors retain their source position. Script-level
+unsupported. Pre/post conditions and arbitrary macro evaluation remain
+unsupported. Errors retain their source position. Script-level
 loops still use the script evaluator.
 
 ## Local projects

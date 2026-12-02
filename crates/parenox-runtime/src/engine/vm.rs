@@ -1,6 +1,7 @@
 //! In-process VM for compiled function bodies.
 mod apply;
 mod compiler;
+mod lazy;
 mod reduce;
 
 use std::fmt;
@@ -15,6 +16,7 @@ use super::{
 };
 
 pub(super) use compiler::compile;
+use lazy::{Access, Completion, Demand, DemandStep};
 use reduce::{Reduction, Step};
 
 const MAX_FRAMES: usize = 1024;
@@ -64,6 +66,12 @@ struct Function {
 }
 
 impl Function {
+    fn fixed_only(&self) -> bool {
+        std::iter::once(&self.first)
+            .chain(&self.overloads)
+            .all(|method| matches!(method.arity, Arity::Fixed(_)))
+    }
+
     fn select(&self, count: usize) -> Option<Method> {
         let mut variadic = None;
         for method in std::iter::once(self.first).chain(self.overloads.iter().copied()) {
@@ -158,6 +166,7 @@ enum Op {
 enum Frame {
     Code(CodeFrame),
     Reduce(Box<Reduction>),
+    Demand(Box<Demand>),
 }
 
 struct CodeFrame {
@@ -307,15 +316,80 @@ fn invoke<const TIMED: bool>(
             Value::Builtin(Builtin::Apply) => {
                 // apply marshals arguments, not a VM frame. Continue with the
                 // same dispatcher and frame limit even when the target is apply.
-                (target, args) = apply::spread::<TIMED>(args, &site, deadline)?;
+                (target, args) = if let Some(Value::LazyMap(id)) = args.last() {
+                    let id = *id;
+                    if TIMED {
+                        deadline.check()?;
+                    }
+                    let (target, prefix) = apply::lazy_prefix(args, &site)?;
+                    let mut demand = Demand::new(
+                        id,
+                        Access::Apply { target, prefix },
+                        &site,
+                        base,
+                        &engine.lazy_maps,
+                    );
+                    if !demand.ready(&engine.lazy_maps) {
+                        site.check_depth(depth)?;
+                        return Ok(Dispatch::Frame(Frame::Demand(Box::new(demand))));
+                    }
+                    let Completion::Apply { target, args } =
+                        demand.complete::<TIMED>(&engine.lazy_maps, deadline)?
+                    else {
+                        unreachable!("lazy apply completion");
+                    };
+                    (target, args)
+                } else {
+                    apply::spread::<TIMED>(args, &site, deadline)?
+                };
                 continue;
             }
-            Value::Builtin(builtin @ (Builtin::Reduce | Builtin::ReduceKv)) => {
+            Value::Builtin(Builtin::Map) => {
+                if TIMED {
+                    deadline.check()?;
+                }
+                if args.len() != 2 {
+                    Err(error(
+                        "Parenox map requires a mapper and exactly one collection".into(),
+                    ))
+                } else {
+                    let mut args = args.into_iter();
+                    let mapper = args.next().expect("checked map arity");
+                    let source = args.next().expect("checked map arity");
+                    let value = engine.lazy_maps.create(mapper, source).map_err(error)?;
+                    Ok(Dispatch::Value(value))
+                }
+            }
+            Value::Builtin(builtin @ (Builtin::Reduce | Builtin::ReduceKv | Builtin::Every)) => {
                 site.check_depth(depth)?;
                 let reduction = Reduction::new(builtin, args, &site, base).map_err(error)?;
                 Ok(Dispatch::Frame(Frame::Reduce(Box::new(reduction))))
             }
             Value::Builtin(builtin) => {
+                if builtin.consumes_lazy()
+                    && let [Value::LazyMap(id)] = args.as_slice()
+                {
+                    if TIMED {
+                        deadline.check()?;
+                    }
+                    let mut demand = Demand::new(
+                        *id,
+                        Access::primitive(builtin),
+                        &site,
+                        base,
+                        &engine.lazy_maps,
+                    );
+                    if !demand.ready(&engine.lazy_maps) {
+                        site.check_depth(depth)?;
+                        return Ok(Dispatch::Frame(Frame::Demand(Box::new(demand))));
+                    }
+                    let Completion::Value(value) =
+                        demand.complete::<TIMED>(&engine.lazy_maps, deadline)?
+                    else {
+                        unreachable!("lazy primitive completion");
+                    };
+                    return Ok(Dispatch::Value(value));
+                }
                 if TIMED && (writes_output(builtin) || builtin.writes_state()) {
                     deadline.check()?;
                 }
@@ -367,9 +441,10 @@ fn run_instructions<const TIMED: bool>(
             remaining -= 1;
         }
         let depth = frames.len();
-        let frame = match frames.last_mut() {
-            Some(Frame::Code(frame)) => frame,
-            Some(Frame::Reduce(reduction)) => {
+        let (last, parents) = frames.split_last_mut().expect("active frame");
+        let frame = match last {
+            Frame::Code(frame) => frame,
+            Frame::Reduce(reduction) => {
                 match reduction.resume(&mut stack) {
                     Step::Call(args) => {
                         debug_assert_eq!(stack.len(), reduction.base);
@@ -395,7 +470,56 @@ fn run_instructions<const TIMED: bool>(
                 }
                 continue;
             }
-            None => unreachable!("active frame"),
+            Frame::Demand(demand) => {
+                if !demand.entered {
+                    demand.entered = true;
+                    if parents.iter().any(|frame| {
+                        matches!(frame, Frame::Demand(parent) if parent.id.same_map(demand.id))
+                    }) {
+                        return Err(demand.error("Parenox recursive lazy map realization is unsupported"));
+                    }
+                }
+                let step = demand.resume::<TIMED>(&mut stack, &mut engine.lazy_maps, deadline)?;
+                debug_assert_eq!(stack.len(), demand.base);
+                match step {
+                    DemandStep::Call { mapper, input } => {
+                        invoke::<TIMED>(
+                            mapper,
+                            vec![input],
+                            demand.site(),
+                            (depth, stack.len()),
+                            deadline,
+                            output,
+                            engine,
+                        )?
+                        .schedule(&mut frames, &mut stack);
+                    }
+                    DemandStep::Complete(Completion::Value(value)) => {
+                        frames.pop();
+                        if frames.is_empty() {
+                            return Ok(value);
+                        }
+                        stack.push(value);
+                    }
+                    DemandStep::Complete(Completion::Apply { target, args }) => {
+                        let dispatch = invoke::<TIMED>(
+                            target,
+                            args,
+                            demand.site(),
+                            (depth - 1, stack.len()),
+                            deadline,
+                            output,
+                            engine,
+                        )?;
+                        frames.pop();
+                        dispatch.schedule(&mut frames, &mut stack);
+                        if frames.is_empty() {
+                            return Ok(pop(&mut stack));
+                        }
+                    }
+                }
+                continue;
+            }
         };
         let function = &frame.closure.function;
         let instruction = &function.code[frame.pc];
@@ -457,6 +581,26 @@ fn run_instructions<const TIMED: bool>(
                     deadline.check()?;
                 }
                 let args_start = stack.len() - count;
+                if builtin.consumes_lazy() && matches!(&stack[args_start..], [Value::LazyMap(_)]) {
+                    let args = take(&mut stack, *count);
+                    let site = CallSite {
+                        path: &function.path,
+                        head: instruction.span,
+                        span: instruction.span,
+                        name: None,
+                    };
+                    invoke::<TIMED>(
+                        Value::Builtin(*builtin),
+                        args,
+                        site,
+                        (depth, stack.len()),
+                        deadline,
+                        output,
+                        engine,
+                    )?
+                    .schedule(&mut frames, &mut stack);
+                    continue;
+                }
                 let result = builtin
                     .apply_with_state(&stack[args_start..], output, engine)
                     .map_err(error)?;

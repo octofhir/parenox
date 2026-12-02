@@ -42,6 +42,8 @@ pub(super) enum Builtin {
     WithMeta,
     Reduce,
     ReduceKv,
+    Every,
+    Map,
     Apply,
     Vector,
     Reduced,
@@ -91,6 +93,8 @@ impl Builtin {
             "with-meta" => Self::WithMeta,
             "reduce" => Self::Reduce,
             "reduce-kv" => Self::ReduceKv,
+            "every?" => Self::Every,
+            "map" => Self::Map,
             "apply" => Self::Apply,
             "vector" => Self::Vector,
             "reduced" => Self::Reduced,
@@ -103,12 +107,32 @@ impl Builtin {
         })
     }
 
+    pub(super) fn requires_dispatch(self) -> bool {
+        matches!(
+            self,
+            Self::Reduce | Self::ReduceKv | Self::Every | Self::Map | Self::Apply
+        )
+    }
+
+    pub(super) fn consumes_lazy(self) -> bool {
+        matches!(
+            self,
+            Self::Count
+                | Self::First
+                | Self::Second
+                | Self::Seq
+                | Self::Next
+                | Self::Nnext
+                | Self::IsEmpty
+        )
+    }
+
     pub(super) fn writes_state(self) -> bool {
         matches!(self, Self::Transient | Self::AssocMut | Self::Persistent)
     }
 
     pub(super) fn uses_state(self) -> bool {
-        self.writes_state() || matches!(self, Self::Count | Self::Get | Self::Find)
+        self.writes_state() || self.consumes_lazy() || matches!(self, Self::Get | Self::Find)
     }
 
     pub(super) fn apply_with_state(
@@ -181,10 +205,12 @@ impl Builtin {
                 if args.is_empty() {
                     return Err(arity(if negated { "not=" } else { "=" }, 0));
                 }
-                let same = args
-                    .windows(2)
-                    .all(|pair| equality::equivalent(&pair[0], &pair[1]));
-                Ok(Value::Bool(same != negated))
+                for pair in args.windows(2) {
+                    if !equality::equivalent(&pair[0], &pair[1])? {
+                        return Ok(Value::Bool(negated));
+                    }
+                }
+                Ok(Value::Bool(!negated))
             }
             Self::Not => match args {
                 [value] => Ok(Value::Bool(!value.truthy())),
@@ -222,6 +248,7 @@ impl Builtin {
             Self::Str => {
                 let mut text = String::new();
                 for value in args {
+                    value.check_printable()?;
                     text.push_str(&value.text());
                 }
                 Ok(Value::String(text.into()))
@@ -371,7 +398,7 @@ impl Builtin {
                 [value, metadata] => value.with_meta(metadata),
                 _ => Err(arity("with-meta", args.len())),
             },
-            Self::Reduce | Self::ReduceKv | Self::Apply => {
+            Self::Reduce | Self::ReduceKv | Self::Every | Self::Map | Self::Apply => {
                 unreachable!("builtin requires VM dispatch")
             }
             Self::Vector => Value::vector(args.to_vec())
@@ -392,6 +419,9 @@ impl Builtin {
                 _ => Err(arity("unreduced", args.len())),
             },
             Self::Println | Self::Prn => {
+                for value in args {
+                    value.check_printable()?;
+                }
                 print_line(output, args, matches!(self, Self::Prn))
                     .map_err(|error| format!("write Clojure output: {error}"))?;
                 Ok(Value::Nil)

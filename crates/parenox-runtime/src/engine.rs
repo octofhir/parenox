@@ -1,9 +1,11 @@
 //! The Parenox evaluator for the portable Clojure forms it implements.
+mod anonymous;
 mod bindings;
 mod collection_ops;
 mod core;
 mod equality;
 mod java;
+mod lazy;
 mod loader;
 mod long_loop;
 mod lookup;
@@ -100,6 +102,7 @@ pub struct Engine {
     namespaces: BTreeMap<Arc<str>, Namespace>,
     namespace: Arc<str>,
     transients: transients::Transients,
+    lazy_maps: lazy::LazyMaps,
 }
 
 impl Default for Engine {
@@ -109,6 +112,7 @@ impl Default for Engine {
             namespaces: BTreeMap::from([(namespace.clone(), Namespace::default())]),
             namespace,
             transients: transients::Transients::default(),
+            lazy_maps: lazy::LazyMaps::default(),
         }
     }
 }
@@ -138,6 +142,9 @@ impl Engine {
             }
         }
         deadline.check()?;
+        result
+            .check_printable()
+            .map_err(|error| RunError::new(Phase::Execution, error))?;
         Ok(result.to_string())
     }
 
@@ -344,11 +351,15 @@ impl Engine {
             expansions: Rc::new(Expansion::default()),
         };
         let mut result = None;
-        for form in &forms {
+        let has_shorthand = source.contains("#(");
+        for mut form in forms {
+            if has_shorthand {
+                anonymous::rewrite(&mut form).map_err(|(span, error)| eval.error(span, error))?;
+            }
             // Read auto-resolved keywords in the namespace at the start
             // of each top-level form.
             eval.reader_namespace = eval.engine.namespace.clone();
-            result = Some(eval.form(form, true)?);
+            result = Some(eval.form(&form, true)?);
         }
         if let Some(error) = error {
             return Err(RunError::new(Phase::Execution, error.message)
@@ -546,7 +557,7 @@ impl Evaluation<'_, '_, '_> {
     fn quoted(&self, form: &Form) -> Result<Value, RunError> {
         self.deadline.check()?;
         match &form.kind {
-            Kind::Symbol(name) => Ok(Value::Symbol(name.as_str().into())),
+            Kind::Symbol(name) => Ok(Value::Symbol(anonymous::printed_symbol(name).into())),
             Kind::Quote(quoted) => {
                 let quoted = self.quoted(quoted)?;
                 self.collection(
@@ -831,11 +842,7 @@ impl Evaluation<'_, '_, '_> {
                         format!("Unsupported function or macro: {symbol}"),
                     )
                 })?;
-                if matches!(
-                    builtin,
-                    Builtin::Reduce | Builtin::ReduceKv | Builtin::Apply
-                ) || builtin.writes_state()
-                {
+                if builtin.requires_dispatch() || builtin.writes_state() {
                     let values = self.values(args)?;
                     return vm::call(
                         self,
@@ -856,6 +863,17 @@ impl Evaluation<'_, '_, '_> {
                     [] => builtin.apply_with_state(&[], self.output, self.engine),
                     [a] => {
                         let a = self.form(a, false)?;
+                        if builtin.consumes_lazy() && matches!(a, Value::LazyMap(_)) {
+                            return vm::call(
+                                self,
+                                Value::Builtin(builtin),
+                                vec![a],
+                                head.span,
+                                form.span,
+                                Some(symbol),
+                            )
+                            .map(Outcome::Value);
+                        }
                         builtin.apply_with_state(&[a], self.output, self.engine)
                     }
                     [a, b] => {

@@ -1,13 +1,15 @@
 //! Immutable values and printing for the Parenox evaluator.
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Builtin, java::Class, transients::TransientId, vm::Closure};
+use super::{Builtin, java::Class, lazy::LazyMapId, transients::TransientId, vm::Closure};
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
+const VECTOR_CHUNK: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Value {
@@ -26,6 +28,7 @@ pub(super) enum Value {
     List(Collection<Value>),
     Map(Map),
     TransientMap(TransientId),
+    LazyMap(LazyMapId),
     Closure(Arc<Closure>),
     Reduced(Arc<Reduced>),
     Builtin(Builtin),
@@ -104,7 +107,8 @@ impl Map {
 pub(super) struct Collection<T> {
     items: Arc<[T]>,
     start: u32,
-    depth: u32,
+    depth: u16,
+    chunked: bool,
 }
 
 impl<T: PartialEq> PartialEq for Collection<T> {
@@ -116,12 +120,13 @@ impl<T: PartialEq> PartialEq for Collection<T> {
 impl<T: Eq> Eq for Collection<T> {}
 
 impl<T> Collection<T> {
-    fn checked(items: Vec<T>, child_depth: usize) -> Option<Self> {
+    fn checked(items: Vec<T>, child_depth: usize, chunked: bool) -> Option<Self> {
         let depth = child_depth + 1;
         (depth <= MAX_NESTING_DEPTH).then(|| Self {
             items: items.into(),
             start: 0,
-            depth: u32::try_from(depth).expect("nesting limit fits in u32"),
+            depth: u16::try_from(depth).expect("nesting limit fits in u16"),
+            chunked,
         })
     }
 
@@ -131,9 +136,20 @@ impl<T> Collection<T> {
 }
 
 impl Collection<Value> {
-    fn sequence(items: Vec<Value>) -> Option<Self> {
+    fn sequence(items: Vec<Value>, chunked: bool) -> Option<Self> {
         let child_depth = items.iter().map(Value::depth).max().unwrap_or(0);
-        Self::checked(items, child_depth)
+        Self::checked(items, child_depth, chunked)
+    }
+
+    // A sequence view of a vector retains the original chunk boundaries,
+    // including a partial first chunk when the view starts mid-vector.
+    pub(super) fn chunk_end(&self, index: usize) -> usize {
+        if self.chunked {
+            let position = (self.start as usize + index) % VECTOR_CHUNK;
+            (index + (VECTOR_CHUNK - position)).min(self.items().len())
+        } else {
+            index + 1
+        }
     }
 
     pub(super) fn nonempty_suffix(&self, skip: usize) -> Option<Self> {
@@ -148,11 +164,15 @@ impl Collection<Value> {
                 start,
                 // This view still owns the hidden prefix.
                 depth: self.depth,
+                chunked: self.chunked,
             });
         }
         // Rebase if advancing more than u32::MAX places in one buffer,
         // without making normal collections larger or restricting their length.
-        Some(Self::sequence(visible.to_vec()).expect("subsequence fits the value depth limit"))
+        Some(
+            Self::sequence(visible.to_vec(), self.chunked)
+                .expect("subsequence fits the value depth limit"),
+        )
     }
 }
 
@@ -190,15 +210,15 @@ impl Value {
     }
 
     pub(super) fn vector(items: Vec<Value>) -> Option<Self> {
-        Collection::sequence(items).map(Self::Vector)
+        Collection::sequence(items, true).map(Self::Vector)
     }
 
     pub(super) fn map_entry(key: Self, value: Self) -> Option<Self> {
-        Collection::sequence(vec![key, value]).map(Self::MapEntry)
+        Collection::sequence(vec![key, value], true).map(Self::MapEntry)
     }
 
     pub(super) fn list(items: Vec<Value>) -> Option<Self> {
-        Collection::sequence(items).map(Self::List)
+        Collection::sequence(items, false).map(Self::List)
     }
 
     pub(super) fn map(entries: Vec<(Value, Value)>) -> Option<Self> {
@@ -267,6 +287,35 @@ impl Value {
         !matches!(self, Self::Nil | Self::Bool(false))
     }
 
+    pub(super) fn check_printable(&self) -> Result<(), String> {
+        // Reused immutable subtrees need checking only once. Metadata and
+        // closure captures are not traversed by the printer.
+        let mut pending = Vec::new();
+        let mut next = Some(self);
+        let mut seen = HashSet::new();
+        while let Some(value) = next.take().or_else(|| pending.pop()) {
+            match value {
+                Self::LazyMap(_) => {
+                    return Err("Parenox does not support printing lazy map values".into());
+                }
+                Self::Vector(items) | Self::List(items) | Self::MapEntry(items) => {
+                    let items = items.items();
+                    if !items.is_empty() && seen.insert(items.as_ptr().cast::<()>()) {
+                        pending.extend(items);
+                    }
+                }
+                Self::Map(map) => {
+                    let entries = map.items();
+                    if !entries.is_empty() && seen.insert(entries.as_ptr().cast::<()>()) {
+                        pending.extend(entries.iter().map(|(_, value)| value));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Text returned by Clojure's `str` for this value.
     pub(super) fn text(&self) -> Cow<'_, str> {
         match self {
@@ -333,6 +382,7 @@ impl fmt::Display for PrintedValue<'_> {
                 f.write_str("}")
             }
             Value::TransientMap(_) => f.write_str("#<transient-map>"),
+            Value::LazyMap(_) => f.write_str("#<lazy-map>"),
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),
             Value::Closure(closure) => closure.fmt(f),
             Value::Reduced(_) => f.write_str("#<reduced>"),

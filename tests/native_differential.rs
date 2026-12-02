@@ -890,3 +890,128 @@ fn compiled_transient_and_entry_pipeline_matches_pinned_jvm() {
     assert_eq!(own.stdout, jvm.stdout, "{own:?}");
     assert_eq!(own.stderr, jvm.stderr, "{own:?}");
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn anonymous_literals_and_quoted_symbols_match_pinned_jvm() {
+    let project = Project::pinned("anonymous-literals");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-anonymous.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:fixed 11 0 :called]\n[1 nil]\n[:rest nil 2]\n",
+            "[:captures 42 [:argument :source-name] 11]\n",
+            "[:quoted true true true true true true]\n",
+            "[:stable-symbol true]\n[:distinct-literals true]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn lazy_map_demands_the_same_callbacks_as_pinned_jvm() {
+    let project = Project::pinned("lazy-map");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-lazy-map.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:list-created :truthy]\n[:step 0]\n[:seq false]\n[:first 1]\n",
+            "[:step 1]\n[:second 2]\n[:next 2]\n[:step 2]\n[:nnext 3]\n",
+            "[:step 3]\n[:count 4 4]\n:vector-created\n",
+            "[:step 4]\n[:step 5]\n[:step 6]\n[:vector [5 5 false]]\n",
+            ":entry-created\n[:step 7]\n[:step 8]\n[:entry 8 9 true]\n",
+            "[:nil :truthy nil true]\n[:step 9]\n[:step 10]\n[:apply [:given 10 11]]\n",
+            ":slice-created\n[:slice-step 1]\n[:slice-step 31]\n[:slice-first 1]\n",
+            "[:slice-step 32]\n[:slice-step 35]\n[:slice-count 35]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn apply_forces_a_finite_map_before_fixed_arity_error() {
+    let project = Project::pinned("lazy-apply");
+    fs::write(
+        project.0.join(SCRIPT),
+        "(apply (fn [x] x) (map #(do (prn [:step %]) %) '(0 1 2)))",
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    let own = project.run("parenox", &[]);
+    assert_eq!(jvm.status.code(), Some(1), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(jvm.stdout, b"[:step 0]\n[:step 1]\n[:step 2]\n", "{jvm:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    for output in [jvm, own] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Wrong number of args (3)"), "{stderr}");
+    }
+}
+
+#[test]
+fn rejects_lazy_map_as_an_apply_tail_for_variadic_functions() {
+    let project = Project::new("lazy-apply-variadic");
+    fs::write(
+        project.0.join(SCRIPT),
+        "(apply (fn [& xs] (prn xs)) (map inc '(1 2)))",
+    )
+    .unwrap();
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status.code(), Some(1), "{own:?}");
+    assert!(own.stdout.is_empty(), "{own:?}");
+    let stderr = String::from_utf8_lossy(&own.stderr);
+    assert!(stderr.contains("variadic"), "{stderr}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn every_short_circuits_like_pinned_jvm() {
+    let project = Project::pinned("every");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-every.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:seen 0]\n[:seen []]\n[:seen false]\n[:false false]\n",
+            "[:seen 0]\n[:seen nil]\n[:nil false]\n",
+            "[:empty true true true true]\n",
+            "[:entry :zero 0]\n[:entry :vector []]\n[:entry :stop nil]\n[:map false]\n",
+            "[:seen 0]\n[:seen []]\n[:indirect true]\n[:reduced-is-truthy true]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}

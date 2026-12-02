@@ -137,9 +137,11 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
   cargo test --locked --test native_archive published_cached_medley_maven -- --ignored
 ```
 
-JVM Clojure prints `2` from `find-first`. Native Parenox reaches
-`every?` at `medley/core.cljc:130:14` and exits 1. The Maven
-coordinate resolves, but the library is not runnable on the native backend.
+JVM Clojure prints `2` from `find-first` and exits 0. Native Parenox
+resolves the same Maven coordinate, compiles past `every?`, `#()`
+and `map` in `map-vals`, then stops at `complement` in `remove-kv`
+(`medley/core.cljc:171:15`, exit 1, empty stdout). This is a namespace
+loading probe, not a successful native run of Medley.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)
 is one of the dependencies declared by the pinned Clojure LSP project.
