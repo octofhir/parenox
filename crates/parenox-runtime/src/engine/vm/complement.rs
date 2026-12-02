@@ -56,7 +56,7 @@ pub(super) fn create(args: Vec<Value>, site: &CallSite<'_>) -> Result<Value, Str
             overloads: vec![one, two, rest],
             code,
         }),
-        captures: vec![predicate],
+        captures: super::Captures::Lexical(vec![predicate]),
         depth,
     })))
 }

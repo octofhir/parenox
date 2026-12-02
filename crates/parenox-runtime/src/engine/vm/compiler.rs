@@ -4,12 +4,12 @@ use std::sync::Arc;
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    Arity, Builtin, Evaluation, Function, Instruction, Method, Op, Prototype, RecurTarget,
-    RunError, Slot, Value,
+    Arity, Builtin, Evaluation, Function, GroupPrototype, Instruction, Method, Op, Prototype,
+    RecurTarget, RunError, Slot, Value,
 };
 use crate::engine::{
     binding_name,
-    bindings::{BindingForm, ConditionalLet, Pattern, Shape},
+    bindings::{BindingForm, ConditionalLet, LetFn, LetFnMember, Pattern, Shape},
     deferred_body, java,
     macros::Rewrite,
     map_pairs, recur, symbol_location,
@@ -51,6 +51,39 @@ pub(in crate::engine) fn compile<'a>(
         .ok_or_else(|| eval.error(span, super::nesting_limit()))
 }
 
+pub(in crate::engine) fn bind_letfn(
+    eval: &Evaluation<'_, '_, '_>,
+    members: &[LetFnMember<'_>],
+    span: Span,
+) -> Result<Vec<Value>, RunError> {
+    let cx = Context {
+        eval,
+        path: eval.path.into(),
+        var: None,
+    };
+    cx.group(&mut Outer(&eval.locals), members)?
+        .instantiate(|slot| match slot {
+            Slot::Local(index) => eval.locals[index].1.clone(),
+            _ => unreachable!("outer evaluator only exposes local slots"),
+        })
+        .ok_or_else(|| eval.error(span, super::nesting_limit()))
+}
+
+struct GroupScope<'a, 'borrow> {
+    members: &'borrow [LetFnMember<'a>],
+    enclosing: &'borrow mut dyn Lexical,
+}
+
+impl Lexical for GroupScope<'_, '_> {
+    fn lookup(&mut self, name: &str) -> Option<Slot> {
+        self.members
+            .iter()
+            .rposition(|member| member.name == name)
+            .map(Slot::Peer)
+            .or_else(|| self.enclosing.lookup(name))
+    }
+}
+
 struct Context<'a, 'eval, 'session, 'log> {
     eval: &'eval Evaluation<'a, 'session, 'log>,
     path: Arc<str>,
@@ -59,6 +92,20 @@ struct Context<'a, 'eval, 'session, 'log> {
 }
 
 impl<'a> Context<'a, '_, '_, '_> {
+    fn group(
+        &self,
+        enclosing: &mut dyn Lexical,
+        members: &[LetFnMember<'_>],
+    ) -> Result<GroupPrototype, RunError> {
+        let mut group = GroupScope { members, enclosing };
+        let mut prototypes = Vec::with_capacity(members.len());
+        for member in members {
+            self.eval.deadline.check()?;
+            prototypes.push(self.function(&mut group, member.span, member.forms, None)?);
+        }
+        Ok(GroupPrototype(prototypes))
+    }
+
     fn function(
         &self,
         enclosing: &mut dyn Lexical,
@@ -444,6 +491,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     }
                     Some("let") => return self.bindings(args, span, tail, BindingForm::Let),
                     Some("loop") => return self.bindings(args, span, tail, BindingForm::Loop),
+                    Some("letfn") => return self.letfn(args, span, tail),
                     Some(core @ ("if-let" | "when-let")) => {
                         return self.conditional_let(core, args, span, tail);
                     }
@@ -518,6 +566,27 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
     fn closure(&mut self, forms: &[Form], span: Span) -> Result<(), RunError> {
         let prototype = self.cx.function(self, span, forms, None)?;
         self.emit(Op::Closure(prototype), span);
+        Ok(())
+    }
+
+    fn letfn(&mut self, args: &[Form], span: Span, tail: bool) -> Result<(), RunError> {
+        let LetFn { members, body } = LetFn::parse(args, span)
+            .map_err(|(span, message)| self.cx.eval.error(span, message))?;
+        if members.is_empty() {
+            return self.body(body, tail, span);
+        }
+        // Peer references in member code are resolved by GroupScope, not by
+        // these body locals (which do not exist at group construction time).
+        let group = self.cx.group(self, &members)?;
+        self.emit(Op::LetFn(group), span);
+        let scope = self.locals.len();
+        for member in &members {
+            self.bind(member.name);
+        }
+        self.body(body, tail, span)?;
+        self.locals.truncate(scope);
+        self.local_count -= members.len();
+        self.emit(Op::Leave(members.len()), span);
         Ok(())
     }
 

@@ -3,6 +3,7 @@ mod apply;
 mod compiler;
 mod complement;
 mod lazy;
+mod letfn;
 mod reduce;
 mod stream;
 
@@ -17,8 +18,9 @@ use super::{
     check_map_key, concat::Concat, finish_map,
 };
 
-pub(super) use compiler::compile;
+pub(super) use compiler::{bind_letfn, compile};
 use lazy::{Access, Completion, Demand, DemandStep};
+use letfn::{Group, GroupPrototype};
 use reduce::{Reduction, Step};
 
 const MAX_FRAMES: usize = 1024;
@@ -28,6 +30,8 @@ const INSTRUCTIONS_PER_POLL: u8 = 128;
 enum Slot {
     Local(usize),
     Capture(usize),
+    // Only present in a group prototype's capture list, never an Op::Load.
+    Peer(usize),
     This,
 }
 
@@ -93,13 +97,33 @@ impl Function {
 #[derive(Debug)]
 pub(super) struct Closure {
     function: Arc<Function>,
-    captures: Vec<Value>,
+    captures: Captures,
     pub(super) depth: usize,
+}
+
+#[derive(Debug)]
+enum Captures {
+    Lexical(Vec<Value>),
+    Group { group: Arc<Group>, member: usize },
+}
+
+impl Closure {
+    fn capture(&self, index: usize) -> Value {
+        match &self.captures {
+            Captures::Lexical(values) => values[index].clone(),
+            Captures::Group { group, member } => group.capture(*member, index),
+        }
+    }
 }
 
 impl PartialEq for Closure {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
+            || matches!(
+                (&self.captures, &other.captures),
+                (Captures::Group { group: left, member: a }, Captures::Group { group: right, member: b })
+                    if a == b && Arc::ptr_eq(left, right)
+            )
     }
 }
 
@@ -118,7 +142,7 @@ impl Prototype {
         (depth <= MAX_NESTING_DEPTH).then(|| {
             Value::Closure(Arc::new(Closure {
                 function: self.function.clone(),
-                captures,
+                captures: Captures::Lexical(captures),
                 depth,
             }))
         })
@@ -157,6 +181,7 @@ enum Op {
     CheckMapKey,
     Map(usize),
     Closure(Prototype),
+    LetFn(GroupPrototype),
     Builtin(Builtin, usize),
     StatefulBuiltin(Builtin, usize),
     Call {
@@ -215,7 +240,8 @@ impl CodeFrame {
     fn load(&self, slot: Slot) -> Value {
         match slot {
             Slot::Local(index) => self.locals[index].clone(),
-            Slot::Capture(index) => self.closure.captures[index].clone(),
+            Slot::Capture(index) => self.closure.capture(index),
+            Slot::Peer(_) => unreachable!("peer slot belongs to a letfn prototype"),
             Slot::This => Value::Closure(self.closure.clone()),
         }
     }
@@ -638,6 +664,12 @@ fn run_instructions<const TIMED: bool>(
                     .instantiate(|slot| frame.load(slot))
                     .ok_or_else(|| error(nesting_limit()))?,
             ),
+            Op::LetFn(group) => {
+                let members = group
+                    .instantiate(|slot| frame.load(slot))
+                    .ok_or_else(|| error(nesting_limit()))?;
+                frame.locals.extend(members);
+            }
             Op::Builtin(builtin, count) => {
                 if TIMED && writes_output(*builtin) {
                     deadline.check()?;

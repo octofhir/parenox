@@ -814,6 +814,7 @@ impl Evaluation<'_, '_, '_> {
         };
         match core {
             "let" => self.binding_form(form.span, args, recur_arity, bindings::BindingForm::Let),
+            "letfn" => self.letfn(form.span, args, recur_arity),
             "loop" => self.binding_form(form.span, args, None, bindings::BindingForm::Loop),
             "if-let" | "when-let" => self.conditional_let(core, form.span, args, recur_arity),
             "lazy-seq" => {
@@ -1003,6 +1004,29 @@ impl Evaluation<'_, '_, '_> {
             })
             .map_err(|error| self.error(branch.pattern_span, error))
             .and_then(|()| self.body(branch.then, false, recur_arity));
+        self.locals.truncate(scope);
+        result
+    }
+
+    fn letfn(
+        &mut self,
+        span: Span,
+        args: &[Form],
+        recur_arity: Option<usize>,
+    ) -> Result<Outcome, RunError> {
+        let bindings =
+            bindings::LetFn::parse(args, span).map_err(|(span, error)| self.error(span, error))?;
+        let members = vm::bind_letfn(self, &bindings.members, span)?;
+        let scope = self.locals.len();
+        debug_assert_eq!(members.len(), bindings.members.len());
+        self.locals.extend(
+            bindings
+                .members
+                .iter()
+                .zip(members)
+                .map(|(decl, value)| (decl.name.to_owned(), value)),
+        );
+        let result = self.body(bindings.body, false, recur_arity);
         self.locals.truncate(scope);
         result
     }

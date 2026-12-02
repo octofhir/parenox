@@ -88,6 +88,24 @@ a call argument, then prove it is reclaimed after the last root is gone.
 Also test allocation while the caller has live locals, captured values
 and staged arguments. No such cycles exist in this slice.
 
+## Local function groups
+
+`letfn` binds a vector of named function declarations. All names are
+visible in every declaration and in the body, so functions can refer
+to later siblings and call each other recursively. Parameters and
+nested locals can shadow those names. If a name is declared twice,
+the later binding wins; both declarations still compile.
+
+A function that leaves the body retains the group's code and external
+captures. References to siblings are stored as indices rather than
+owning references to other closures. Referring to the same member
+twice yields the same function for equality. Separate evaluations of
+a group create distinct functions.
+
+The same fixed and variadic dispatch rules apply as for `fn`. A
+member's `recur` goes to its own clause; `recur` in the last expression
+of the `letfn` body can still target its surrounding loop or function.
+
 ## Bindings and sequences
 
 `if-let` evaluates its initializer once and tests its truthiness before

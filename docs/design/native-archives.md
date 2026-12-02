@@ -138,10 +138,10 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 ```
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
-Native Parenox resolves the same Maven coordinate and compiles past
-`join`. It exits 1 with empty stdout while compiling `deep-merge`:
-`medley/core.cljc:277:7: Unsupported function or macro: letfn`.
-This is a namespace loading probe, not a successful native run of Medley.
+Native Parenox resolves the same Maven coordinate and reaches the
+local function in the `letfn` of `deep-merge`. It stops inside that body: `medley/core.cljc:282:43: Unsupported function or macro: map?`.
+It exits 1 with empty stdout. This is a namespace loading probe,
+not a successful native run of Medley.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)
 is one of the dependencies declared by the pinned Clojure LSP project.

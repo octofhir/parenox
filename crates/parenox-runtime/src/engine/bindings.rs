@@ -79,6 +79,50 @@ impl<'a> ConditionalLet<'a> {
     }
 }
 
+pub(super) struct LetFn<'a> {
+    pub(super) members: Vec<LetFnMember<'a>>,
+    pub(super) body: &'a [Form],
+}
+
+pub(super) struct LetFnMember<'a> {
+    pub(super) name: &'a str,
+    pub(super) span: Span,
+    pub(super) forms: &'a [Form],
+}
+
+impl<'a> LetFn<'a> {
+    pub(super) fn parse(args: &'a [Form], span: Span) -> Result<Self, SyntaxError> {
+        let Some((bindings, body)) = args.split_first() else {
+            return Err((span, "letfn requires a binding vector".into()));
+        };
+        let Some(bindings) = bindings.vector() else {
+            return Err((bindings.span, "letfn requires a binding vector".into()));
+        };
+        let mut members = Vec::with_capacity(bindings.len());
+        for member in bindings {
+            let forms = match &member.kind {
+                Kind::List(forms) | Kind::Vector(forms) => forms,
+                _ => return Err((member.span, "letfn requires function declarations".into())),
+            };
+            let name = forms
+                .first()
+                .ok_or_else(|| (member.span, "letfn requires a function name".into()))?;
+            let name = binding_name(name).ok_or_else(|| {
+                (
+                    name.span,
+                    "Parenox letfn requires simple symbol names".into(),
+                )
+            })?;
+            members.push(LetFnMember {
+                name,
+                span: member.span,
+                forms,
+            });
+        }
+        Ok(Self { members, body })
+    }
+}
+
 pub(super) enum Pattern<'a> {
     Symbol(&'a str),
     Vector {

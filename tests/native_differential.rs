@@ -1389,3 +1389,90 @@ fn lazy_non_seqable_values_fail_only_when_demanded() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn letfn_groups_and_escaping_members_match_pinned_jvm() {
+    let project = Project::pinned("letfn");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-letfn.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:mutual [:even :odd :even :odd]]\n",
+            "[:escaped 42 true true]\n[:identity [true true false]]\n",
+            "[:shadow :outer [:member :parameter] :outer]\n[:duplicates [:last :last]]\n",
+            "[:arity [:zero [:fixed 1] [:variadic 1 (2 3)]]]\n",
+            "[:member-recur [5000 (:x :y)]]\n[:enclosing-recur 3 3]\n[:empty nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn letfn_errors_match_pinned_effect_timing() {
+    let project = Project::pinned("letfn-errors");
+    for (form, expected_output, jvm_error, native_error) in [
+        (
+            "(letfn [(choose ([] :zero) ([a b] [a b]))]\n\
+               (prn :body) (choose (do (prn :argument) 7)))",
+            ":before\n:body\n:argument\n",
+            "Wrong number of args (1)",
+            "Wrong number of args (1)",
+        ),
+        (
+            "((fn [] (letfn [(choose [a b & xs] xs)]\n\
+                        (prn :body) (choose (do (prn :argument) 7)))))",
+            ":before\n:body\n:argument\n",
+            "Wrong number of args (1)",
+            "Wrong number of args (1)",
+        ),
+        (
+            "(letfn [(valid [] :value) (unused [] (future-global))]\n\
+               (prn :unreached) (valid))\n\
+             (defn future-global [] :too-late)",
+            ":before\n",
+            "Unable to resolve symbol: future-global",
+            "future-global",
+        ),
+        (
+            "(letfn [(looping [n] [(recur n)])] (prn :unreached))",
+            ":before\n",
+            "Can only recur from tail position",
+            "Can only recur from tail position",
+        ),
+        (
+            "(letfn [invalid] (prn :unreached))",
+            ":before\n",
+            "macroexpanding letfn",
+            "letfn",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        assert!(
+            String::from_utf8_lossy(&jvm.stderr).contains(jvm_error),
+            "{form}: {jvm:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&own.stderr).contains(native_error),
+            "{form}: {own:?}"
+        );
+    }
+}

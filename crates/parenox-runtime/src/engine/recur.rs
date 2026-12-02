@@ -2,7 +2,7 @@
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    bindings::{BindingForm, ConditionalLet},
+    bindings::{BindingForm, ConditionalLet, LetFn},
     core::Builtin,
     symbol_location,
 };
@@ -153,6 +153,20 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                         },
                     )?;
                     return body(branch.otherwise, tail, scope);
+                }
+                Some("letfn") => {
+                    let bindings = LetFn::parse(args, expr.span)?;
+                    return body(
+                        bindings.body,
+                        tail,
+                        Scope {
+                            is_bound: &|name| {
+                                bindings.members.iter().any(|member| member.name == name)
+                                    || (scope.is_bound)(name)
+                            },
+                            ..scope
+                        },
+                    );
                 }
                 Some("when" | "when-not") => {
                     if let Some((test, forms)) = args.split_first() {
