@@ -230,6 +230,8 @@ When the editor requests formatting on Enter, Parenox uses the same
 indentation rules to adjust only the current line's leading spaces and tabs.
 It can indent an unfinished collection with missing closing delimiters at
 the end of the buffer, or an intact form separated from a reader error.
+In an unclosed `#?` with complete simple feature/result pairs, Enter
+aligns the next line with the feature names.
 It leaves ambiguous input alone, including
 unterminated strings and the contents of reader discards. Within syntax
 quotes, `~` and `~@` restore code indentation when they leave the last
@@ -335,6 +337,9 @@ It suggests choosing an initial value and does not rewrite the call.
 Both rules check the input, results and default of a recognized JVM
 `case`, not its literal dispatch labels. In a recognized JVM `when-let`,
 they check the test expression and body, not the binding pattern.
+In stock JVM `cond` with complete test/result pairs, the
+`reduce-without-init` rule checks tests and results without expanding
+the macro.
 A single, static `(:refer-clojure :exclude [name ...])` hides only
 the listed unqualified names. It does not hide qualified
 `clojure.core` calls. Other referral shapes and ambiguous names

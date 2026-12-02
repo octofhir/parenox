@@ -180,7 +180,14 @@ fn lint_configured(
                 &unavailable
             }
         });
-        call_rules::check(forms, rules, config, evidence, &mut lint.findings);
+        call_rules::check(
+            forms,
+            error.is_none(),
+            rules,
+            config,
+            evidence,
+            &mut lint.findings,
+        );
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);

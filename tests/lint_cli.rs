@@ -612,30 +612,70 @@ fn clj_kondo_pilot_single_key_in_matches_with_function_contracts() {
 #[test]
 #[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
 fn rewrite_editz_single_key_matches_clj_kondo_in_jvm_modes() {
-    rewrite_single_key_smoke("zip/editz.cljc", &[(85, 26, 34), (98, 43, 46)], &[], "#{}");
+    portable_lint_smoke(
+        &rewrite_clj_source_root(),
+        "zip/editz.cljc",
+        "single-key-in",
+        &[(85, 26, 85, 34), (98, 43, 98, 46)],
+        true,
+        &[],
+        "#{}",
+    );
 }
 
 #[test]
 #[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
 fn rewrite_paredit_single_key_matches_clj_kondo_in_jvm_modes() {
-    rewrite_single_key_smoke(
+    portable_lint_smoke(
+        &rewrite_clj_source_root(),
         "paredit.cljc",
-        &[(144, 34, 45), (241, 35, 44), (753, 36, 47), (757, 41, 44)],
+        "single-key-in",
+        &[
+            (144, 34, 144, 45),
+            (241, 35, 241, 44),
+            (753, 36, 753, 47),
+            (757, 41, 757, 44),
+        ],
+        true,
         &["node.cljc", "zip.cljc"],
         "#{rewrite-clj.node/string-node rewrite-clj.zip/replace rewrite-clj.zip/insert-right}",
     );
 }
 
-fn rewrite_single_key_smoke(
+#[test]
+#[ignore = "requires pinned Malli source and a clj-kondo executable"]
+fn malli_cond_reduce_matches_clj_kondo_in_jvm_modes() {
+    let source =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("PARENOX_MALLI_PILOT"));
+    portable_lint_smoke(
+        &source,
+        "src/malli/transform.cljc",
+        "reduce-without-init",
+        &[(40, 5, 45, 59)],
+        false,
+        &[],
+        "#{}",
+    );
+}
+
+fn rewrite_clj_source_root() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),
+    )
+    .parent()
+    .unwrap()
+    .to_owned()
+}
+
+fn portable_lint_smoke(
+    root: &std::path::Path,
     relative: &str,
-    spans: &[(u64, u64, u64)],
+    rule: &str,
+    spans: &[(u64, u64, u64, u64)],
+    kondo_on_cljs: bool,
     proof_sources: &[&str],
     functions: &str,
 ) {
-    let source = PathBuf::from(
-        std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),
-    );
-    let root = source.parent().unwrap();
     let path = std::path::Path::new(relative)
         .file_name()
         .unwrap()
@@ -663,7 +703,7 @@ fn rewrite_single_key_smoke(
         .unwrap();
     let expected: Vec<_> = spans
         .iter()
-        .map(|&(row, start, end)| (path, "single-key-in", "warning", row, start, row, end))
+        .map(|&(row, start, end_row, end)| (path, rule, "warning", row, start, end_row, end))
         .collect();
     for (branch, features) in [
         ("clj", "[:clj]"),
@@ -674,7 +714,7 @@ fn rewrite_single_key_smoke(
             project.0.join("lint.edn"),
             format!(
                 "{{:cljc-branches :{branch} :function-calls {functions}
-                   :rules {{:empty-do :off :identical-if-literals :off :single-key-in :warning}}}}"
+                   :rules {{:empty-do :off :identical-if-literals :off :{rule} :warning}}}}"
             ),
         )
         .unwrap();
@@ -697,7 +737,7 @@ fn rewrite_single_key_smoke(
 
         let config = format!(
             "{{:cljc {{:features {features}}} :output {{:format :json}}
-               :linters ^:replace {{:single-key-in {{:level :warning}}}}}}"
+               :linters ^:replace {{:{rule} {{:level :warning}}}}}}"
         );
         let theirs = Command::new(&kondo)
             .current_dir(&project.0)
@@ -722,7 +762,12 @@ fn rewrite_single_key_smoke(
         );
         let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
         assert_eq!(theirs["summary"]["files"], 1);
-        assert_eq!(kondo_pilot_findings(&theirs), expected, "{branch}");
+        let expected_kondo = if branch == "cljs" && !kondo_on_cljs {
+            &[][..]
+        } else {
+            expected.as_slice()
+        };
+        assert_eq!(kondo_pilot_findings(&theirs), expected_kondo, "{branch}");
         if branch == "cljs" {
             assert!(ours.is_empty(), "{ours:?}");
         } else {

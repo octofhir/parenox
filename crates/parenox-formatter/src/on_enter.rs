@@ -139,10 +139,14 @@ fn unclosed_prefix(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxN
         UnquoteMark => Unquote,
         UnquoteSplicingMark => UnquoteSplicing,
         NamespacedMapMark => NamespacedMap,
+        ConditionalMark if marker.text() == "#?" => Conditional,
         _ => return None,
     };
     let operand = node.last_child_or_token()?.into_node()?;
     if operand.kind() != Error || usize::from(operand.text_range().end()) != eof {
+        return None;
+    }
+    if kind == Conditional && !complete_conditional_pairs(&operand) {
         return None;
     }
     if kind == NamespacedMap {
@@ -165,6 +169,45 @@ fn unclosed_prefix(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxN
         }
     }
     Some((kind, operand))
+}
+
+// After a finished branch, the next feature belongs one column past the
+// table opener. Don't infer pairs from incomplete or reader-dependent items.
+fn complete_conditional_pairs(table: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+
+    let mut parts = table.children_with_tokens();
+    if !parts.next().is_some_and(|part| part.kind() == OpenParen) {
+        return false;
+    }
+    let mut items = parts.filter(|part| !part.kind().is_trivia());
+    let mut saw_pair = false;
+    while let Some(feature) = items.next() {
+        if !feature.into_token().is_some_and(|token| {
+            token.kind() == Keyword && matches!(token.text(), ":clj" | ":cljs" | ":default")
+        }) || !items.next().is_some_and(|value| {
+            matches!(
+                value.kind(),
+                List | Vector
+                    | Map
+                    | Set
+                    | AnonymousFunction
+                    | Symbol
+                    | Keyword
+                    | String
+                    | Character
+                    | Number
+                    | Boolean
+                    | Nil
+                    | Regex
+                    | SymbolicNumber
+            )
+        }) {
+            return false;
+        }
+        saw_pair = true;
+    }
+    saw_pair
 }
 
 struct Location<'a> {

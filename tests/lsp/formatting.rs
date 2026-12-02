@@ -656,6 +656,14 @@ fn enter_indents_an_unclosed_namespaced_map_in_the_clojure_lsp_pilot() {
     );
 }
 
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    check_enter_inside_unclosed_prefix(&path, "  #?(:clj (Long/parseLong s)", 33, "     ");
+}
+
 fn check_enter_inside_unclosed_prefix_in_pilot(
     relative: &str,
     opening_line: &str,
@@ -665,7 +673,16 @@ fn check_enter_inside_unclosed_prefix_in_pilot(
     let project = std::env::var_os("PARENOX_LSP_PILOT")
         .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
     let path = project.join("lib/src/clojure_lsp").join(relative);
-    let original = fs::read_to_string(&path).unwrap();
+    check_enter_inside_unclosed_prefix(&path, opening_line, split_column, indent);
+}
+
+fn check_enter_inside_unclosed_prefix(
+    path: &std::path::Path,
+    opening_line: &str,
+    split_column: usize,
+    indent: &str,
+) {
+    let original = fs::read_to_string(path).unwrap();
     let filename = path.file_name().unwrap();
     let fixture = Fixture::new(filename.to_str().unwrap());
     let buffer = fixture.0.join("src").join(filename);
@@ -714,7 +731,7 @@ fn check_enter_inside_unclosed_prefix_in_pilot(
     );
     assert_eq!(after, format!("{prefix}\r\n{indent}"));
     assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
 
 #[test]

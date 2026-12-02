@@ -21,6 +21,7 @@ const CORE: &str = "clojure.core/";
 
 pub(super) fn check(
     forms: &[Form],
+    complete: bool,
     rules: RuleLevels<'_>,
     config: &Config,
     function_evidence: Option<&JvmFunctionEvidence>,
@@ -80,6 +81,14 @@ pub(super) fn check(
     {
         names.local_functions.clear();
     }
+    let stock_cond = complete
+        && reduce_without_init.is_some()
+        && names.bare_is_visible
+        // The JVM macro recursively spells clojure.core/cond, even when
+        // the first invocation was bare.
+        && !names.possibly_bound.contains("clojure.core")
+        && inert_namespace_prelude(&forms[0])
+        && body.iter().all(function_evidence::inspectable_core_calls);
     let legacy_functions = function_evidence.is_none();
     let evidence = function_evidence.filter(|evidence| {
         single_key_in.is_some()
@@ -97,6 +106,7 @@ pub(super) fn check(
         config,
         evidence,
         legacy_functions,
+        stock_cond,
         single_key_in,
         reduce_without_init,
         allow_lexical_call_proof: true,
@@ -428,6 +438,7 @@ struct Walk<'a, 'report> {
     config: &'report Config,
     evidence: Option<&'report JvmFunctionEvidence>,
     legacy_functions: bool,
+    stock_cond: bool,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
     allow_lexical_call_proof: bool,
@@ -522,6 +533,18 @@ impl Walk<'_, '_> {
                     self.visit_all(explicit_args);
                     self.visit(seed);
                     self.reduce_without_init = reduce;
+                }
+                return;
+            }
+            (Some("cond"), _) if self.stock_cond && self.allow_lexical_call_proof => {
+                if self.reduce_without_init.is_some()
+                    && let (_, []) = args.as_chunks::<2>()
+                {
+                    // Both tests and the matching results are expression
+                    // positions. This expansion is only for the reduce rule.
+                    let single_key_in = self.single_key_in.take();
+                    self.visit_all(args);
+                    self.single_key_in = single_key_in;
                 }
                 return;
             }

@@ -54,13 +54,41 @@ fn identifier_parts(spelling: &str) -> (Option<&str>, &str) {
         })
 }
 
-pub(super) fn qualified_keyword_result(input: &Type) -> Type {
-    match input {
-        Type::Key(text) => Type::Bool(identifier_parts(text).0.is_some()),
-        Type::Union(parts) => Type::union(parts.iter().map(qualified_keyword_result)),
-        Type::Never => Type::Never,
-        ty if ty.known_intersection(&Type::Keyword) == Some(Type::Never) => Type::Bool(false),
-        _ => Type::Boolean,
+#[derive(Clone, Copy)]
+pub(in crate::checker) enum QualifiedIdentifier {
+    Keyword,
+    KeywordOrSymbol,
+}
+
+impl QualifiedIdentifier {
+    pub(in crate::checker) fn for_name(name: &str) -> Option<Self> {
+        match name {
+            super::CORE_QUALIFIED_KEYWORD => Some(Self::Keyword),
+            super::CORE_QUALIFIED_IDENT => Some(Self::KeywordOrSymbol),
+            _ => None,
+        }
+    }
+
+    pub(in crate::checker) fn subject(self) -> Type {
+        match self {
+            Self::Keyword => Type::Keyword,
+            Self::KeywordOrSymbol => Type::union([Type::Keyword, Type::QualifiedSymbol]),
+        }
+    }
+
+    pub(super) fn result(self, input: &Type) -> Type {
+        match input {
+            Type::Key(text) => Type::Bool(identifier_parts(text).0.is_some()),
+            Type::Sym(text) if matches!(self, Self::KeywordOrSymbol) => {
+                Type::Bool(identifier_parts(text).0.is_some())
+            }
+            Type::QualifiedSymbol => Type::Bool(matches!(self, Self::KeywordOrSymbol)),
+            Type::SimpleSymbol => Type::Bool(false),
+            Type::Union(parts) => Type::union(parts.iter().map(|ty| self.result(ty))),
+            Type::Never => Type::Never,
+            ty if ty.known_intersection(&self.subject()) == Some(Type::Never) => Type::Bool(false),
+            _ => Type::Boolean,
+        }
     }
 }
 

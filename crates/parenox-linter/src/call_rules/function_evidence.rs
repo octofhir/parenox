@@ -118,21 +118,36 @@ pub(super) fn static_namespace(declaration: &Form, clauses: &[Form]) -> bool {
 }
 
 pub(super) fn inspectable(form: &Form) -> bool {
-    inspect(form, false)
+    inspect(form, Boundary::Consumer)
 }
 
-fn inspect(form: &Form, provider_body: bool) -> bool {
-    let nested = |form: &Form| inspect(form, provider_body);
+pub(super) fn inspectable_core_calls(form: &Form) -> bool {
+    inspect(form, Boundary::CoreCalls)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    Consumer,
+    Provider,
+    CoreCalls,
+}
+
+fn inspect(form: &Form, boundary: Boundary) -> bool {
+    let nested = |form: &Form| inspect(form, boundary);
     match &form.kind {
         Kind::Symbol(name) => {
             let (qualifier, member) = name.split_once('/').unwrap_or(("", name));
-            !matches!(name.as_str(), "Var" | "clojure.lang.Var")
+            !(boundary == Boundary::CoreCalls && namespace_interop(qualifier, member))
+                && !matches!(name.as_str(), "Var" | "clojure.lang.Var")
                 && !matches!(qualifier, "Var" | "clojure.lang.Var")
                 && !matches!(
                     member.trim_start_matches('.'),
                     "setMacro" | "setMeta" | "resetMeta" | "bindRoot" | "unbindRoot" | "alterRoot"
                 )
-                && !namespace_sensitive_value(name)
+                // CoreCalls has separately excluded a redirected clojure.core
+                // qualifier. A call such as library/eval is not a stock mutator.
+                && !((boundary != Boundary::CoreCalls || matches!(qualifier, "" | "clojure.core"))
+                    && namespace_sensitive_value(name))
                 && !matches!(
                     member,
                     "var"
@@ -145,7 +160,7 @@ fn inspect(form: &Form, provider_body: bool) -> bool {
                         | "reset-meta!"
                         | "import"
                 )
-                && !(provider_body
+                && !(boundary == Boundary::Provider
                     && matches!(
                         member,
                         "def" | "defn" | "defn-" | "defmacro" | "set!" | "with-redefs"
@@ -153,6 +168,9 @@ fn inspect(form: &Form, provider_body: bool) -> bool {
         }
         Kind::Metadata(meta, form) => inert_body_metadata(meta) && nested(form),
         Kind::Tagged(_, _) | Kind::Conditional { .. } => false,
+        Kind::List(forms) if boundary == Boundary::CoreCalls => {
+            inert_declaration_attributes(forms) && forms.iter().all(nested)
+        }
         Kind::List(forms)
         | Kind::Vector(forms)
         | Kind::Map(forms)
@@ -162,6 +180,54 @@ fn inspect(form: &Form, provider_body: bool) -> bool {
         Kind::Quote(form) | Kind::SyntaxQuote(form) | Kind::Unquote { form, .. } => nested(form),
         _ => true,
     }
+}
+
+fn namespace_interop(qualifier: &str, member: &str) -> bool {
+    let namespace_class = |name| matches!(name, "Namespace" | "clojure.lang.Namespace");
+    namespace_class(qualifier)
+        || namespace_class(member.trim_end_matches('.'))
+        || matches!(
+            member.trim_start_matches('.'),
+            "refer"
+                | "unmap"
+                | "intern"
+                | "importClass"
+                | "addAlias"
+                | "removeAlias"
+                | "findOrCreate"
+        )
+}
+
+fn inert_declaration_attributes(forms: &[Form]) -> bool {
+    let [head, _, tail @ ..] = forms else {
+        return true;
+    };
+    if !matches!(
+        head.symbol()
+            .map(|name| name.strip_prefix(CORE).unwrap_or(name)),
+        Some("defn" | "defn-" | "defmacro")
+    ) {
+        return true;
+    }
+    let tail = strip_first(tail, Form::is_string);
+    let body = if let [attribute, rest @ ..] = tail
+        && attribute.map().is_some()
+    {
+        if !inert_body_metadata(attribute) {
+            return false;
+        }
+        rest
+    } else {
+        tail
+    };
+    // Only multi-arity declarations may end in an attribute map. A map at
+    // the end of a single-arity body is an ordinary computed result.
+    !matches!(
+        body.first().map(|form| &form.without_metadata().kind),
+        Some(Kind::List(_))
+    ) || body
+        .last()
+        .is_none_or(|form| form.map().is_none() || inert_body_metadata(form))
 }
 
 fn provider_functions(
@@ -195,7 +261,9 @@ fn provider_functions(
                 .then_some(spelling.as_str())
         })?;
         if !matches!(core_head, "defn" | "defn-" | "defmacro")
-            || !items[1..].iter().all(|form| inspect(form, true))
+            || !items[1..]
+                .iter()
+                .all(|form| inspect(form, Boundary::Provider))
         {
             return None;
         }

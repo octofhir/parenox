@@ -87,3 +87,28 @@ fn enter_recovers_statically_prefixed_maps_but_not_damaged_namespaces() {
         );
     }
 }
+
+#[test]
+fn enter_indents_only_complete_pairs_in_an_open_reader_conditional() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("#?(:clj (inc n)\r\n\t|", Some(3)),
+        ("   #? (:clj [x] :default {:x 1}\r\n\t|", Some(7)),
+        ("#?(clj [x]\r\n\t|", None),
+        ("#?(:else [x]\r\n\t|", None),
+        ("#?(:bb [x]\r\n\t|", None),
+        ("#?(:clj 1 :cljs\r\n\t|", None),
+        ("#?(:clj #?(:cljs x)\r\n\t|", None),
+        ("#?(:clj #_ignored [x]\r\n\t|", None),
+        ("#?(:clj [x}\r\n\t|", None),
+        ("[#?@(:clj [x]\r\n\t|", None),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let source = buffer.replacen('|', "", 1);
+        assert_eq!(
+            indent_after_enter(&source, Language::Clojure, &options, cursor),
+            expected.map(|spaces| (cursor - 1..cursor, " ".repeat(spaces))),
+            "{buffer:?}"
+        );
+    }
+}

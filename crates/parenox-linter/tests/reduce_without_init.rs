@@ -295,3 +295,120 @@ fn core_exclusions_are_selected_per_jvm_branch() {
     let excluded = source.replace(":exclude [replace]", ":exclude (reduce)");
     assert!(findings(&excluded, Language::Cljc).is_empty());
 }
+
+#[test]
+fn visits_stock_cond_test_and_result_positions_in_order() {
+    let source = r#"(ns checks (:require [other :as o]))
+(defn revise [xs]
+  (cond (reduce test xs) (reduce result xs)
+        xs (cond :else (reduce nested-result xs))
+        :else (clojure.core/reduce fallback xs))
+  (cond xs (reduce with-init nil xs))
+  (cond xs (reduce wrong-arity xs) (reduce unmatched xs))
+  (cond xs (opaque-macro (reduce opaque-body xs)))
+  (opaque-macro (cond xs (reduce unknown-context xs)))
+  '(cond xs (reduce quoted xs))
+  (quote (cond xs (reduce also-quoted xs)))
+  #_(cond xs (reduce discarded xs))
+  (cond xs (get-in {} [:different-rule]))
+  (o/eval xs)
+  {:result (o/calculate xs)})
+(defn multi-arity-with-literal-attrs ([x] x) ([] nil) {:added "1.0"})
+"#;
+    let config =
+        Config::from_edn("{:rules {:reduce-without-init :warning :single-key-in :warning}}")
+            .unwrap();
+    let hits = lint_with_config(source, Language::Clojure, &config);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| {
+                (
+                    hit.code,
+                    &source[hit.span.start.offset..hit.span.end.offset],
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (RULE, "(reduce test xs)"),
+            (RULE, "(reduce result xs)"),
+            (RULE, "(reduce nested-result xs)"),
+            (RULE, "(clojure.core/reduce fallback xs)"),
+        ]
+    );
+}
+
+#[test]
+fn respects_referred_shadowed_or_rebound_cond_and_recursive_qualifier() {
+    for ns in [
+        "(ns checks (:require [other :refer [cond]]))",
+        "(ns checks (:require [other :refer [select] :rename {select cond}]))",
+        "(ns checks (:refer-clojure :exclude [cond]))",
+        "(ns checks) (defmacro cond [& _] nil)",
+    ] {
+        let source = format!(
+            "{ns} (cond xs (reduce wrong xs)) (clojure.core/cond xs (reduce qualified xs))"
+        );
+        assert_eq!(sites(&source), ["(reduce qualified xs)"], "{source}");
+    }
+
+    let source = r#"(ns checks)
+(defn revise [xs]
+  (let [cond user-cond reduce user-reduce]
+    (cond xs (clojure.core/reduce wrong xs))
+    (clojure.core/cond xs (reduce also-wrong xs)
+                       :else (clojure.core/reduce qualified xs))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce qualified xs)"]);
+
+    for prefix in [
+        "(ns checks (:require [other :as clojure.core]))",
+        "(ns checks) (apply ns-unmap [*ns* 'cond])",
+        "(ns checks) (with-redefs [clojure.core/cond opaque-chooser] nil)",
+        "(ns checks) (.setMacro (clojure.lang.Var/find 'clojure.core/cond))",
+        "(ns checks) (def ^{:probe (setup)} probe nil)",
+        "(ns checks) (defn probe {:probe (setup)} [] nil)",
+        "(ns checks) (defn probe ([] nil) {:probe (setup)})",
+        "(ns checks) (defn probe \"Doc.\" {:added \"1.0\"} ([] nil) {:probe (setup)})",
+        r#"(ns checks) (defmacro opaque [& _] nil)
+           (.refer (clojure.lang.Namespace/find 'checks) (symbol "cond")
+             (.findInternedVar (clojure.lang.Namespace/find 'checks) 'opaque))"#,
+        r#"(ns checks (:require [other]))
+           (.addAlias (clojure.lang.Namespace/find 'checks)
+             (symbol "clojure.core") (clojure.lang.Namespace/find 'other))"#,
+        r#"(ns checks) (. (external-namespace) addAlias (symbol "clojure.core") other)"#,
+        "(ns checks) (Namespace/find 'checks)",
+    ] {
+        let source = format!("{prefix} (cond false nil :else (reduce unsafe xs))");
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+    assert!(sites("(ns checks) (cond xs (reduce incomplete xs)) (").is_empty());
+}
+
+#[test]
+fn cond_preserves_selected_jvm_branches_and_does_not_enter_external_models() {
+    let source = r#"(ns checks (:require [foreign :as f]))
+(defn revise [xs]
+  #?(:clj (cond xs (reduce stock xs))
+     :cljs (cond xs (reduce js xs)))
+  (f/wrapped (cond xs (reduce model-opaque xs))))
+"#;
+    for (branch, expected) in [
+        (":clj", &["(reduce stock xs)"][..]),
+        (":both", &["(reduce stock xs)"][..]),
+        (":cljs", &[][..]),
+    ] {
+        let config = Config::from_edn(&format!(
+            "{{:rules {{:reduce-without-init :warning}} :cljc-branches {branch}
+               :macro-body-after {{foreign/wrapped 0}}}}"
+        ))
+        .unwrap();
+        let hits = lint_with_config(source, Language::Cljc, &config);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| &source[hit.span.start.offset..hit.span.end.offset])
+                .collect::<Vec<_>>(),
+            expected,
+            "{branch}"
+        );
+    }
+}
