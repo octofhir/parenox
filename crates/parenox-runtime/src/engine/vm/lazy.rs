@@ -2,7 +2,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use super::{Builtin, CallSite, Deadline, RunError, Span, Value, apply, pop};
+use super::{Builtin, CallSite, CodeFrame, Deadline, RunError, Span, Value, apply::LazyCall, pop};
 use crate::engine::lazy::{LazyMapId, LazyMaps};
 
 pub(super) enum Access {
@@ -10,7 +10,7 @@ pub(super) enum Access {
     Seq(usize),
     Count,
     Empty,
-    Apply { target: Value, prefix: Vec<Value> },
+    Apply(LazyCall),
 }
 
 impl Access {
@@ -31,14 +31,15 @@ impl Access {
         match self {
             Self::Item(skip) | Self::Seq(skip) => (id.offset() + skip + 1).min(len),
             Self::Empty => (id.offset() + 1).min(len),
-            Self::Count | Self::Apply { .. } => len,
+            Self::Count => len,
+            Self::Apply(call) => id.offset() + call.forced_tail,
         }
     }
 }
 
 pub(super) enum Completion {
     Value(Value),
-    Apply { target: Value, args: Vec<Value> },
+    Apply(CodeFrame),
 }
 
 pub(super) enum DemandStep {
@@ -111,7 +112,7 @@ impl Demand {
 
     pub(super) fn complete<const TIMED: bool>(
         &mut self,
-        maps: &LazyMaps,
+        maps: &mut LazyMaps,
         deadline: Deadline,
     ) -> Result<Completion, RunError> {
         let id = self.id;
@@ -128,10 +129,10 @@ impl Demand {
             }
             Access::Count => Value::Integer((len - id.offset()) as i64),
             Access::Empty => Value::Bool(id.offset() == len),
-            Access::Apply { target, prefix } => {
-                let args =
-                    apply::append::<TIMED>(prefix, maps.realized_tail(id), &self.site(), deadline)?;
-                return Ok(Completion::Apply { target, args });
+            Access::Apply(call) => {
+                return call
+                    .prepare::<TIMED>(id, self.base, maps, &self.site(), deadline)
+                    .map(Completion::Apply);
             }
         };
         Ok(Completion::Value(value))

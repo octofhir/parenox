@@ -973,18 +973,18 @@ fn apply_forces_a_finite_map_before_fixed_arity_error() {
 }
 
 #[test]
-fn rejects_lazy_map_as_an_apply_tail_for_variadic_functions() {
-    let project = Project::new("lazy-apply-variadic");
+fn rejects_lazy_map_as_an_apply_tail_for_builtins_without_forcing_it() {
+    let project = Project::new("lazy-apply-builtin");
     fs::write(
         project.0.join(SCRIPT),
-        "(apply (fn [& xs] (prn xs)) (map inc '(1 2)))",
+        "(apply + (map #(do (prn :not-called) %) '(1 2)))",
     )
     .unwrap();
     let own = project.run("parenox", &[]);
     assert_eq!(own.status.code(), Some(1), "{own:?}");
     assert!(own.stdout.is_empty(), "{own:?}");
     let stderr = String::from_utf8_lossy(&own.stderr);
-    assert!(stderr.contains("variadic"), "{stderr}");
+    assert!(stderr.contains("requires a compiled function"), "{stderr}");
 }
 
 #[test]
@@ -1014,4 +1014,126 @@ fn every_short_circuits_like_pinned_jvm() {
     assert_eq!(own.status, jvm.status, "{own:?}");
     assert_eq!(own.stdout, jvm.stdout, "{own:?}");
     assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn complement_captures_predicates_and_matches_pinned_truthiness() {
+    let project = Project::pinned("complement");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-complement.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:predicate nil]\n[:predicate (false)]\n[:predicate (0 nil)]\n",
+            "[:predicate ([] 1 2)]\n[:negated true true false false]\n",
+            "[:before false false]\n[:after true true]\n[:builtin false true]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn complement_reports_call_errors_after_argument_effects() {
+    let project = Project::pinned("complement-errors");
+    for (form, expected_output, jvm_error, native_error) in [
+        (
+            "(let [f (complement nil)] (prn :created) (f (do (prn :argument) 1)))",
+            b":created\n:argument\n".as_slice(),
+            "NullPointerException",
+            "value is not a supported function",
+        ),
+        (
+            "(let [f (complement (fn [x] (prn x)))]\n\
+               (prn :created) (f (do (prn :first) 1) (do (prn :second) 2) (do (prn :third) 3)))",
+            b":created\n:first\n:second\n:third\n".as_slice(),
+            "Wrong number of args (3)",
+            "Wrong number of args (3)",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        assert!(
+            String::from_utf8_lossy(&jvm.stderr).contains(jvm_error),
+            "{form}: {jvm:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&own.stderr).contains(native_error),
+            "{form}: {own:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn apply_variadic_lazy_tail_bounds_and_memoization_match_pinned_jvm() {
+    let project = Project::pinned("lazy-variadic");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-lazy-variadic.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:step 0]\n[:step 1]\n:body\n[:rest-only :unused]\n",
+            "[:step 0]\n[:step 1]\n[:step 2]\n[:step 3]\n[:body 0 1 false]\n[:two :unused]\n",
+            "[:step 0]\n[:step 1]\n[:step 2]\n[:body :a 0 false]\n[:prefix-one :unused]\n",
+            "[:step 0]\n[:step 1]\n[:body :a :b false]\n[:prefix-two :unused]\n",
+            "[:step 0]\n[:step 1]\n[:body 0 1 true]\n[:exact-two :unused]\n",
+            "[:fixed-zero :fixed-zero]\n[:step 7]\n[:fixed-one [:fixed-one 7]]\n",
+            "[:step 8]\n[:step 9]\n[:step 10]\n[:var-overload [:variadic 8 9]]\n",
+            "[:step 0]\n[:body :a :b]\n:returned\n[:step 1]\n[:tail :prefix 0 0 1 1]\n",
+            "[:vector-step 0]\n[:vector-step 31]\n[:vector-first 1]\n",
+            "[:vector-step 32]\n[:vector-count 34]\n",
+            "[:step 0]\n[:step 1]\n[:step 2]\n[:step 3]\n[:read 0 1]\n[:composed false]\n",
+            "[:step 0]\n[:body :a :b]\n:returned-four\n[:step 1]\n",
+            "[:tail-four :first-prefix :second-prefix 0 1 0]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn apply_variadic_short_lazy_tail_reports_arity_like_pinned_jvm() {
+    let project = Project::pinned("lazy-variadic-arity");
+    fs::write(
+        project.0.join(SCRIPT),
+        "(apply (fn [a b & xs] (prn :unreached a b xs)) (map #(do (prn [:step %]) %) '(7)))",
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    let own = project.run("parenox", &[]);
+    assert_eq!(jvm.status.code(), Some(1), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(jvm.stdout, b"[:step 7]\n", "{jvm:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    for output in [jvm, own] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Wrong number of args (1)"), "{stderr}");
+    }
 }

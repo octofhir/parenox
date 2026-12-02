@@ -1,7 +1,10 @@
 //! Prepare a call from already evaluated arguments; invoke dispatches the result.
-use std::vec::IntoIter;
+use std::{sync::Arc, vec::IntoIter};
 
-use super::{CallSite, Deadline, INSTRUCTIONS_PER_POLL, RunError, Value};
+use super::{
+    Arity, CallSite, Closure, CodeFrame, Deadline, INSTRUCTIONS_PER_POLL, Method, RunError, Value,
+};
+use crate::engine::lazy::{LazyMapId, LazyMaps};
 
 fn split(
     args: Vec<Value>,
@@ -49,20 +52,108 @@ pub(super) fn spread<const TIMED: bool>(
     ))
 }
 
-pub(super) fn lazy_prefix(
-    args: Vec<Value>,
-    site: &CallSite<'_>,
-) -> Result<(Value, Vec<Value>), RunError> {
-    let (target, prefix, tail) = split(args, site)?;
-    debug_assert!(matches!(tail, Value::LazyMap(_)));
-    let unsupported = match &target {
-        Value::Closure(closure) if closure.function.fixed_only() => {
-            return Ok((target, prefix.collect()));
+pub(super) struct LazyCall {
+    closure: Arc<Closure>,
+    prefix: Vec<Value>,
+    // The full tail is needed for fixed-only closures and short calls.
+    variadic: Option<Method>,
+    pub(super) forced_tail: usize,
+}
+
+impl LazyCall {
+    pub(super) fn new(
+        args: Vec<Value>,
+        site: &CallSite<'_>,
+        maps: &LazyMaps,
+    ) -> Result<(LazyMapId, Self), RunError> {
+        let (target, prefix, tail) = split(args, site)?;
+        let Value::Closure(closure) = target else {
+            return Err(site.error(
+                site.span,
+                "Parenox apply with a lazy map requires a compiled function".into(),
+            ));
+        };
+        let Value::LazyMap(id) = tail else {
+            unreachable!("lazy apply tail");
+        };
+        let tail_len = maps.len(id) - id.offset();
+        let prefix: Vec<_> = prefix.collect();
+        let forced_tail = if let Some(required) = closure.function.variadic_arity() {
+            // RestFn.applyTo counts at most required+1 arguments, but calls
+            // next once more. apply's seq/spread also touches the first
+            // mapped value when there are no explicit args, or four or more.
+            let initial = usize::from(prefix.is_empty() || prefix.len() >= 4);
+            initial
+                .max((required + 2).saturating_sub(prefix.len()))
+                .min(tail_len)
+        } else {
+            tail_len
+        };
+        let total = prefix.len() + tail_len;
+        let variadic = closure
+            .function
+            .select(total)
+            .filter(|method| matches!(method.arity, Arity::Variadic(required) if total > required));
+        Ok((
+            id,
+            Self {
+                closure,
+                prefix,
+                variadic,
+                forced_tail,
+            },
+        ))
+    }
+
+    pub(super) fn prepare<const TIMED: bool>(
+        self,
+        id: LazyMapId,
+        base: usize,
+        maps: &mut LazyMaps,
+        site: &CallSite<'_>,
+        deadline: Deadline,
+    ) -> Result<CodeFrame, RunError> {
+        let Self {
+            closure,
+            mut prefix,
+            variadic,
+            ..
+        } = self;
+        let error = |message| site.error(site.span, message);
+        if let Some(method) = variadic {
+            let Arity::Variadic(required) = method.arity else {
+                unreachable!("lazy variadic plan");
+            };
+            let explicit_rest = if prefix.len() > required {
+                prefix.split_off(required)
+            } else {
+                Vec::new()
+            };
+            let consumed = required - prefix.len();
+            for index in 0..consumed {
+                prefix.push(
+                    maps.value(id.advance(index))
+                        .expect("required lazy arguments were forced")
+                        .clone(),
+                );
+            }
+            if TIMED {
+                deadline.check()?;
+            }
+            let rest = maps
+                .prepend(explicit_rest, id.advance(consumed))
+                .map_err(error)?;
+            prefix.push(rest);
+            return Ok(CodeFrame::for_method(closure, method, prefix, base));
         }
-        Value::Closure(_) => "Parenox apply with a lazy map does not support variadic functions",
-        _ => "Parenox apply with a lazy map requires a fixed-arity closure",
-    };
-    Err(site.error(site.span, unsupported.into()))
+
+        for segment in maps.realized_tail(id) {
+            if !segment.is_empty() {
+                prefix = append::<TIMED>(prefix, segment, site, deadline)?;
+            }
+        }
+        CodeFrame::new(closure, prefix, base).map_err(error)
+    }
 }
 
 pub(super) fn append<const TIMED: bool>(

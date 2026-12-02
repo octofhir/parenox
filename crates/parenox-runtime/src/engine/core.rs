@@ -10,6 +10,7 @@ pub(super) enum Builtin {
     Equal,
     NotEqual,
     Not,
+    Complement,
     IsNil,
     IsInstance,
     IsZero,
@@ -61,6 +62,7 @@ impl Builtin {
             "=" => Self::Equal,
             "not=" => Self::NotEqual,
             "not" => Self::Not,
+            "complement" => Self::Complement,
             "nil?" => Self::IsNil,
             "instance?" => Self::IsInstance,
             "zero?" => Self::IsZero,
@@ -110,7 +112,12 @@ impl Builtin {
     pub(super) fn requires_dispatch(self) -> bool {
         matches!(
             self,
-            Self::Reduce | Self::ReduceKv | Self::Every | Self::Map | Self::Apply
+            Self::Reduce
+                | Self::ReduceKv
+                | Self::Every
+                | Self::Map
+                | Self::Apply
+                | Self::Complement
         )
     }
 
@@ -398,7 +405,12 @@ impl Builtin {
                 [value, metadata] => value.with_meta(metadata),
                 _ => Err(arity("with-meta", args.len())),
             },
-            Self::Reduce | Self::ReduceKv | Self::Every | Self::Map | Self::Apply => {
+            Self::Reduce
+            | Self::ReduceKv
+            | Self::Every
+            | Self::Map
+            | Self::Apply
+            | Self::Complement => {
                 unreachable!("builtin requires VM dispatch")
             }
             Self::Vector => Value::vector(args.to_vec())

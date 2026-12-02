@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:171:15: Unsupported function or macro: complement"
+            "medley-1.9.0.jar!/medley/core.cljc:187:16: Unable to resolve symbol: clojure.lang.PersistentQueue/EMPTY"
         ),
         "{error}"
     );

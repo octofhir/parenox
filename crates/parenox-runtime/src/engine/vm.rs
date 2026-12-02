@@ -1,6 +1,7 @@
 //! In-process VM for compiled function bodies.
 mod apply;
 mod compiler;
+mod complement;
 mod lazy;
 mod reduce;
 
@@ -66,10 +67,13 @@ struct Function {
 }
 
 impl Function {
-    fn fixed_only(&self) -> bool {
+    fn variadic_arity(&self) -> Option<usize> {
         std::iter::once(&self.first)
             .chain(&self.overloads)
-            .all(|method| matches!(method.arity, Arity::Fixed(_)))
+            .find_map(|method| match method.arity {
+                Arity::Fixed(_) => None,
+                Arity::Variadic(required) => Some(required),
+            })
     }
 
     fn select(&self, count: usize) -> Option<Method> {
@@ -193,12 +197,17 @@ impl CodeFrame {
                 Value::list(rest).ok_or_else(nesting_limit)?
             });
         }
-        Ok(Self {
+        Ok(Self::for_method(closure, method, locals, base))
+    }
+
+    fn for_method(closure: Arc<Closure>, method: Method, locals: Vec<Value>, base: usize) -> Self {
+        debug_assert_eq!(locals.len(), method.arity.slots());
+        Self {
             closure,
             pc: method.entry,
             base,
             locals,
-        })
+        }
     }
 
     fn load(&self, slot: Slot) -> Value {
@@ -316,33 +325,34 @@ fn invoke<const TIMED: bool>(
             Value::Builtin(Builtin::Apply) => {
                 // apply marshals arguments, not a VM frame. Continue with the
                 // same dispatcher and frame limit even when the target is apply.
-                (target, args) = if let Some(Value::LazyMap(id)) = args.last() {
-                    let id = *id;
+                if matches!(args.last(), Some(Value::LazyMap(_))) {
                     if TIMED {
                         deadline.check()?;
                     }
-                    let (target, prefix) = apply::lazy_prefix(args, &site)?;
-                    let mut demand = Demand::new(
-                        id,
-                        Access::Apply { target, prefix },
-                        &site,
-                        base,
-                        &engine.lazy_maps,
-                    );
+                    site.check_depth(depth)?;
+                    let (id, call) = apply::LazyCall::new(args, &site, &engine.lazy_maps)?;
+                    let mut demand =
+                        Demand::new(id, Access::Apply(call), &site, base, &engine.lazy_maps);
                     if !demand.ready(&engine.lazy_maps) {
-                        site.check_depth(depth)?;
                         return Ok(Dispatch::Frame(Frame::Demand(Box::new(demand))));
                     }
-                    let Completion::Apply { target, args } =
-                        demand.complete::<TIMED>(&engine.lazy_maps, deadline)?
+                    let Completion::Apply(frame) =
+                        demand.complete::<TIMED>(&mut engine.lazy_maps, deadline)?
                     else {
                         unreachable!("lazy apply completion");
                     };
-                    (target, args)
-                } else {
-                    apply::spread::<TIMED>(args, &site, deadline)?
-                };
+                    return Ok(Dispatch::Frame(Frame::Code(frame)));
+                }
+                (target, args) = apply::spread::<TIMED>(args, &site, deadline)?;
                 continue;
+            }
+            Value::Builtin(Builtin::Complement) => {
+                if TIMED {
+                    deadline.check()?;
+                }
+                complement::create(args, &site)
+                    .map(Dispatch::Value)
+                    .map_err(error)
             }
             Value::Builtin(Builtin::Map) => {
                 if TIMED {
@@ -384,7 +394,7 @@ fn invoke<const TIMED: bool>(
                         return Ok(Dispatch::Frame(Frame::Demand(Box::new(demand))));
                     }
                     let Completion::Value(value) =
-                        demand.complete::<TIMED>(&engine.lazy_maps, deadline)?
+                        demand.complete::<TIMED>(&mut engine.lazy_maps, deadline)?
                     else {
                         unreachable!("lazy primitive completion");
                     };
@@ -474,7 +484,7 @@ fn run_instructions<const TIMED: bool>(
                 if !demand.entered {
                     demand.entered = true;
                     if parents.iter().any(|frame| {
-                        matches!(frame, Frame::Demand(parent) if parent.id.same_map(demand.id))
+                        matches!(frame, Frame::Demand(parent) if engine.lazy_maps.same_source(parent.id, demand.id))
                     }) {
                         return Err(demand.error("Parenox recursive lazy map realization is unsupported"));
                     }
@@ -501,21 +511,10 @@ fn run_instructions<const TIMED: bool>(
                         }
                         stack.push(value);
                     }
-                    DemandStep::Complete(Completion::Apply { target, args }) => {
-                        let dispatch = invoke::<TIMED>(
-                            target,
-                            args,
-                            demand.site(),
-                            (depth - 1, stack.len()),
-                            deadline,
-                            output,
-                            engine,
-                        )?;
-                        frames.pop();
-                        dispatch.schedule(&mut frames, &mut stack);
-                        if frames.is_empty() {
-                            return Ok(pop(&mut stack));
-                        }
+                    DemandStep::Complete(Completion::Apply(frame)) => {
+                        // Replace the temporary demand, preserving both the
+                        // caller's operands and the usual call depth limit.
+                        *frames.last_mut().expect("apply demand frame") = Frame::Code(frame);
                     }
                 }
                 continue;

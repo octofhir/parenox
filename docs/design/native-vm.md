@@ -129,8 +129,10 @@ The dispatcher calls the mapper on the same VM stack and under the
 same deadline as the consumer. It publishes only completed chunks.
 A later native evaluation can retry a failed chunk; the pinned JVM
 discards the failed thunk instead. Recursive demand for an in-progress
-chunk is an error. The session owns at most 1024 map plans and 262144
-memoized items. Handles do not own those plans or form reference cycles.
+chunk is an error. The session owns at most 1024 map plans and prefixed
+views in total. The 262144-item budget covers both memoized results and
+explicit arguments stored before a lazy tail. Handles do not own these
+plans or form reference cycles.
 
 Mapping multiple collections, mapping an already lazy sequence, map
 transducers, and direct printing and structural comparison of lazy
@@ -161,13 +163,28 @@ calls the predicate left to right and stops at the first false or
 `nil` result. An empty input returns true without calling the predicate.
 A map passes actual entries, not vectors, to the predicate.
 
+`complement` captures the predicate value. The returned function calls
+it with the original arguments, then negates its Clojure truthiness.
+Wrapping does not call the predicate. It must be a supported callable
+when invoked, and its reads of Vars still see their current values.
+Calls with more than two arguments use the same `apply` path as a
+Clojure function.
+
 `apply` evaluates its arguments before spreading the final list,
 vector, map entry or `nil`. It forwards fixed arguments first.
 The resulting call uses the ordinary VM dispatcher and does not
-reenter the Rust stack. If the last argument is a lazy map, `apply`
-supports fixed-arity closures and realizes the tail before the call
-or arity error. Variadic closures and built-ins do not support this
-lazy tail.
+reenter the Rust stack. A lazy map tail is supported for compiled
+functions, not for built-ins. A function with only fixed clauses
+realizes the entire tail before the call or arity error. For a function
+with a variadic clause, the dispatcher examines only the prefix needed
+by the pinned JVM's bounded argument count. Chunked inputs still
+realize a whole chunk when touched.
+
+An exact fixed overload takes precedence. Otherwise, a valid variadic
+call binds its required arguments and passes through the unconsumed
+tail. Surplus explicit arguments precede that tail without realizing
+it. The original sequence and these views use the same memo. A variadic
+call with no rest arguments still binds `nil`.
 
 ## Maps and metadata
 
@@ -328,15 +345,8 @@ loaded code use `library.jar!/namespace/file.clj` and the original source
 position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
-With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles `assoc-some`, `update-existing-in` and
-the map reduction helper. It stops while compiling `map-vals` at
-`medley/core.cljc:130:14: Unsupported function or macro: every?`.
-It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
-loads the same archive and prints `2` from
-`(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.
-This verifies the current Maven and source loading boundary, not Medley
-compatibility. See the [published artifact probe](native-archives.md#published-artifact-probes).
+The [published Medley probe](native-archives.md#published-artifact-probes)
+records where namespace loading stops in the unmodified Maven artifact.
 
 ## Application entry point
 

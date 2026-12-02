@@ -137,11 +137,11 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
   cargo test --locked --test native_archive published_cached_medley_maven -- --ignored
 ```
 
-JVM Clojure prints `2` from `find-first` and exits 0. Native Parenox
-resolves the same Maven coordinate, compiles past `every?`, `#()`
-and `map` in `map-vals`, then stops at `complement` in `remove-kv`
-(`medley/core.cljc:171:15`, exit 1, empty stdout). This is a namespace
-loading probe, not a successful native run of Medley.
+JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
+Native Parenox resolves the same Maven coordinate and compiles past
+`complement` in `remove-kv`. It exits 1 with empty stdout while compiling
+`queue`: `medley/core.cljc:187:16: Unable to resolve symbol: clojure.lang.PersistentQueue/EMPTY`.
+This is a namespace loading probe, not a successful native run of Medley.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)
 is one of the dependencies declared by the pinned Clojure LSP project.
