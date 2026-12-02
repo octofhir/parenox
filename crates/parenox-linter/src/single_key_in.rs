@@ -1,11 +1,14 @@
 //! Single-key paths in known JVM expression positions. No macro expansion.
 
+mod test_imports;
+
 use std::collections::BTreeSet;
 
 use parenox_frontend::reader::{Form, Kind};
 
 use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Finding, Level, function_bodies, strip_first};
+use test_imports::{TestForm, TestImports};
 
 const CORE: &str = "clojure.core/";
 
@@ -13,18 +16,25 @@ pub(super) fn check(forms: &[Form], level: Level, findings: &mut Vec<Finding>) {
     let Some((name, clauses, body)) = leading_namespace(forms) else {
         return;
     };
-    if name == "clojure.core" || single_namespace(forms).is_none() {
+    if matches!(name, "clojure.core" | "clojure.test") || single_namespace(forms).is_none() {
         return;
     }
     let mut names = WrittenNames {
         bare_is_visible: !clauses.iter().any(unknown_core_imports),
         ..WrittenNames::default()
     };
-    if !forms.iter().all(|form| names.collect(form)) {
+    if !body.iter().all(|form| names.collect(form)) {
+        return;
+    }
+    // Refers are written in the ns form, so only body bindings can shadow
+    // an otherwise unambiguous test import here.
+    let tests = TestImports::from_clauses(clauses, names.bare_is_visible, &names.possibly_bound);
+    if !names.collect(&forms[0]) {
         return;
     }
     Walk {
         names,
+        tests,
         level,
         findings,
     }
@@ -123,7 +133,6 @@ impl<'a> WrittenNames<'a> {
                     | "ns-unmap"
                     | "ns-unalias"
                     | "intern"
-                    | "with-redefs"
                     | "with-redefs-fn"
                     | "alter-var-root"
             ) {
@@ -132,6 +141,8 @@ impl<'a> WrittenNames<'a> {
         } else if !self.collect(head) {
             return false;
         }
+        // The walk leaves with-redefs opaque. Still collect its binding names,
+        // but a scoped redefinition need not silence unrelated forms.
         args.iter().all(|form| self.collect(form))
     }
 
@@ -148,6 +159,7 @@ impl<'a> WrittenNames<'a> {
 
 struct Walk<'a, 'report> {
     names: WrittenNames<'a>,
+    tests: TestImports<'a>,
     level: Level,
     findings: &'report mut Vec<Finding>,
 }
@@ -196,6 +208,10 @@ impl Walk<'_, '_> {
             ("fn*", _) => return self.visit_fn(args),
             _ => {}
         }
+        if let Some(test) = self.tests.resolve(spelling) {
+            self.visit_test(test, args);
+            return;
+        }
         // Do not inspect argument data under unknown macros.
         match (self.names.core_name(spelling), args) {
             (Some("get-in"), [_, path] | [_, path, _]) => self.path(path, "get"),
@@ -214,6 +230,29 @@ impl Walk<'_, '_> {
             _ => return,
         }
         self.visit_all(args);
+    }
+
+    fn visit_test(&mut self, test: TestForm, args: &[Form]) {
+        match (test, args) {
+            (TestForm::DefTest, [name, body @ ..]) if name.symbol().is_some() => {
+                self.visit_all(body)
+            }
+            (TestForm::Testing, [_, body @ ..]) => self.visit_all(body),
+            (TestForm::Is, [assertion] | [assertion, _]) => {
+                // is dispatches on the assertion head. Do not treat other
+                // forms or custom assertions as ordinary expression lists.
+                if let Kind::List(items) = &assertion.without_metadata().kind
+                    && let [predicate, value] = items.as_slice()
+                    && predicate
+                        .symbol()
+                        .and_then(|name| self.names.core_name(name))
+                        == Some("nil?")
+                {
+                    self.visit(value);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn visit_bindings(&mut self, forms: &[Form]) {

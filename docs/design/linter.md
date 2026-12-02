@@ -92,10 +92,11 @@ one warning on those files, at `lib/src/clojure_lsp/shared.clj:109:3–42`
 (exclusive end). Both were silent on the docstring after removing its
 trailing space in a temporary copy.
 
-For `single-key-in`, Parenox and clj-kondo both highlighted
-`lib/src/clojure_lsp/internal_api.clj:32:43–62`. Parenox did not report
-the other three clj-kondo findings: they occur inside test macro calls
-whose argument roles Parenox does not infer.
+For `single-key-in`, Parenox and clj-kondo agreed on two findings:
+`lib/src/clojure_lsp/internal_api.clj:32:43–62` and
+`lib/test/clojure_lsp/feature/completion_test.clj:920:99–111`.
+The other two clj-kondo findings are inside `with-redefs` and other
+calls outside the supported expressions.
 
 ## What clj-kondo does
 

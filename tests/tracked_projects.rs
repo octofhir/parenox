@@ -879,3 +879,108 @@ fn an_aliased_virtual_source_keeps_its_identity_when_saved_removed_or_released()
         "(ns new.draft) (def value :disk)"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn disk_file_alias_stays_with_its_overlay_when_retargeted_or_removed() {
+    use std::os::unix::fs::symlink;
+
+    let root = Fixture::new("transient source aliases");
+    let source = root.0.join("src");
+    let alternate = root.0.join("alternate");
+    let first = source.join("app.clj");
+    let second = alternate.join("app.clj");
+    let alias = root.0.join("editor-link");
+    let label = alias.join("app.clj");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&alternate).unwrap();
+    fs::write(root.0.join("deps.edn"), r#"{:paths ["./src" "alternate"]}"#).unwrap();
+    fs::write(&first, "(ns first-app) (def value 1)").unwrap();
+    fs::write(&second, "(ns second-app) (def value 2)").unwrap();
+    symlink(&source, &alias).unwrap();
+
+    let mut client = Client::start();
+    let open = client.result(json!({"op":"open_project", "root": root.0}));
+    let first_path = root.0.join("./src/app.clj");
+    let buffer = "(ns first-app) (def value 9) (defn view [] value)";
+    let first_edit = client.result(json!({
+        "op":"update", "changes":[{"path":label,"source":buffer}]
+    }));
+    assert_eq!(first_edit["files"].as_array().unwrap().len(), 2);
+    assert_eq!(first_edit["files"][0]["path"], json!(first_path));
+    assert_ne!(
+        first_edit["files"][0]["source_hash"],
+        open["files"][0]["source_hash"]
+    );
+    assert_eq!(
+        first_edit["files"][1]["source_hash"],
+        open["files"][1]["source_hash"]
+    );
+
+    fs::remove_file(&alias).unwrap();
+    symlink(&alternate, &alias).unwrap();
+    let refreshed = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(
+        refreshed["files"][0]["source_hash"],
+        first_edit["files"][0]["source_hash"]
+    );
+    let definition = client.result(json!({
+        "op":"definition", "path":label, "offset":buffer.rfind("value").unwrap()
+    }));
+    assert_eq!(definition["path"], json!(first_path));
+    let released =
+        client.result(json!({"op":"refresh_project","release":[alias.join("./app.clj")]}));
+    assert_eq!(
+        released["files"][0]["source_hash"],
+        open["files"][0]["source_hash"]
+    );
+
+    let second_edit = client.result(json!({
+        "op":"update", "changes":[{"path":label,"source":"(ns second-app) (def value 8)"}]
+    }));
+    assert_eq!(second_edit["files"].as_array().unwrap().len(), 2);
+    assert_eq!(second_edit["files"][1]["path"], json!(second));
+    assert_ne!(
+        second_edit["files"][1]["source_hash"],
+        open["files"][1]["source_hash"]
+    );
+    fs::remove_file(&alias).unwrap();
+    let removed = client.result(json!({"op":"update","remove":[label]}));
+    assert_eq!(removed["files"].as_array().unwrap().len(), 1);
+    let restored = client.result(json!({"op":"refresh_project","release":[label]}));
+    assert_eq!(
+        restored["files"][1]["source_hash"],
+        open["files"][1]["source_hash"]
+    );
+    assert_eq!(
+        fs::read_to_string(first).unwrap(),
+        "(ns first-app) (def value 1)"
+    );
+    assert_eq!(
+        fs::read_to_string(second).unwrap(),
+        "(ns second-app) (def value 2)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_alias_lookup_does_not_guess_at_virtual_paths() {
+    use std::os::unix::fs::symlink;
+
+    let root = Fixture::new("unknown source alias");
+    let source = root.0.join("src");
+    let alias = root.0.join("editor-link");
+    let virtual_file = alias.join("draft.cljc");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(root.0.join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    fs::write(source.join("app.clj"), "(ns app)").unwrap();
+    symlink(&source, &alias).unwrap();
+
+    let mut client = Client::start();
+    client.result(json!({"op":"open_project","root":root.0}));
+    let edited = client.result(json!({
+        "op":"update","changes":[{"path":virtual_file,"source":"(ns draft)"}]
+    }));
+    assert_eq!(edited["files"][0]["path"], json!(virtual_file));
+    assert!(!source.join("draft.cljc").exists());
+}

@@ -309,7 +309,9 @@ indentation inside the docstring or `:doc` metadata.
 Enable `single-key-in` to find written one-element vector paths in
 recognized JVM `get-in`, `assoc-in`, and `update-in` calls. It skips
 unknown macro arguments and names that might shadow core. It suggests
-the simpler call but does not apply a rewrite.
+the simpler call but does not apply a rewrite. In standard `clojure.test`
+forms, it also checks the bodies of `deftest` and `testing`, and the
+expression in `(is (nil? expr))`. It does not expand user assertions.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
@@ -389,7 +391,9 @@ control escapes, noncapturing groups, and inline flags outside comment mode.
 known to participate in every successful match. Possible omissions, such
 as optional captures or captures in alternatives, retain nil.
 `re-find` and `re-matches` use that count through source vars, local bindings,
-and `re-pattern` on an existing `Pattern`.
+and `re-pattern` on an existing `Pattern`. For the one-argument JVM
+`(re-find matcher)`, Parenox reports an operand known not to be a
+`Matcher`. It does not infer a match from the mutable matcher state.
 Exporting the regex object as an EDN literal value is unsupported.
 
 ```clojure
@@ -1859,7 +1863,8 @@ project, a buffer has no project context.
   token that would otherwise consume `#`. It skips replacements with
   reader errors on supported branches. The branch table of a reader
   conditional stays a list, and a collection directly spliced by `#?@`
-  can only be changed to a list or vector.
+  can only be changed to a list or vector. For nested splices, Parenox
+  checks the surrounding conditional before offering map or set.
 - **Move all expressions to get/get-in** combines nested keyword lookups,
   resolved core `get` calls and `get-in` calls with vector paths. Invoke
   the action or `get-in-all` with `[uri, line, character]` at the opening
@@ -2314,8 +2319,12 @@ contents, not patches.
   disk contents again for those paths. Disk-backed sessions accept source
   paths under the absolute root passed to `open_project`, even if that root
   is a symlink. Edits and queries refer to the same file as the path in the
-  report. Use the reported path for other aliases or paths with `..`.
-  In-memory sessions created with `open` use paths as written.
+  report. An alternate absolute path that resolves to an already known
+  source can also be used. Once it supplies an edit or a removal, the
+  alias stays bound to that source until release, even if the symlink is
+  moved or removed. Parenox does not guess alternate paths for unsaved
+  new files or paths with `..`. In-memory sessions created with `open`
+  use paths as written.
   Pass `"release_externs":true` to restore the externs configured on disk.
   If the reload fails, the current snapshot and all overlays are kept.
 - `definition` and `hover` use a zero-based UTF-8 byte offset.

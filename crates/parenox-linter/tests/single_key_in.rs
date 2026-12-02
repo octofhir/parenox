@@ -185,3 +185,88 @@ fn skips_a_namespace_with_an_unmodeled_prefix_require() {
 "#;
     assert!(paths(source).is_empty());
 }
+
+#[test]
+fn checks_a_stock_nil_assertion_in_referred_and_aliased_test_bodies() {
+    let source = r#"(ns example (:require [clojure.test :as t :refer [deftest testing is]]))
+(deftest other-test
+  (with-redefs [fixture/load (constantly nil)]
+    (is (nil? (get-in {} [:opaque])))))
+(deftest completion-test
+  (testing "a context"
+    (t/is (nil? (get-in {} [:missing])) "diagnostic message"))
+  (t/testing "nested context"
+    (is (clojure.core/nil? (get-in {} [:another]))))
+  (clojure.test/is (nil? (get-in {} [:fully-qualified]))))
+"#;
+    assert_eq!(
+        paths(source),
+        ["[:missing]", "[:another]", "[:fully-qualified]"],
+    );
+}
+
+#[test]
+fn skips_assertion_data_and_non_stock_predicates() {
+    let source = r#"(ns example (:require [clojure.test :as t :refer [deftest is]]))
+(deftest example-test
+  (t/testing (get-in {} [:context])
+    (t/is (nil? (get-in {} [:predicate])) (get-in {} [:message]))
+    (t/is (custom-assertion (get-in {} [:macro-data])))
+    (t/is (thrown? Exception (get-in {} [:thrown-body])))
+    (t/is '(nil? (get-in {} [:quoted])))
+    (t/is (other/nil? (get-in {} [:custom-predicate])))
+    (t/is (nil? (other/macro (get-in {} [:nested-macro-data]))))))
+"#;
+    assert_eq!(paths(source), ["[:predicate]"]);
+}
+
+#[test]
+fn keeps_qualified_test_forms_but_not_shadowed_bare_macros_or_predicates() {
+    let source = r#"(ns example (:require [clojure.test :as t :refer [deftest is]]))
+(deftest example-test
+  (let [t identity is identity nil? identity]
+    (is (clojure.core/nil? (get-in {} [:shadowed-is])))
+    (t/is (nil? (get-in {} [:shadowed-nil])))
+    (t/is (clojure.core/nil? (get-in {} [:trusted])))))
+"#;
+    assert_eq!(paths(source), ["[:trusted]"]);
+
+    let source = r#"(ns example (:require [clojure.test :as t :refer [deftest is]]
+                                     [fixture :refer [is]]))
+(deftest example-test
+  (is (nil? (get-in {} [:conflicting-refer])))
+  (t/is (nil? (get-in {} [:trusted-alias]))))
+"#;
+    assert_eq!(paths(source), ["[:trusted-alias]"]);
+}
+
+#[test]
+fn ignores_alias_only_foreign_ambiguous_and_customized_test_calls() {
+    for declaration in [
+        "(:require [clojure.test :as-alias t])",
+        "(:require [fixture :as t])",
+        "(:require [clojure.test :as t] [fixture :as t])",
+        "(:require [clojure.test :as t :refer [deftest] :rename {deftest fixture}])",
+    ] {
+        let source = format!(
+            r#"(ns example {declaration})
+(t/deftest example-test
+  (t/is (nil? (get-in {{}} [:untrusted]))))
+"#,
+        );
+        assert!(paths(&source).is_empty(), "{declaration}");
+    }
+
+    let source = r#"(ns example (:require clojure.test [fixture :as clojure.test]))
+(clojure.test/deftest example-test
+  (clojure.test/is (nil? (get-in {} [:aliased-full-name]))))
+"#;
+    assert!(paths(source).is_empty());
+
+    let source = r#"(ns example (:require [clojure.test :as t]))
+(defmethod t/assert-expr 'nil? [_ _] true)
+(t/deftest example-test
+  (t/is (nil? (get-in {} [:customized-assertion]))))
+"#;
+    assert!(paths(source).is_empty());
+}

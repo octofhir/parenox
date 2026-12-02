@@ -6,6 +6,12 @@ use crate::text::{Lines, Position};
 
 use super::{Command, REFACTOR_KIND, replace_node};
 
+const CONDITIONAL_POLICIES: [Conditionals<'_>; 3] = [
+    Conditionals::Select(":clj"),
+    Conditionals::Select(":cljs"),
+    Conditionals::SelectFeatures(&[":cljrs", ":rust"]),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Collection {
     List,
@@ -117,19 +123,49 @@ impl Selected {
                 .descendants()
                 .any(|node| node.kind() == SyntaxKind::Conditional)
             {
-                for policy in [
-                    Conditionals::Select(":clj"),
-                    Conditionals::Select(":cljs"),
-                    Conditionals::SelectFeatures(&[":cljrs", ":rust"]),
-                ] {
+                for policy in CONDITIONAL_POLICIES {
                     reader::read_with(&replacement, policy).ok()?;
                 }
             } else {
                 reader::read(&replacement).ok()?;
             }
+            if self.breaks_nested_splice(source, &replacement) {
+                return None;
+            }
         }
         Some(replacement)
     }
+
+    fn breaks_nested_splice(&self, source: &str, replacement: &str) -> bool {
+        let mut splices = self.node.ancestors().filter(is_splicing_conditional);
+        splices.next();
+        let Some(scope) = splices.last() else {
+            return false;
+        };
+
+        // One splice can queue the feature or value read by another splice.
+        // Let the reader check that queue in just the surrounding conditional;
+        // the vector wrapper supplies the collection required by #?@.
+        let scope = scope.text_range();
+        let selected = self.node.text_range();
+        let prefix = &source[usize::from(scope.start())..usize::from(selected.start())];
+        let tail = &source[usize::from(selected.end())..usize::from(scope.end())];
+        let after = format!("[{prefix}{replacement}{tail}]");
+        let before = format!(
+            "[{}]",
+            &source[usize::from(scope.start())..usize::from(scope.end())]
+        );
+        CONDITIONAL_POLICIES.into_iter().any(|policy| {
+            reader::read_with(&after, policy)
+                .is_err_and(|error| error.kind == reader::ReadErrorKind::Invalid)
+                && reader::read_with(&before, policy).is_ok()
+        })
+    }
+}
+
+fn is_splicing_conditional(node: &SyntaxNode) -> bool {
+    node.kind() == SyntaxKind::Conditional
+        && node.first_token().is_some_and(|mark| mark.text() == "#?@")
 }
 
 // A splicing conditional inserts each element of its selected list or vector.
@@ -157,10 +193,7 @@ fn is_spliced(node: &SyntaxNode) -> bool {
                 else {
                     return false;
                 };
-                if conditional
-                    .first_token()
-                    .is_some_and(|mark| mark.text() == "#?@")
-                {
+                if is_splicing_conditional(&conditional) {
                     return true;
                 }
                 value = conditional;

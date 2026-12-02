@@ -134,9 +134,36 @@ struct TrackedProject {
 struct DiskState {
     root: PathBuf,
     root_alias: Option<PathBuf>,
+    overlay_aliases: BTreeMap<PathBuf, String>,
     options: ProjectOptions,
     overlays: BTreeSet<String>,
     externs_overridden: bool,
+}
+
+impl DiskState {
+    fn through_opened_root(&self, path: &Path) -> Option<PathBuf> {
+        let suffix = path.strip_prefix(self.root_alias.as_ref()?).ok()?;
+        if suffix.as_os_str().is_empty() {
+            return None;
+        }
+        let mut resolved = self.root.clone();
+        for component in suffix.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            // Pushing a drive prefix would replace the root on Windows.
+            if cfg!(windows)
+                && !matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                )
+            {
+                return None;
+            }
+            resolved.push(name);
+        }
+        Some(resolved)
+    }
 }
 
 impl TrackedProject {
@@ -191,6 +218,7 @@ impl TrackedProject {
         tracked.update(Vec::new(), Vec::new(), ExternsChange::Replace(externs))?;
         tracked.disk = Some(DiskState {
             root_alias: (requested != path).then_some(requested),
+            overlay_aliases: BTreeMap::new(),
             root: path,
             options,
             overlays: BTreeSet::new(),
@@ -203,49 +231,53 @@ impl TrackedProject {
         let Some(disk) = &self.disk else {
             return path.into();
         };
-        let Some(suffix) = disk
-            .root_alias
-            .as_ref()
-            .and_then(|alias| Path::new(path).strip_prefix(alias).ok())
-        else {
+        if self.has_source_label(disk, path) {
             return path.into();
-        };
-        // Keep reported paths authoritative and let new overlays follow the
-        // same root even before the file or its parent exists on disk.
-        if suffix.as_os_str().is_empty()
-            || self.files.contains_key(path)
-            || disk.overlays.contains(path)
+        }
+        let path_on_client = Path::new(path);
+        // An alias that supplied an overlay keeps naming that overlay until
+        // release, even if the symlink has since disappeared or retargeted.
+        if let Some(label) = disk.overlay_aliases.get(path_on_client) {
+            return Cow::Owned(label.clone());
+        }
+        let through_root = disk.through_opened_root(path_on_client);
+        if let Some(label) = through_root
+            .as_deref()
+            .and_then(|resolved| self.reported_source_label(disk, resolved))
         {
-            return path.into();
+            return Cow::Owned(label);
         }
-        let mut resolved = disk.root.clone();
-        for component in suffix.components() {
-            let Component::Normal(name) = component else {
-                return path.into();
-            };
-            // Pushing a drive prefix would replace the root on Windows.
-            if cfg!(windows)
-                && !matches!(
-                    Path::new(name).components().next(),
-                    Some(Component::Normal(_))
-                )
-            {
-                return path.into();
-            }
-            resolved.push(name);
+        let candidate = through_root.as_deref().unwrap_or(path_on_client);
+        if candidate.is_absolute()
+            && !candidate
+                .components()
+                .any(|part| part == Component::ParentDir)
+            && let Ok(on_disk) = candidate.canonicalize()
+            && let Some(label) = self.reported_source_label(disk, &on_disk)
+        {
+            return Cow::Owned(label);
         }
-        let label = resolved.to_string_lossy();
-        if self.files.contains_key(label.as_ref()) || disk.overlays.contains(label.as_ref()) {
-            return Cow::Owned(label.into_owned());
+        match through_root {
+            Some(path) => Cow::Owned(path.to_string_lossy().into_owned()),
+            None => Cow::Borrowed(path),
+        }
+    }
+
+    fn has_source_label(&self, disk: &DiskState, path: &str) -> bool {
+        self.files.contains_key(path) || disk.overlays.contains(path)
+    }
+
+    fn reported_source_label(&self, disk: &DiskState, path: &Path) -> Option<String> {
+        let label = path.to_str()?;
+        if self.has_source_label(disk, label) {
+            return Some(label.to_owned());
         }
         // A configured root such as `./src` can appear in disk report keys.
         self.files
             .keys()
             .chain(&disk.overlays)
-            .find(|key| Path::new(key) == resolved)
+            .find(|key| Path::new(key) == path)
             .cloned()
-            .unwrap_or_else(|| label.into_owned())
-            .into()
     }
 
     fn refresh_disk(
@@ -322,6 +354,8 @@ impl TrackedProject {
         }
         disk.overlays
             .retain(|path| !release.contains(path.as_str()));
+        disk.overlay_aliases
+            .retain(|_, label| disk.overlays.contains(label));
         disk.externs_overridden = retain_externs;
         Ok(())
     }
@@ -332,13 +366,15 @@ impl TrackedProject {
         mut remove: Vec<String>,
         externs: ExternsChange,
     ) -> Result<(), String> {
+        let mut aliases = BTreeMap::new();
         for path in changes
             .iter_mut()
             .map(|file| &mut file.path)
             .chain(&mut remove)
         {
             if let Cow::Owned(resolved) = self.source_path(path) {
-                *path = resolved;
+                let original = std::mem::replace(path, resolved.clone());
+                aliases.insert(PathBuf::from(original), resolved);
             }
         }
         let mut updated = BTreeSet::new();
@@ -378,6 +414,7 @@ impl TrackedProject {
         }
 
         if let Some(disk) = &mut self.disk {
+            disk.overlay_aliases.extend(aliases);
             disk.overlays.extend(remove.iter().cloned());
             disk.overlays
                 .extend(changes.iter().map(|file| file.path.clone()));

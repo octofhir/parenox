@@ -348,6 +348,73 @@ fn change_collection_preserves_splicing_require_in_rewrite_clj() {
     assert_eq!(fs::read_to_string(path).unwrap(), original);
 }
 
+#[test]
+fn change_collection_keeps_values_queued_by_nested_splicing_readers() {
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[\"🧪\" #?@(:clj #?@(:clj [[1 2]])) :next]\r\n",
+        "[#?@(:cljs #?@(:cljs [[3 4]]))]\r\n",
+        "[#?@(:clj [#?@(:clj [[5 6]])])]\r\n",
+    );
+    verify_collection_rewrites(
+        "src/nested_splicing.cljc",
+        source,
+        &[
+            ("#?@(:clj [", "[1 2]", Some(&["list"]), "set", None),
+            ("#?@(:clj [", "[1 2]", Some(&["list"]), "map", None),
+            (
+                "#?@(:clj [",
+                "[1 2]",
+                Some(&["list"]),
+                "list",
+                Some("(1 2)"),
+            ),
+            ("#?@(:cljs [", "[3 4]", Some(&["list"]), "set", None),
+            (
+                "#?@(:clj [",
+                "[5 6]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{5 6}"),
+            ),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn change_collection_preserves_nested_splicing_require_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    // Insert another splice whose one queued value is exactly the old value.
+    let source = original.replace('\n', "\r\n").replacen(
+        "#?@(:clj [[clojure.java.io :as io]])",
+        "#?@(:clj #?@(:clj [[[clojure.java.io :as io]]]))",
+        1,
+    );
+    verify_collection_rewrites(
+        "src/nested_rewrite_clj_reader.cljc",
+        &source,
+        &[
+            (
+                "#?@(:clj [",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "set",
+                None,
+            ),
+            (
+                "#?@(:clj [",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "list",
+                Some("([clojure.java.io :as io])"),
+            ),
+        ],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
 // (preceding text, selected collection, menu targets, requested target, edit)
 type RewriteCase<'a> = (
     &'a str,

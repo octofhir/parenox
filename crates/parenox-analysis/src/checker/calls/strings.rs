@@ -265,12 +265,12 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
         name: &str,
+        stock: bool,
     ) -> Value {
-        if name == "clojure.core/re-find" && forms.len() == 1 {
-            return self.unchecked_form(
-                span,
-                "The stateful Matcher overload of re-find is unchecked",
-            );
+        if name == "clojure.core/re-find"
+            && let [matcher] = forms
+        {
+            return self.regex_find_matcher(matcher, span, env, stock);
         }
         let args = self.typed_args(forms, env);
         let start = self.diagnostics.len();
@@ -319,6 +319,40 @@ impl Checker<'_> {
             None => Type::union([Type::String, groups()]),
         };
         Value::new(result.nilable()).with_ordinary_tuple()
+    }
+
+    fn regex_find_matcher(&mut self, form: &Form, span: Span, env: &Env, stock: bool) -> Value {
+        const UNCHECKED: &str = "The stateful Matcher overload of re-find is unchecked";
+        // A replacement may be a macro and need not evaluate its operand.
+        if !stock {
+            return self.unchecked_form(span, UNCHECKED);
+        }
+        let matcher = self.infer(form, env);
+        if matcher.stops_evaluation() || !self.path_reachable {
+            return Value::new(Type::Never);
+        }
+        if !definitely_not_matcher(&matcher.known) {
+            return self.unchecked_form(span, UNCHECKED);
+        }
+
+        let start = self.diagnostics.len();
+        let mut diagnostic = Diagnostic::type_mismatch(
+            form.span,
+            "Argument 1 of clojure.core/re-find",
+            "java.util.regex.Matcher".into(),
+            matcher.ty.to_string(),
+        );
+        diagnostic.notes = matcher.notes;
+        self.diagnostics.push(diagnostic);
+        self.note_builtin_contract(start, "clojure.core/re-find");
+        if matcher.known == Type::Nil {
+            self.null_pointer();
+        } else if matcher.known.without_nil() == matcher.known {
+            self.class_cast();
+        } else {
+            self.may_throw();
+        }
+        Value::new(Type::Never)
     }
 
     pub(super) fn case_string(&mut self, name: &str, (value, span): &(Value, Span)) -> Type {
@@ -496,6 +530,14 @@ fn non_nil_compatibility(ty: &Type) -> Compatibility {
             .map_or(Compatibility::Mismatch, non_nil_compatibility),
         Type::Union(parts) => Compatibility::all(parts.iter().map(non_nil_compatibility)),
         _ => Compatibility::Proven,
+    }
+}
+
+fn definitely_not_matcher(ty: &Type) -> bool {
+    match ty {
+        Type::JvmObject { class, exact } => *exact && class.as_ref() != "java.util.regex.Matcher",
+        Type::Union(parts) => parts.iter().all(definitely_not_matcher),
+        ty => has_closed_scalar_class(ty) || matches!(ty, Type::JvmArray(_)),
     }
 }
 
