@@ -4,6 +4,7 @@ mod compiler;
 mod complement;
 mod lazy;
 mod reduce;
+mod stream;
 
 use std::fmt;
 use std::io::Write;
@@ -13,7 +14,7 @@ use parenox_frontend::reader::{MAX_NESTING_DEPTH, Span};
 
 use super::{
     Builtin, Deadline, Engine, Evaluation, Phase, RunError, ScriptBindings, Value, bindings::Shape,
-    check_map_key, finish_map,
+    check_map_key, concat::Concat, finish_map,
 };
 
 pub(super) use compiler::compile;
@@ -171,6 +172,7 @@ enum Frame {
     Code(CodeFrame),
     Reduce(Box<Reduction>),
     Demand(Box<Demand>),
+    Stream(Box<stream::Demand>),
 }
 
 struct CodeFrame {
@@ -281,7 +283,7 @@ impl CallSite<'_> {
     }
 
     fn check_depth(&self, depth: usize) -> Result<(), RunError> {
-        if depth == MAX_FRAMES {
+        if depth >= MAX_FRAMES {
             return Err(self.error(
                 self.span,
                 format!("Parenox call depth limit ({MAX_FRAMES}) exceeded"),
@@ -370,6 +372,27 @@ fn invoke<const TIMED: bool>(
                     Ok(Dispatch::Value(value))
                 }
             }
+            Value::Builtin(Builtin::LazySeq) => {
+                if TIMED {
+                    deadline.check()?;
+                }
+                let [thunk] = args.try_into().expect("lazy-seq lowering passes its thunk");
+                engine
+                    .lazy_seqs
+                    .thunk(thunk)
+                    .map(Dispatch::Value)
+                    .map_err(error)
+            }
+            Value::Builtin(Builtin::Concat) => {
+                if TIMED {
+                    deadline.check()?;
+                }
+                engine
+                    .lazy_seqs
+                    .concat(Concat::new(args))
+                    .map(Dispatch::Value)
+                    .map_err(error)
+            }
             Value::Builtin(builtin @ (Builtin::Reduce | Builtin::ReduceKv | Builtin::Every)) => {
                 site.check_depth(depth)?;
                 let reduction = Reduction::new(builtin, args, &site, base).map_err(error)?;
@@ -399,6 +422,16 @@ fn invoke<const TIMED: bool>(
                         unreachable!("lazy primitive completion");
                     };
                     return Ok(Dispatch::Value(value));
+                }
+                if builtin.consumes_lazy()
+                    && let [Value::LazySeq(id)] = args.as_slice()
+                {
+                    if TIMED {
+                        deadline.check()?;
+                    }
+                    site.check_depth(depth)?;
+                    let demand = stream::Demand::new(*id, Access::primitive(builtin), &site, base);
+                    return Ok(Dispatch::Frame(Frame::Stream(Box::new(demand))));
                 }
                 if TIMED && (writes_output(builtin) || builtin.writes_state()) {
                     deadline.check()?;
@@ -471,6 +504,45 @@ fn run_instructions<const TIMED: bool>(
                     }
                     Step::Done(value) => {
                         debug_assert_eq!(stack.len(), reduction.base);
+                        frames.pop();
+                        if frames.is_empty() {
+                            return Ok(value);
+                        }
+                        stack.push(value);
+                    }
+                }
+                continue;
+            }
+            Frame::Stream(demand) => {
+                let step = demand.resume::<TIMED>(&mut stack, engine, deadline, depth, |id| {
+                    parents.iter().any(
+                        |parent| matches!(parent, Frame::Stream(parent) if parent.contains(id)),
+                    )
+                })?;
+                debug_assert_eq!(stack.len(), demand.base);
+                match step {
+                    stream::Step::Continue => {}
+                    stream::Step::Call(thunk) => invoke::<TIMED>(
+                        thunk,
+                        Vec::new(),
+                        demand.site(),
+                        (depth, stack.len()),
+                        deadline,
+                        output,
+                        engine,
+                    )?
+                    .schedule(&mut frames, &mut stack),
+                    stream::Step::ForceMap(id) => invoke::<TIMED>(
+                        Value::Builtin(Builtin::Seq),
+                        vec![Value::LazyMap(id)],
+                        demand.site(),
+                        (depth, stack.len()),
+                        deadline,
+                        output,
+                        engine,
+                    )?
+                    .schedule(&mut frames, &mut stack),
+                    stream::Step::Done(value) => {
                         frames.pop();
                         if frames.is_empty() {
                             return Ok(value);
@@ -580,7 +652,9 @@ fn run_instructions<const TIMED: bool>(
                     deadline.check()?;
                 }
                 let args_start = stack.len() - count;
-                if builtin.consumes_lazy() && matches!(&stack[args_start..], [Value::LazyMap(_)]) {
+                if builtin.consumes_lazy()
+                    && matches!(&stack[args_start..], [value] if value.is_lazy_sequence())
+                {
                     let args = take(&mut stack, *count);
                     let site = CallSite {
                         path: &function.path,

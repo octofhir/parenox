@@ -25,6 +25,9 @@ pub(super) enum Builtin {
     First,
     Second,
     Seq,
+    Rest,
+    LazySeq,
+    Concat,
     Next,
     Nnext,
     IsEmpty,
@@ -83,6 +86,8 @@ impl Builtin {
             "first" => Self::First,
             "second" => Self::Second,
             "seq" => Self::Seq,
+            "rest" => Self::Rest,
+            "concat" => Self::Concat,
             "next" => Self::Next,
             "nnext" => Self::Nnext,
             "empty?" => Self::IsEmpty,
@@ -130,6 +135,8 @@ impl Builtin {
                 | Self::Map
                 | Self::Apply
                 | Self::Complement
+                | Self::LazySeq
+                | Self::Concat
         )
     }
 
@@ -140,6 +147,7 @@ impl Builtin {
                 | Self::First
                 | Self::Second
                 | Self::Seq
+                | Self::Rest
                 | Self::Next
                 | Self::Nnext
                 | Self::IsEmpty
@@ -339,24 +347,34 @@ impl Builtin {
                     _ => Err(arity(name, args.len())),
                 }
             }
-            Self::Seq | Self::Next | Self::Nnext => {
+            Self::Seq | Self::Rest | Self::Next | Self::Nnext => {
                 let (name, skip) = match self {
                     Self::Seq => ("seq", 0),
+                    Self::Rest => ("rest", 1),
                     Self::Next => ("next", 1),
                     Self::Nnext => ("nnext", 2),
                     _ => unreachable!("sequence operation"),
                 };
-                match args {
-                    [Value::Nil] => Ok(Value::Nil),
+                let suffix = match args {
+                    [Value::Nil] => None,
                     [Value::List(items) | Value::Vector(items) | Value::MapEntry(items)] => {
-                        Ok(items.nonempty_suffix(skip).map_or(Value::Nil, Value::List))
+                        items.nonempty_suffix(skip).map(Value::List)
                     }
-                    [Value::Queue(queue)] => Ok(queue.seq(skip).unwrap_or(Value::Nil)),
-                    [_] => Err(format!(
-                        "Parenox {name} supports nil, lists and vectors, or a queue"
-                    )),
-                    _ => Err(arity(name, args.len())),
-                }
+                    [Value::Queue(queue)] => queue.seq(skip),
+                    [_] => {
+                        return Err(format!(
+                            "Parenox {name} supports nil, lists and vectors, or a queue"
+                        ));
+                    }
+                    _ => return Err(arity(name, args.len())),
+                };
+                Ok(suffix.unwrap_or_else(|| {
+                    if self == Self::Rest {
+                        Value::list(Vec::new()).expect("empty list fits")
+                    } else {
+                        Value::Nil
+                    }
+                }))
             }
             Self::IsEmpty => {
                 let empty = match args {
@@ -465,7 +483,9 @@ impl Builtin {
             | Self::Every
             | Self::Map
             | Self::Apply
-            | Self::Complement => {
+            | Self::Complement
+            | Self::LazySeq
+            | Self::Concat => {
                 unreachable!("builtin requires VM dispatch")
             }
             Self::Vector => Value::vector(args.to_vec())

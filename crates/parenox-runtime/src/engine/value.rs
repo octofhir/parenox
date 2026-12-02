@@ -7,7 +7,12 @@ use std::sync::Arc;
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
 use super::{
-    Builtin, java::Class, lazy::LazyMapId, queue::Queue, transients::TransientId, vm::Closure,
+    Builtin,
+    java::Class,
+    lazy::{LazyMapId, LazySeqId},
+    queue::Queue,
+    transients::TransientId,
+    vm::Closure,
 };
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
@@ -32,6 +37,7 @@ pub(super) enum Value {
     Queue(Arc<Queue>),
     TransientMap(TransientId),
     LazyMap(LazyMapId),
+    LazySeq(LazySeqId),
     Closure(Arc<Closure>),
     Reduced(Arc<Reduced>),
     Builtin(Builtin),
@@ -304,6 +310,10 @@ impl Value {
         }
     }
 
+    pub(super) fn is_lazy_sequence(&self) -> bool {
+        matches!(self, Self::LazyMap(_) | Self::LazySeq(_))
+    }
+
     pub(super) fn truthy(&self) -> bool {
         !matches!(self, Self::Nil | Self::Bool(false))
     }
@@ -318,6 +328,9 @@ impl Value {
             match value {
                 Self::Queue(_) => {
                     return Err("Parenox does not support printing PersistentQueue; use seq".into());
+                }
+                Self::LazySeq(_) => {
+                    return Err("Parenox does not support printing lazy sequence values".into());
                 }
                 Self::LazyMap(_) => {
                     return Err("Parenox does not support printing lazy map values".into());
@@ -408,6 +421,7 @@ impl fmt::Display for PrintedValue<'_> {
             Value::Queue(_) => f.write_str("#<persistent-queue>"),
             Value::TransientMap(_) => f.write_str("#<transient-map>"),
             Value::LazyMap(_) => f.write_str("#<lazy-map>"),
+            Value::LazySeq(_) => f.write_str("#<lazy-seq>"),
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),
             Value::Closure(closure) => closure.fmt(f),
             Value::Reduced(_) => f.write_str("#<reduced>"),

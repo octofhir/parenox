@@ -10,6 +10,7 @@ pub(super) enum Access {
     Seq(usize),
     Count,
     Empty,
+    Rest,
     Apply(LazyCall),
 }
 
@@ -23,6 +24,7 @@ impl Access {
             Builtin::Nnext => Self::Seq(2),
             Builtin::Count => Self::Count,
             Builtin::IsEmpty => Self::Empty,
+            Builtin::Rest => Self::Rest,
             _ => unreachable!("builtin consumes a lazy map"),
         }
     }
@@ -30,7 +32,7 @@ impl Access {
     fn required(&self, id: LazyMapId, len: usize) -> usize {
         match self {
             Self::Item(skip) | Self::Seq(skip) => (id.offset() + skip + 1).min(len),
-            Self::Empty => (id.offset() + 1).min(len),
+            Self::Empty | Self::Rest => (id.offset() + 1).min(len),
             Self::Count => len,
             Self::Apply(call) => id.offset() + call.forced_tail,
         }
@@ -129,6 +131,8 @@ impl Demand {
             }
             Access::Count => Value::Integer((len - id.offset()) as i64),
             Access::Empty => Value::Bool(id.offset() == len),
+            Access::Rest if id.offset() + 1 < len => Value::LazyMap(id.advance(1)),
+            Access::Rest => super::stream::empty_list(),
             Access::Apply(call) => {
                 return call
                     .prepare::<TIMED>(id, self.base, maps, &self.site(), deadline)

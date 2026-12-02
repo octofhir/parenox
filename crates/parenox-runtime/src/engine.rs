@@ -3,6 +3,7 @@ mod anonymous;
 mod bindings;
 mod collection_ops;
 mod comparison;
+mod concat;
 mod core;
 mod equality;
 mod java;
@@ -105,6 +106,7 @@ pub struct Engine {
     namespace: Arc<str>,
     transients: transients::Transients,
     lazy_maps: lazy::LazyMaps,
+    lazy_seqs: lazy::LazySeqs,
 }
 
 impl Default for Engine {
@@ -115,6 +117,7 @@ impl Default for Engine {
             namespace,
             transients: transients::Transients::default(),
             lazy_maps: lazy::LazyMaps::default(),
+            lazy_seqs: lazy::LazySeqs::default(),
         }
     }
 }
@@ -812,7 +815,19 @@ impl Evaluation<'_, '_, '_> {
         match core {
             "let" => self.binding_form(form.span, args, recur_arity, bindings::BindingForm::Let),
             "loop" => self.binding_form(form.span, args, None, bindings::BindingForm::Loop),
-            "if-let" => self.if_let(form.span, args, recur_arity),
+            "if-let" | "when-let" => self.conditional_let(core, form.span, args, recur_arity),
+            "lazy-seq" => {
+                let thunk = vm::compile(self, form.span, &deferred_body(args, form.span), None)?;
+                vm::call(
+                    self,
+                    Value::Builtin(Builtin::LazySeq),
+                    vec![thunk],
+                    head.span,
+                    form.span,
+                    Some(symbol),
+                )
+                .map(Outcome::Value)
+            }
             "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
             "defn" | "defn-" if top_level => self
                 .define_function(core, head.span, args)
@@ -865,7 +880,7 @@ impl Evaluation<'_, '_, '_> {
                     [] => builtin.apply_with_state(&[], self.output, self.engine),
                     [a] => {
                         let a = self.form(a, false)?;
-                        if builtin.consumes_lazy() && matches!(a, Value::LazyMap(_)) {
+                        if builtin.consumes_lazy() && a.is_lazy_sequence() {
                             return vm::call(
                                 self,
                                 Value::Builtin(builtin),
@@ -963,21 +978,18 @@ impl Evaluation<'_, '_, '_> {
         self.evaluate(last, top_level, recur_arity)
     }
 
-    fn if_let(
+    fn conditional_let(
         &mut self,
+        name: &str,
         span: Span,
         args: &[Form],
         recur_arity: Option<usize>,
     ) -> Result<Outcome, RunError> {
-        let branch =
-            bindings::IfLet::parse(args, span).map_err(|(span, error)| self.error(span, error))?;
+        let branch = bindings::ConditionalLet::parse(name, args, span)
+            .map_err(|(span, error)| self.error(span, error))?;
         let value = self.form(branch.init, false)?;
         if !value.truthy() {
-            return branch
-                .otherwise
-                .map_or(Ok(Outcome::Value(Value::Nil)), |otherwise| {
-                    self.evaluate(otherwise, false, recur_arity)
-                });
+            return self.body(branch.otherwise, false, recur_arity);
         }
 
         let scope = self.locals.len();
@@ -990,7 +1002,7 @@ impl Evaluation<'_, '_, '_> {
                 self.locals.push((name.to_owned(), value));
             })
             .map_err(|error| self.error(branch.pattern_span, error))
-            .and_then(|()| self.evaluate(branch.then, false, recur_arity));
+            .and_then(|()| self.body(branch.then, false, recur_arity));
         self.locals.truncate(scope);
         result
     }
@@ -1191,6 +1203,17 @@ fn descriptive_function_attributes(span: Span, entries: &[Form]) -> Result<(), (
         }
     }
     Ok(())
+}
+
+// Function parameters are introduced synthetically; body spans remain those of the source.
+fn deferred_body(body: &[Form], span: Span) -> Vec<Form> {
+    let mut forms = Vec::with_capacity(body.len() + 1);
+    forms.push(Form {
+        kind: Kind::Vector(Vec::new()),
+        span,
+    });
+    forms.extend_from_slice(body);
+    forms
 }
 
 fn binding_name(form: &Form) -> Option<&str> {

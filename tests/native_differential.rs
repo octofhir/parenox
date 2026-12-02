@@ -1317,3 +1317,75 @@ fn compare_rejects_ordering_outside_long_and_nil() {
         assert!(stderr.contains("Long"), "{stderr}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn lazy_seq_concat_rest_and_when_let_match_pinned_jvm() {
+    let project = Project::pinned("lazy-concat");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-concat.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:capture-force :local]\n[:captured :local :updated :local]\n",
+            ":prepare-empty\n:prepare-left\n:prepare-right\n[:created :truthy]\n",
+            "[:force :empty]\n[:force :left]\n:after-rest\n[:first nil nil]\n",
+            "[:left-tail :a]\n:after-second-rest\n[:force :right]\n[:right-tail :b :b]\n",
+            "[:force :trailing]\n[:all 4 4]\n",
+            "[:force :next-left]\n[:force :next-right]\n[:next 2]\n",
+            "[:map-step 0]\n:after-map-rest\n[:map-step 1]\n[:mapped-tail 1 1 0]\n",
+            ":chunk-created\n[:chunk-step 0]\n[:chunk-step 31]\n[:chunk-first 0 1]\n",
+            "[:chunk-step 32]\n[:force :after-chunk]\n[:chunk-count 35]\n",
+            "[:empty false true 0 () () () (1 2) (2) :one]\n",
+            ":when-init\n:when-body\n:nil-init\n[:walk 0]\n[:walk 1]\n",
+            "[:when-let [nil 0] nil nil]\n",
+            ":outer-created\n:outer-forced\n[:force :inner]\n[:outer-first :head]\n",
+            ":outer-rest-created\n[:force :tail]\n[:outer-tail :tail]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn lazy_non_seqable_values_fail_only_when_demanded() {
+    let project = Project::pinned("lazy-non-seqable");
+    for (form, expected_output) in [
+        (
+            "(let [xs (lazy-seq (prn :thunk) 42)] (prn :created) (first xs))",
+            b":created\n:thunk\n".as_slice(),
+        ),
+        (
+            "(let [xs (concat '(1) 42)] (prn :created) (prn [:first (first xs)]) (second xs))",
+            b":created\n[:first 1]\n".as_slice(),
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_error = String::from_utf8_lossy(&jvm.stderr);
+        let own_error = String::from_utf8_lossy(&own.stderr);
+        assert!(
+            jvm_error.contains("Don't know how to create ISeq"),
+            "{jvm_error}"
+        );
+        assert!(
+            own_error.contains("Parenox lazy sequence supports"),
+            "{own_error}"
+        );
+    }
+}

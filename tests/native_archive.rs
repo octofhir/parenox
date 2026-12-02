@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:263:4: Unsupported function or macro: lazy-seq"
+            "medley-1.9.0.jar!/medley/core.cljc:277:7: Unsupported function or macro: letfn"
         ),
         "{error}"
     );

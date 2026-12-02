@@ -31,37 +31,50 @@ impl BindingForm {
     }
 }
 
-pub(super) struct IfLet<'a> {
+pub(super) struct ConditionalLet<'a> {
     pub(super) init: &'a Form,
-    pub(super) then: &'a Form,
-    pub(super) otherwise: Option<&'a Form>,
+    pub(super) then: &'a [Form],
+    pub(super) otherwise: &'a [Form],
     pub(super) pattern_span: Span,
     pub(super) pattern: Pattern<'a>,
 }
 
-impl<'a> IfLet<'a> {
-    pub(super) fn parse(args: &'a [Form], span: Span) -> Result<Self, SyntaxError> {
-        let [binding, then, otherwise @ ..] = args else {
-            return Err((
-                span,
-                "if-let requires a binding vector and then branch".into(),
-            ));
+impl<'a> ConditionalLet<'a> {
+    pub(super) fn parse(name: &str, args: &'a [Form], span: Span) -> Result<Self, SyntaxError> {
+        let Some((binding, body)) = args.split_first() else {
+            let message = if name == "if-let" {
+                "if-let requires a binding vector and then branch"
+            } else {
+                "when-let requires a binding vector"
+            };
+            return Err((span, message.into()));
         };
-        if otherwise.len() > 1 {
-            return Err((
-                otherwise[1].span,
-                "if-let allows only one else branch".into(),
-            ));
-        }
+        let (then, otherwise) = if name == "if-let" {
+            if body.is_empty() {
+                return Err((
+                    span,
+                    "if-let requires a binding vector and then branch".into(),
+                ));
+            }
+            if body.len() > 2 {
+                return Err((body[2].span, "if-let allows only one else branch".into()));
+            }
+            body.split_at(1)
+        } else {
+            (body, &[][..])
+        };
         let Some([pattern, init]) = binding.vector() else {
-            return Err((binding.span, "if-let requires [binding initializer]".into()));
+            return Err((
+                binding.span,
+                format!("{name} requires [binding initializer]"),
+            ));
         };
         Ok(Self {
             init,
             then,
-            otherwise: otherwise.first(),
+            otherwise,
             pattern_span: pattern.span,
-            pattern: Pattern::parse(pattern, "if-let")?,
+            pattern: Pattern::parse(pattern, name)?,
         })
     }
 }

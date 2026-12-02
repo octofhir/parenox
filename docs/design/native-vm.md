@@ -93,9 +93,11 @@ and staged arguments. No such cycles exist in this slice.
 `if-let` evaluates its initializer once and tests its truthiness before
 binding anything. An empty vector is truthy, but `(seq [])` is `nil`.
 Bindings are visible only in the then branch. Both branches keep the
-surrounding tail position for `recur`.
+surrounding tail position for `recur`. `when-let` uses the same test and
+binding rules, runs its body in order only when the initializer is
+truthy, and returns `nil` for no body or a falsey initializer.
 
-Both `let` and `if-let` accept a simple symbol or a flat vector such as
+`let`, `if-let` and `when-let` accept a simple symbol or a flat vector such as
 `[head & tail]`. Ordinary `let` evaluates each initializer in order,
 with earlier names in scope. Unpacking accepts lists, vectors, map
 entries and `nil`; missing positions are `nil` and a nonempty rest is
@@ -109,7 +111,9 @@ They return a nonempty list after skipping zero, one or two items, or
 Items can themselves be `nil`. A tail normally shares its original
 array at a new offset instead of copying the remaining items. The
 depth limit still accounts for the retained array, including its
-hidden prefix. `empty?` accepts lists, vectors, `nil` and maps.
+hidden prefix. `rest` skips one item like `next` but returns an empty list
+instead of `nil` when no tail remains. `empty?` accepts lists, vectors,
+`nil` and maps.
 
 `#()` is lowered using the shared reader's parameter scope. `%` and `%1`
 are the same parameter, `%N` supplies all slots up to N, and `%&` binds
@@ -131,6 +135,33 @@ integer representation, not the JVM's boxed `Integer` class.
 Direct calls to these functions check arity before evaluating
 their arguments. Calls through a function value evaluate arguments
 first, then check arity.
+
+## Deferred sequences
+
+`lazy-seq` compiles its body as a closure without running it. The
+result is truthy even when it later realizes to an empty sequence.
+A consumer runs the closure on the same VM stack and under the
+same deadline. Successful thunk returns are memoized; nested lazy
+values normalize iteratively. Recursive demand for a value that is
+still being normalized is an error. A failed invocation can be
+retried; a successful outer invocation is not repeated if an inner
+thunk fails.
+
+`concat` evaluates its argument expressions from left to right, but
+reads their sequences only as needed. It skips empty inputs without
+forcing sources after the current item, and preserves demand on
+a chunked lazy map. `rest` demands the current head; it does not
+read the new head to check for emptiness as `next` does. `first`,
+`second`, `seq`, `next`, `nnext`, `empty?` and `count` also consume
+deferred sequences.
+
+Deferred sources can be lists, vectors, map entries, queues,
+`nil` and supported lazy sequences. The session owns at most
+262144 deferred entries (thunks, concat cursors or realized values).
+Handles do not own these entries or form reference cycles. Direct
+printing, comparison and `apply` with these unknown-length tails
+are unsupported. Known-length lazy maps still use the existing
+`apply` path and now support `rest`.
 
 ## Lazy map
 

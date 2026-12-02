@@ -11,6 +11,9 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, St
     let mut compared = HashSet::new();
     loop {
         match (left, right) {
+            (Value::LazySeq(_), _) | (_, Value::LazySeq(_)) => {
+                return Err("Parenox does not support comparing lazy sequence values".into());
+            }
             (Value::LazyMap(_), _) | (_, Value::LazyMap(_)) => {
                 return Err("Parenox does not support comparing lazy map values".into());
             }

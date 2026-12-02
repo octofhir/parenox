@@ -37,6 +37,12 @@ pub(super) fn spread<const TIMED: bool>(
     let (target, args, tail) = split(args, site)?;
     let tail = match &tail {
         Value::Nil => &[],
+        Value::LazySeq(_) => {
+            return Err(site.error(
+                site.span,
+                "Parenox apply with an unknown-length lazy sequence is unsupported".into(),
+            ));
+        }
         Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => items.items(),
         _ => {
             return Err(site.error(

@@ -2,7 +2,7 @@
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    bindings::{BindingForm, IfLet},
+    bindings::{BindingForm, ConditionalLet},
     core::Builtin,
     symbol_location,
 };
@@ -136,12 +136,12 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                 return bindings(pairs, forms, tail, scope, kind);
             }
             match core {
-                Some("fn") => return Ok(()),
+                Some("fn" | "lazy-seq") => return Ok(()),
                 Some("and" | "or") => return body(args, tail, scope),
-                Some("if-let") => {
-                    let branch = IfLet::parse(args, expr.span)?;
+                Some(name @ ("if-let" | "when-let")) => {
+                    let branch = ConditionalLet::parse(name, args, expr.span)?;
                     form(branch.init, None, scope)?;
-                    form(
+                    body(
                         branch.then,
                         tail,
                         Scope {
@@ -152,10 +152,7 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                             ..scope
                         },
                     )?;
-                    if let Some(otherwise) = branch.otherwise {
-                        form(otherwise, tail, scope)?;
-                    }
-                    return Ok(());
+                    return body(branch.otherwise, tail, scope);
                 }
                 Some("when" | "when-not") => {
                     if let Some((test, forms)) = args.split_first() {

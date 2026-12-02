@@ -9,8 +9,8 @@ use super::{
 };
 use crate::engine::{
     binding_name,
-    bindings::{BindingForm, IfLet, Pattern, Shape},
-    java,
+    bindings::{BindingForm, ConditionalLet, Pattern, Shape},
+    deferred_body, java,
     macros::Rewrite,
     map_pairs, recur, symbol_location,
 };
@@ -444,7 +444,22 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     }
                     Some("let") => return self.bindings(args, span, tail, BindingForm::Let),
                     Some("loop") => return self.bindings(args, span, tail, BindingForm::Loop),
-                    Some("if-let") => return self.if_let(args, span, tail),
+                    Some(core @ ("if-let" | "when-let")) => {
+                        return self.conditional_let(core, args, span, tail);
+                    }
+                    Some("lazy-seq") => {
+                        self.emit(Op::Constant(Value::Builtin(Builtin::LazySeq)), head.span);
+                        self.closure(&deferred_body(args, span), span)?;
+                        self.emit(
+                            Op::Call {
+                                count: 1,
+                                name: Some("lazy-seq".into()),
+                                head: head.span,
+                            },
+                            span,
+                        );
+                        return Ok(());
+                    }
                     Some(core @ ("and" | "or")) => {
                         return self.short_circuit(args, core == "and", span, tail);
                     }
@@ -557,14 +572,20 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         Ok(())
     }
 
-    fn if_let(&mut self, args: &[Form], span: Span, tail: bool) -> Result<(), RunError> {
-        let IfLet {
+    fn conditional_let(
+        &mut self,
+        name: &str,
+        args: &[Form],
+        span: Span,
+        tail: bool,
+    ) -> Result<(), RunError> {
+        let ConditionalLet {
             init,
             then,
             otherwise,
             pattern_span,
             pattern,
-        } = IfLet::parse(args, span)
+        } = ConditionalLet::parse(name, args, span)
             .map_err(|(span, message)| self.cx.eval.error(span, message))?;
 
         self.expression(init, false)?;
@@ -580,7 +601,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         let local_count = self.local_count;
         self.bind_pattern(pattern, pattern_span);
         let count = self.local_count - local_count;
-        self.expression(then, tail)?;
+        self.body(then, tail, span)?;
         self.locals.truncate(scope);
         self.local_count = local_count;
         if count != 0 {
@@ -590,11 +611,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         let done = self.emit(Op::Jump(0), span);
         self.patch_jump(skip);
         self.emit(Op::Pop, init.span);
-        if let Some(otherwise) = otherwise {
-            self.expression(otherwise, tail)?;
-        } else {
-            self.emit(Op::Constant(Value::Nil), span);
-        }
+        self.body(otherwise, tail, span)?;
         self.patch_jump(done);
         Ok(())
     }

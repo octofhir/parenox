@@ -2,7 +2,7 @@
 //! storage: a mapper can return its own sequence without forming an Arc cycle.
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Value, value::Collection};
+use super::{Value, concat::Concat, value::Collection};
 
 const MAP_LIMIT: usize = 1024;
 const MEMO_LIMIT: usize = 256 * 1024;
@@ -220,4 +220,56 @@ impl LazyMaps {
 
 fn nesting_limit() -> String {
     "Parenox value nesting limit exceeded".into()
+}
+
+// Entries never own another entry. In particular a thunk, or a cell returned
+// by a thunk, can contain its own handle without introducing an Arc cycle.
+const SEQUENCE_LIMIT: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LazySeqId(usize);
+
+#[derive(Default)]
+pub(super) struct LazySeqs(Vec<LazySeqState>);
+
+pub(super) enum LazySeqState {
+    Thunk(Value),
+    // Invocation and seq conversion are separate: if a nested thunk fails,
+    // retrying the force need not rerun effects of the outer invocation.
+    Returned(Value),
+    Concat(Concat),
+    Ready(Value),
+    Cell { head: Value, tail: Value },
+}
+
+impl LazySeqs {
+    pub(super) fn thunk(&mut self, thunk: Value) -> Result<Value, String> {
+        self.add(LazySeqState::Thunk(thunk))
+    }
+
+    pub(super) fn concat(&mut self, concat: Concat) -> Result<Value, String> {
+        self.add(LazySeqState::Concat(concat))
+    }
+
+    fn add(&mut self, state: LazySeqState) -> Result<Value, String> {
+        let id = self.0.len();
+        if id == SEQUENCE_LIMIT {
+            return Err(format!(
+                "Parenox lazy sequence limit ({SEQUENCE_LIMIT}) exceeded"
+            ));
+        }
+        self.0
+            .try_reserve(1)
+            .map_err(|error| format!("Cannot store lazy sequence: {error}"))?;
+        self.0.push(state);
+        Ok(Value::LazySeq(LazySeqId(id)))
+    }
+
+    pub(super) fn state(&self, id: LazySeqId) -> &LazySeqState {
+        &self.0[id.0]
+    }
+
+    pub(super) fn set(&mut self, id: LazySeqId, state: LazySeqState) {
+        self.0[id.0] = state;
+    }
 }
