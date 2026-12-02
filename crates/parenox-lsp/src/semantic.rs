@@ -2,9 +2,8 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 
-use parenox_analysis::reader;
 use parenox_analysis::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
-use parenox_analysis::{SemanticSymbolKind, Session};
+use parenox_analysis::{SemanticSymbol, SemanticSymbolKind};
 use serde_json::{Value, json};
 
 use crate::text::Lines;
@@ -67,17 +66,13 @@ pub fn capability() -> Value {
 
 pub fn tokens(
     source: &str,
-    session: &Session,
-    path: &str,
+    syntax: &SyntaxNode,
+    symbols: impl IntoIterator<Item = SemanticSymbol>,
     selection: Option<Range<usize>>,
 ) -> Value {
-    if selection.as_ref().is_some_and(Range::is_empty) {
-        return json!({"data":[]});
-    }
-    let syntax = reader::parse(source).syntax();
     let mut tokens = Vec::new();
-    syntax_tokens(&syntax, source, &mut tokens);
-    for symbol in session.semantic_symbols(path) {
+    syntax_tokens(syntax, source, &mut tokens);
+    for symbol in symbols {
         let bytes = symbol.span.start.offset..symbol.span.end.offset;
         let Some(spelling) = source.get(bytes.clone()) else {
             continue;
@@ -209,7 +204,7 @@ fn named_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parenox_analysis::Source;
+    use parenox_analysis::{Session, Source, reader};
 
     #[test]
     fn distinguishes_shadowed_locals_from_source_functions_and_macros() {
@@ -229,7 +224,8 @@ mod tests {
             ],
             None,
         );
-        let result = tokens(source, &session, "demo.clj", None);
+        let syntax = reader::parse(source).syntax();
+        let result = tokens(source, &syntax, session.semantic_symbols("demo.clj"), None);
         let tokens = decoded(source, &result);
         assert!(tokens.contains(&("draw", "function", 1)), "{tokens:?}");
         assert!(tokens.contains(&("render", "function", 0)), "{tokens:?}");
@@ -249,8 +245,8 @@ mod tests {
     #[test]
     fn encodes_utf16_discard_lines_and_range_boundary_tokens() {
         let source = "\"🦀\" :demo/first #_ (fake\r\n :ignored) ::second :later";
-        let session = Session::default();
-        let result = tokens(source, &session, "demo.clj", None);
+        let syntax = reader::parse(source).syntax();
+        let result = tokens(source, &syntax, [], None);
         assert_eq!(
             decoded(source, &result),
             [
@@ -267,7 +263,7 @@ mod tests {
         let first = result["data"].as_array().unwrap();
         assert_eq!(first[1], 6);
         let start = source.find("second").unwrap();
-        let range = tokens(source, &session, "demo.clj", Some(start + 1..start + 2));
+        let range = tokens(source, &syntax, [], Some(start + 1..start + 2));
         assert_eq!(decoded(source, &range), [("second", "keyword", 0)]);
     }
 

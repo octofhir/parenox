@@ -58,9 +58,17 @@ pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot -- --ignored
 
+# Verify lexical semantic tokens on the pinned Malli ClojureScript source.
+malli-cljs-smoke project:
+    PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --release --test lsp semantic_tokens_follow_reader_discards_in_the_malli_cljs_pilot -- --ignored
+
 # Compare exact shared findings with and without explicit macro and function models.
 pilot-lint-smoke kondo project="playground/clojure-lsp":
     PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli clj_kondo_pilot_ -- --ignored
+
+# Normalize two lint reports to source byte ranges without running project code.
+lint-report-diff source_root parenox_report kondo_report:
+    cargo run --locked --release --example lint_report_diff -- {{quote(source_root)}} {{quote(parenox_report)}} {{quote(kondo_report)}}
 
 # Report advertised Clojure LSP capabilities and commands missing in Parenox.
 lsp-parity reference="clojure-lsp" mode="report":

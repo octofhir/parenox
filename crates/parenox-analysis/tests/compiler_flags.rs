@@ -21,6 +21,20 @@ fn checks_literal_reflection_flags_at_the_start_of_a_namespace() {
 }
 
 #[test]
+fn recognizes_the_jvm_flag_in_cljc_after_a_namespace_clause_with_literal_metadata() {
+    let source = format!(
+        "(ns reflection.flags
+  \"Reflection flag fixture.\"
+  ^{{:added \"0.4.0\"}} (:refer-clojure :exclude [replace]))
+#?(:clj (set! *warn-on-reflection* true))
+{TYPED}"
+    );
+    let report = Session::default().check("flags.cljc", &source);
+    assert!(report.ok && report.complete, "{report:#?}");
+    assert_eq!(report.stats.checked_functions, 1);
+}
+
+#[test]
 fn resolves_core_renames_and_reports_excluded_or_foreign_flag_targets() {
     let renamed = format!(
         "(ns reflection.flags (:refer-clojure :rename {{*warn-on-reflection* warn}}))
@@ -31,6 +45,8 @@ fn resolves_core_renames_and_reports_excluded_or_foreign_flag_targets() {
     assert!(report.ok && report.complete, "{report:#?}");
     for source in [
         "(ns reflection.flags (:refer-clojure :exclude [*warn-on-reflection*]))
+(set! *warn-on-reflection* true)",
+        "(ns reflection.flags ^{:added \"0.4.0\"} (:refer-clojure :exclude [*warn-on-reflection*]))
 (set! *warn-on-reflection* true)",
         "(ns reflection.flags (:require [foreign.core :as core :refer [*warn-on-reflection*]]))
 (set! *warn-on-reflection* true)",
@@ -81,6 +97,7 @@ fn stops_the_proof_at_executable_namespace_metadata_and_prefix_forms() {
     for prefix in [
         "(ns reflection.flags {:opaque (intern *ns* '*warn-on-reflection* 0)})",
         "(ns ^{:opaque (intern *ns* '*warn-on-reflection* 0)} reflection.flags)",
+        "(ns reflection.flags ^{:opaque (clojure.core/str \"unknown\")} (:refer-clojure :exclude [replace]))",
         "(ns reflection.flags (:refer-clojure :invalid true))",
         "(ns reflection.flags (:require))",
         "(ns reflection.flags (:require (clojure)))",

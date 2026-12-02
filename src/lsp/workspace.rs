@@ -19,6 +19,7 @@ use parenox::{
     ContractKind, Definition, Diagnostic, DocumentHover, Session, Source,
     output::{callback_contract_note, contract_note},
     reader::validate_edn,
+    syntax::SyntaxNode,
 };
 use parenox_linter::{Config as LintConfig, Finding};
 use parenox_lsp::diagnostics::{self, RelatedInformation};
@@ -830,14 +831,9 @@ impl Workspace {
         let path = self.document_key(&params.text_document.uri)?;
         let document = self.documents.get(&path)?;
         let language = Language::for_path(Path::new(&path))?;
-        let syntax = if document.editor.is_some() {
-            document.source.syntax()
-        } else {
-            FormatSnapshot::new(&*document.source, language).syntax()
-        };
         Some(structural::selection_ranges(
             &document.source,
-            &syntax,
+            &document.syntax(language),
             &params.positions,
         ))
     }
@@ -878,7 +874,8 @@ impl Workspace {
 
     fn semantic_tokens(&self, uri: &str, range: Option<Range>) -> Option<Value> {
         let path = self.document_key(uri)?;
-        if !is_clojure_source(Path::new(&path)) {
+        let file = Path::new(&path);
+        if Language::for_path(file)? != Language::Clojure {
             return None;
         }
         let document = self.documents.get(&path)?;
@@ -886,10 +883,19 @@ impl Workspace {
             Some(range) => Some(Lines::new(&document.source).byte_range(range)?),
             None => None,
         };
+        if bytes.as_ref().is_some_and(std::ops::Range::is_empty) {
+            return Some(json!({"data":[]}));
+        }
+        // ClojureScript gets syntax tokens, not JVM symbol resolution.
+        let symbols = if is_clojure_source(file) {
+            self.session_for(&path)?.semantic_symbols(&path)
+        } else {
+            Vec::new()
+        };
         Some(semantic::tokens(
             &document.source,
-            self.session_for(&path)?,
-            &path,
+            &document.syntax(Language::Clojure),
+            symbols,
             bytes,
         ))
     }
@@ -1407,6 +1413,14 @@ fn indexed_document(
 }
 
 impl Document {
+    fn syntax(&self, language: Language) -> SyntaxNode {
+        if self.editor.is_some() {
+            self.source.syntax()
+        } else {
+            FormatSnapshot::new(&*self.source, language).syntax()
+        }
+    }
+
     fn uri(&self, path: &str) -> String {
         self.editor
             .as_ref()

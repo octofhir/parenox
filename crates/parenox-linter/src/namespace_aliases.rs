@@ -16,9 +16,12 @@ pub(super) fn check(
     findings: &mut Vec<Finding>,
 ) {
     let cross_dialect = matches!(language, Language::Cljc) && source.contains("#?");
+    // Without conditionals, a portable file has the same forms in both dialects.
+    let primary_cljs = matches!(language, Language::ClojureScript)
+        || matches!(language, Language::Cljc) && (clj.is_none() || !cross_dialect);
     let Some(mut aliases) = clj
         .or(cljs)
-        .and_then(|forms| branch_aliases(forms, cross_dialect))
+        .and_then(|forms| branch_aliases(forms, cross_dialect, primary_cljs))
     else {
         return;
     };
@@ -44,7 +47,7 @@ pub(super) fn check(
         let Some(level) = select_level(Some(&other)) else {
             return;
         };
-        let Some(other) = branch_aliases(&other, true) else {
+        let Some(other) = branch_aliases(&other, true, !primary_cljs) else {
             return;
         };
         for (start, alias) in other {
@@ -84,21 +87,33 @@ struct Alias {
     used: bool,
 }
 
-fn branch_aliases(forms: &[Form], cross_dialect: bool) -> Option<BTreeMap<usize, Alias>> {
+struct AliasSite {
+    span: Span,
+    js_module: bool,
+    used: bool,
+}
+
+fn branch_aliases(
+    forms: &[Form],
+    cross_dialect: bool,
+    cljs: bool,
+) -> Option<BTreeMap<usize, Alias>> {
     let (_, clauses, body) = leading_namespace(forms)?;
-    let mut aliases = BTreeMap::<&str, (Span, bool)>::new();
+    let mut aliases = BTreeMap::new();
+    let mut has_js_modules = false;
     for clause in clauses {
         let Kind::List(items) = &clause.without_metadata().kind else {
             return None;
         };
         let (key, specs) = items.split_first()?;
         match key.keyword()? {
-            ":require" | ":require-macros" => {
+            kind @ (":require" | ":require-macros") => {
                 for spec in specs {
-                    if let Some((name, form)) = declared_alias(spec)?
-                        && aliases.insert(name, (form.span, false)).is_some()
-                    {
-                        return None;
+                    if let Some((name, site)) = declared_alias(spec, cljs && kind == ":require")? {
+                        has_js_modules |= site.js_module;
+                        if aliases.insert(name, site).is_some() {
+                            return None;
+                        }
                     }
                 }
             }
@@ -117,12 +132,24 @@ fn branch_aliases(forms: &[Form], cross_dialect: bool) -> Option<BTreeMap<usize,
         if dynamic_namespace(form) {
             return false;
         }
-        if let Some(prefix) = alias_prefix(form)
-            && let Some((_, used)) = aliases.get_mut(prefix)
-            && !*used
-        {
-            *used = true;
-            unused -= 1;
+        let mut mark_used = |name: &str, module_only: bool| {
+            if let Some(site) = aliases.get_mut(name)
+                && (!module_only || site.js_module)
+                && !site.used
+            {
+                site.used = true;
+                unused -= 1;
+            }
+        };
+        if let Some(prefix) = alias_prefix(form) {
+            mark_used(prefix, false);
+        } else if has_js_modules && let Kind::Symbol(symbol) = &form.kind {
+            // String module aliases can name the module value or its constructor.
+            // Like other textual aliases, count potential uses without resolving locals.
+            mark_used(symbol, true);
+            if let Some(constructor) = symbol.strip_suffix('.') {
+                mark_used(constructor, true);
+            }
         }
         cross_dialect || unused != 0
     });
@@ -135,14 +162,14 @@ fn branch_aliases(forms: &[Form], cross_dialect: bool) -> Option<BTreeMap<usize,
     Some(
         aliases
             .into_iter()
-            .filter(|(_, (_, used))| cross_dialect || !used)
-            .map(|(name, (span, used))| {
+            .filter(|(_, site)| cross_dialect || !site.used)
+            .map(|(name, site)| {
                 (
-                    span.start.offset,
+                    site.span.start.offset,
                     Alias {
                         name: name.into(),
-                        span,
-                        used,
+                        span: site.span,
+                        used: site.used,
                     },
                 )
             })
@@ -150,7 +177,7 @@ fn branch_aliases(forms: &[Form], cross_dialect: bool) -> Option<BTreeMap<usize,
     )
 }
 
-fn declared_alias(spec: &Form) -> Option<Option<(&str, &Form)>> {
+fn declared_alias(spec: &Form, cljs_require: bool) -> Option<Option<(&str, AliasSite)>> {
     if spec.symbol().is_some() || spec.is_string() {
         return Some(None);
     }
@@ -164,9 +191,14 @@ fn declared_alias(spec: &Form) -> Option<Option<(&str, &Form)>> {
     let mut alias = None;
     for [key, value] in pairs {
         match key.keyword()? {
-            ":as" | ":as-alias" => {
+            kind @ (":as" | ":as-alias") => {
                 let name = value.symbol().filter(|name| !name.contains('/'))?;
-                if alias.replace((name, value.without_metadata())).is_some() {
+                let site = AliasSite {
+                    span: value.without_metadata().span,
+                    js_module: cljs_require && kind == ":as" && library.is_string(),
+                    used: false,
+                };
+                if alias.replace((name, site)).is_some() {
                     return None;
                 }
             }

@@ -1928,14 +1928,9 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
         return false;
     }
     // The JVM ns macro evaluates the merged name metadata and attribute map.
-    let mut name = name;
-    while let Kind::Metadata(metadata, target) = &name.kind {
-        if !matches!(metadata.kind, Kind::Map(_)) || !inert_namespace_attribute(metadata) {
-            return false;
-        }
-        name = target;
-    }
-    if !matches!(&name.kind, Kind::Symbol(symbol) if !symbol.contains('/')) {
+    if !matches!(inert_namespace_metadata_target(name).map(|name| &name.kind),
+        Some(Kind::Symbol(symbol)) if !symbol.contains('/'))
+    {
         return false;
     }
     let clauses = match clauses {
@@ -1952,7 +1947,10 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
         _ => clauses,
     };
     clauses.iter().all(|clause| {
-        let Kind::List(items) = &clause.kind else {
+        // Stock ns destructures the clause without using its metadata.
+        // Keep non-literal metadata outside the static namespace proof.
+        let Some(Kind::List(items)) = inert_namespace_metadata_target(clause).map(|form| &form.kind)
+        else {
             return false;
         };
         let Some(Kind::Keyword(key)) = items.first().map(|head| &head.kind) else {
@@ -1969,6 +1967,16 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
             _ => false,
         }
     })
+}
+
+fn inert_namespace_metadata_target(mut form: &Form) -> Option<&Form> {
+    while let Kind::Metadata(metadata, target) = &form.kind {
+        if !matches!(metadata.kind, Kind::Map(_)) || !inert_namespace_attribute(metadata) {
+            return None;
+        }
+        form = target;
+    }
+    Some(form)
 }
 
 fn inert_namespace_attribute(form: &Form) -> bool {

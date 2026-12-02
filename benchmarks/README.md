@@ -33,6 +33,38 @@ or file I/O. Across eight alternating pairs of 20 scans per revision,
 the median of per-run p50s was 30.85 → 30.36 ms. Findings matched exactly,
 including messages. This sample did not measure `.cljc` with branches.
 
+## Portable and ClojureScript lint findings
+
+Medley `54f45ab`, URI `e439c2c`, Malli `91d3c1b`, and the rewrite-clj
+1.2.50 source JAR contributed 109 `.cljc` and 10 `.cljs` files. Both tools
+used the same explicit file lists and five opt-in rules: `unused-alias`,
+`duplicate-refer`, `docstring-leading-trailing-whitespace`, `single-key-in`
+and `reduce-without-init`. No project code or hooks ran.
+
+For `.cljc`, Parenox used `:cljc-branches` and clj-kondo `2026.10.26`
+used `:cljc {:features [:clj]}`, `[:cljs]`, or `[:clj :cljs]`. The latter
+setting selects the branches; `--lang` does not override a file extension.
+`just lint-report-diff ROOT PARENOX.json KONDO.json` compares paths, rules,
+levels and both endpoints as physical byte ranges. This accounts for
+clj-kondo's UTF-16 columns and Parenox's Unicode-scalar columns.
+
+| File type / branch | Files | Exact matches | Parenox only | clj-kondo only |
+| --- | ---: | ---: | ---: | ---: |
+| `.cljc` / JVM | 109 | 10 | 4 | 25 |
+| `.cljc` / ClojureScript | 109 | 12 | 0 | 22 |
+| `.cljc` / both | 109 | 13 | 1 | 26 |
+| `.cljs` | 10 | 0 | 0 | 0 |
+
+All eight docstring findings match in each `.cljc` mode. Neither tool
+reported any of the five rules on these ten `.cljs` files. Parenox's
+`unused-alias` checks both platform branches even in a single-branch run,
+so the directional rows compare different alias policies. It also avoids
+changing a file's imports on the evidence of unknown reader features such
+as `:bb`. The two false warnings for JS module values in Malli's
+`.cljc` files were removed. The residual call-rule differences do not
+establish bugs: Parenox keeps the two call rules JVM-only and leaves
+unknown expression positions opaque. These are findings, not timings.
+
 ## Shared namespace
 
 `just bench-wide-project` checks edits in an in-process Rust `Session`.

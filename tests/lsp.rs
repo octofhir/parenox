@@ -746,6 +746,80 @@ fn semantic_tokens_follow_lexical_bindings_in_unsaved_edits() {
 }
 
 #[test]
+fn semantic_tokens_highlight_cljs_keywords_without_jvm_symbols() {
+    let fixture = Fixture::new("CLJS lexical highlights");
+    let file = uri(&fixture.0.join("src/demo.cljs"));
+    let source = "(ns demo)\r\n(defn main [] #js{:key :app/click})\r\n";
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure","text":source
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{
+            "textDocument":{"uri":file}
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    assert_eq!(
+        result,
+        &json!({"data":[1,19,3,4,0, 0,5,3,1,0, 0,3,1,8,0, 0,1,5,4,0]})
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Malli checkout in PARENOX_MALLI_PILOT"]
+fn semantic_tokens_follow_reader_discards_in_the_malli_cljs_pilot() {
+    let project =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("set PARENOX_MALLI_PILOT"));
+    let path = project.join("src/malli/instrument.cljs");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("Malli lexical highlights");
+    let buffer = fixture.0.join("src/instrument.cljs");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        "#_:clj-kondo/ignore",
+        "#_\"🧪\" #_:clj-kondo/ignore",
+        1,
+    );
+    let position = |character| json!({"line":21,"character":character});
+    let range = |start, end| json!({"start":position(start),"end":position(end)});
+    let query = |id, start, end| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/semanticTokens/range","params":{
+            "textDocument":{"uri":file},"range":range(start,end)
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojurescript","text":source
+        }}}),
+        query(2, 26, 52),
+        query(3, 30, 52), // A range starting between the emoji's UTF-16 surrogates is invalid.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":range(33,35),"text":""}]
+        }}),
+        query(4, 26, 50),
+        json!({"jsonrpc":"2.0","id":5,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = |id| &messages.iter().find(|msg| msg["id"] == id).unwrap()["result"];
+    // Both discards initially behave as comments. Removing the second #_ must
+    // preserve the first and color the qualifier, slash and keyword instead.
+    assert_eq!(result(2), &json!({"data":[21,26,6,10,0, 0,7,19,10,0]}));
+    assert_eq!(result(3), &Value::Null);
+    assert_eq!(
+        result(4),
+        &json!({"data":[21,26,6,10,0, 0,8,9,1,0, 0,9,1,8,0, 0,1,6,4,0]})
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn completion_resolve_reads_source_docs_without_changing_the_edit() {
     let fixture = Fixture::new("completion resolve");
     fs::create_dir(fixture.0.join("src/lib")).unwrap();

@@ -311,6 +311,9 @@ flag the returned value or code already unreachable after a direct throw.
 Enable `unused-alias` to find an explicit namespace alias not used as
 a prefix in the file. The rule considers both platforms of a portable
 file and does not suggest removing the dependency itself.
+In ClojureScript, a string module imported with `:as` can also be used
+as a bare value or constructor. The check counts these potential uses
+without resolving local bindings.
 `duplicate-refer` marks a repeated name in one explicit `:refer` vector;
 it does not combine names across library specifications or branches.
 `docstring-leading-trailing-whitespace` is off by default. It marks
@@ -1681,6 +1684,8 @@ project, a buffer has no project context.
 - `.clj` and `.cljc`: diagnostics, completion, definition, hover, find usages,
   highlights, document outline, and workspace symbols. Closed files contribute
   declarations and usages. Opaque macro expansions are not indexed.
+- Open `.cljs` buffers get lexical semantic tokens from their syntax
+  tree, including keywords and reader discards, without JVM resolution.
 - **Lint diagnostics** are opt-in. Start `parenox lsp --lint` for the
   built-in defaults, or use `--lint-config FILE` for the same rules as
   `parenox lint --config FILE`. They appear beside checker diagnostics
