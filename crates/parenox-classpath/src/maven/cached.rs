@@ -181,6 +181,7 @@ fn pom_dependencies(
         return Err("expected a Maven <project> element".into());
     }
     project_fields(project)?;
+    validate_dependency_management(project)?;
     if required(project, "modelVersion")? != "4.0.0" {
         return Err("only POM model version 4.0.0 is supported".into());
     }
@@ -206,7 +207,8 @@ fn pom_dependencies(
         }
         ensure_container(dependency)?;
         let scope = field(dependency, "scope")?.unwrap_or("compile");
-        if scope == "test" {
+        // A consumer does not inherit these dependencies from an archive.
+        if matches!(scope, "provided" | "test") {
             continue;
         }
         if !matches!(scope, "compile" | "runtime") {
@@ -247,11 +249,31 @@ fn project_fields(project: Element<'_, '_>) -> Result<(), String> {
         }
         match tag.name() {
             "modelVersion" | "groupId" | "artifactId" | "version" | "packaging" | "dependencies"
+            | "dependencyManagement"
             // Publishing/build metadata does not alter this literal runtime graph.
             | "name" | "description" | "url" | "inceptionYear" | "organization" | "licenses"
             | "developers" | "contributors" | "mailingLists" | "issueManagement" | "ciManagement"
             | "scm" | "repositories" | "pluginRepositories" | "build" | "reporting" => {}
             unsupported => return Err(format!("unsupported POM project element <{unsupported}>")),
+        }
+    }
+    Ok(())
+}
+
+fn validate_dependency_management(project: Element<'_, '_>) -> Result<(), String> {
+    let Some(management) = child(project, "dependencyManagement")? else {
+        return Ok(());
+    };
+    // Leiningen emits an empty container even without managed dependencies.
+    ensure_container(management)?;
+    let mut elements = management.children().filter(Node::is_element);
+    if let Some(dependencies) = elements.next() {
+        if !element_named(dependencies, management, "dependencies") || elements.next().is_some() {
+            return Err("unsupported POM project element <dependencyManagement>".into());
+        }
+        ensure_container(dependencies)?;
+        if dependencies.children().any(|child| child.is_element()) {
+            return Err("unsupported POM project element <dependencyManagement>".into());
         }
     }
     Ok(())

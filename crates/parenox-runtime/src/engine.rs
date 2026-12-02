@@ -1,15 +1,27 @@
 //! The Parenox evaluator for the portable Clojure forms it implements.
+mod anonymous;
+mod bindings;
+mod collection_ops;
+mod comparison;
+mod concat;
 mod core;
 mod equality;
+mod java;
+mod lazy;
 mod loader;
 mod long_loop;
 mod lookup;
 mod macros;
+mod queue;
 mod recur;
+mod sequence;
+mod sets;
 mod threading;
+mod transients;
 mod update;
 mod value;
 mod vm;
+mod volatiles;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -74,16 +86,31 @@ impl ScriptInput {
 
 #[derive(Default)]
 struct Namespace {
-    vars: BTreeMap<String, Value>,
+    vars: BTreeMap<String, VarRoot>,
     macros: BTreeMap<String, Arc<TemplateMacro>>,
     aliases: BTreeMap<String, Arc<str>>,
     core_exclusions: BTreeSet<String>,
+}
+
+struct VarRoot {
+    value: Value,
+    visibility: Visibility,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Public,
+    Private,
 }
 
 /// A single evaluator session with its own namespace and var roots.
 pub struct Engine {
     namespaces: BTreeMap<Arc<str>, Namespace>,
     namespace: Arc<str>,
+    transients: transients::Transients,
+    volatiles: volatiles::Volatiles,
+    lazy_maps: lazy::LazyMaps,
+    lazy_seqs: lazy::LazySeqs,
 }
 
 impl Default for Engine {
@@ -92,6 +119,10 @@ impl Default for Engine {
         Self {
             namespaces: BTreeMap::from([(namespace.clone(), Namespace::default())]),
             namespace,
+            transients: transients::Transients::default(),
+            volatiles: volatiles::Volatiles::default(),
+            lazy_maps: lazy::LazyMaps::default(),
+            lazy_seqs: lazy::LazySeqs::default(),
         }
     }
 }
@@ -121,6 +152,9 @@ impl Engine {
             }
         }
         deadline.check()?;
+        result
+            .check_printable()
+            .map_err(|error| RunError::new(Phase::Execution, error))?;
         Ok(result.to_string())
     }
 
@@ -250,9 +284,12 @@ impl Engine {
             .at_file(path, None)
             .with_exit_code(1));
         };
-        vm::call_main(self, &bindings, output, deadline, closure.clone(), args).map_err(run_exit)
+        let closure = closure.clone();
+        vm::call_main(self, &bindings, output, deadline, closure, args).map_err(run_exit)
     }
 
+    // Compiled loads and the entry point do not introduce new source
+    // references, so neither rechecks a Var's visibility.
     fn resolve_global<'a>(
         &'a self,
         namespace: &str,
@@ -263,6 +300,10 @@ impl Engine {
             // Dynamic run bindings are owned by the caller, not by Engine.
             return bindings?.resolve(name);
         }
+        Some(&self.var_root(namespace, name)?.value)
+    }
+
+    fn var_root(&self, namespace: &str, name: &str) -> Option<&VarRoot> {
         self.namespaces.get(namespace)?.vars.get(name)
     }
 
@@ -320,11 +361,15 @@ impl Engine {
             expansions: Rc::new(Expansion::default()),
         };
         let mut result = None;
-        for form in &forms {
+        let has_shorthand = source.contains("#(");
+        for mut form in forms {
+            if has_shorthand {
+                anonymous::rewrite(&mut form).map_err(|(span, error)| eval.error(span, error))?;
+            }
             // Read auto-resolved keywords in the namespace at the start
             // of each top-level form.
             eval.reader_namespace = eval.engine.namespace.clone();
-            result = Some(eval.form(form, true)?);
+            result = Some(eval.form(&form, true)?);
         }
         if let Some(error) = error {
             return Err(RunError::new(Phase::Execution, error.message)
@@ -474,6 +519,10 @@ impl Evaluation<'_, '_, '_> {
                 self.collection(form.span, Value::vector(items))
             }
             Kind::Map(entries) => self.map(form.span, entries),
+            Kind::Set(items) => {
+                let items = self.values(items)?;
+                sets::Set::literal(items).map_err(|error| self.error(form.span, error))
+            }
             _ => self.scalar(form),
         }?;
         Ok(Outcome::Value(value))
@@ -522,7 +571,7 @@ impl Evaluation<'_, '_, '_> {
     fn quoted(&self, form: &Form) -> Result<Value, RunError> {
         self.deadline.check()?;
         match &form.kind {
-            Kind::Symbol(name) => Ok(Value::Symbol(name.as_str().into())),
+            Kind::Symbol(name) => Ok(Value::Symbol(anonymous::printed_symbol(name).into())),
             Kind::Quote(quoted) => {
                 let quoted = self.quoted(quoted)?;
                 self.collection(
@@ -541,6 +590,13 @@ impl Evaluation<'_, '_, '_> {
                     Value::vector(values)
                 };
                 self.collection(form.span, collection)
+            }
+            Kind::Set(items) => {
+                let values = items
+                    .iter()
+                    .map(|item| self.quoted(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                sets::Set::literal(values).map_err(|error| self.error(form.span, error))
             }
             Kind::Map(entries) => {
                 let mut result = Vec::new();
@@ -575,25 +631,43 @@ impl Evaluation<'_, '_, '_> {
     }
 
     fn resolve(&self, name: &str) -> Option<&Value> {
-        let (namespace, local) = symbol_location(name);
-        if namespace.is_none()
-            && let Some((_, value)) = self.locals.iter().rev().find(|(name, _)| name == local)
-        {
+        match symbol_location(name) {
+            (Some(namespace), local) => {
+                self.resolve_global(self.symbol_namespace(namespace), local)
+            }
+            (None, local) => self.resolve_unqualified(local),
+        }
+    }
+
+    fn resolve_unqualified(&self, local: &str) -> Option<&Value> {
+        if let Some((_, value)) = self.locals.iter().rev().find(|(name, _)| name == local) {
             return Some(value);
         }
-        let target = namespace
-            .map(|name| {
-                self.namespace_alias(&self.engine.namespace, name)
-                    .unwrap_or(name)
-            })
-            .unwrap_or(&self.engine.namespace);
-        self.resolve_global(target, local).or_else(|| {
-            if namespace.is_none() && !self.core_excluded(local) {
+        self.resolve_global(&self.engine.namespace, local)
+            .or_else(|| {
+                if self.core_excluded(local) {
+                    return None;
+                }
                 self.script.as_ref()?.bindings.resolve(local)
-            } else {
-                None
-            }
-        })
+            })
+    }
+
+    fn resolve_source_global(
+        &self,
+        namespace: &str,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<&Value>, RunError> {
+        if namespace == "clojure.core" {
+            return Ok(self.resolve_global(namespace, name));
+        }
+        let Some(var) = self.engine.var_root(namespace, name) else {
+            return Ok(None);
+        };
+        if var.visibility == Visibility::Private && namespace != &*self.engine.namespace {
+            return Err(self.error(span, format!("var: #'{namespace}/{name} is not public")));
+        }
+        Ok(Some(&var.value))
     }
 
     fn resolve_global(&self, namespace: &str, name: &str) -> Option<&Value> {
@@ -602,6 +676,11 @@ impl Evaluation<'_, '_, '_> {
             name,
             self.script.as_ref().map(|script| script.bindings),
         )
+    }
+
+    fn symbol_namespace<'a>(&'a self, namespace: &'a str) -> &'a str {
+        self.namespace_alias(&self.engine.namespace, namespace)
+            .unwrap_or(namespace)
     }
 
     fn namespace_alias(&self, namespace: &str, alias: &str) -> Option<&str> {
@@ -623,14 +702,25 @@ impl Evaluation<'_, '_, '_> {
     }
 
     fn symbol_value(&self, name: &str, span: Span) -> Result<Value, RunError> {
-        if let Some(value) = self.resolve(name) {
+        let value = match symbol_location(name) {
+            (Some(namespace), local) => {
+                self.resolve_source_global(self.symbol_namespace(namespace), local, span)?
+            }
+            (None, local) => self.resolve_unqualified(local),
+        };
+        if let Some(value) = value {
             return Ok(value.clone());
         }
         if self.find_macro(name).is_some() {
             return Err(self.error(span, format!("Cannot take the value of macro {name}")));
         }
-        if let Some(core) = self.core_reference(name).and_then(Builtin::named) {
+        if let Some(core) = self.core_reference(name).and_then(Builtin::named)
+            && core != Builtin::MapEntry
+        {
             return Ok(Value::Builtin(core));
+        }
+        if let Some(literal) = java::literal(name) {
+            return Ok(literal);
         }
         Err(self.error(span, format!("Unable to resolve symbol: {name}")))
     }
@@ -703,9 +793,18 @@ impl Evaluation<'_, '_, '_> {
                 });
             }
             "do" => return self.body(args, top_level, recur_arity),
-            "let*" => return self.binding_form(form.span, args, recur_arity, false),
-            "loop*" => return self.binding_form(form.span, args, None, true),
-            "fn*" => return vm::compile(self, head.span, args, None).map(Outcome::Value),
+            "let*" => {
+                return self.binding_form(
+                    form.span,
+                    args,
+                    recur_arity,
+                    bindings::BindingForm::RawLet,
+                );
+            }
+            "loop*" => {
+                return self.binding_form(form.span, args, None, bindings::BindingForm::Loop);
+            }
+            "fn*" => return vm::compile_raw(self, head.span, args, None).map(Outcome::Value),
             "recur" => {
                 recur::check_arity(recur_arity, args.len())
                     .map_err(|error| self.error(head.span, error))?;
@@ -730,10 +829,26 @@ impl Evaluation<'_, '_, '_> {
             return self.dynamic_call(head, args, form.span);
         };
         match core {
-            "let" => self.binding_form(form.span, args, recur_arity, false),
-            "loop" => self.binding_form(form.span, args, None, true),
+            "let" => self.binding_form(form.span, args, recur_arity, bindings::BindingForm::Let),
+            "letfn" => self.letfn(form.span, args, recur_arity),
+            "loop" => self.binding_form(form.span, args, None, bindings::BindingForm::Loop),
+            "if-let" | "when-let" => self.conditional_let(core, form.span, args, recur_arity),
+            "lazy-seq" => {
+                let thunk = vm::compile(self, form.span, &deferred_body(args, form.span), None)?;
+                vm::call(
+                    self,
+                    Value::Builtin(Builtin::LazySeq),
+                    vec![thunk],
+                    head.span,
+                    form.span,
+                    Some(symbol),
+                )
+                .map(Outcome::Value)
+            }
             "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
-            "defn" if top_level => self.define_function(head.span, args).map(Outcome::Value),
+            "defn" | "defn-" if top_level => self
+                .define_function(core, head.span, args)
+                .map(Outcome::Value),
             "defmacro" if top_level => self.define_macro(head.span, args).map(Outcome::Value),
             "->" | "->>" => self.expand(
                 Rewrite::Thread(core == "->"),
@@ -742,6 +857,7 @@ impl Evaluation<'_, '_, '_> {
                 top_level,
                 recur_arity,
             ),
+            "vswap!" => self.expand(Rewrite::SwapVolatile, head.span, args, false, None),
             "and" | "or" => self.short_circuit(args, core == "and", recur_arity),
             "when" | "when-not" => {
                 let Some((test, body)) = args.split_first() else {
@@ -761,25 +877,48 @@ impl Evaluation<'_, '_, '_> {
                         format!("Unsupported function or macro: {symbol}"),
                     )
                 })?;
+                if builtin.requires_dispatch() || builtin.writes_state() {
+                    let values = self.values(args)?;
+                    return vm::call(
+                        self,
+                        Value::Builtin(builtin),
+                        values,
+                        head.span,
+                        form.span,
+                        Some(symbol),
+                    )
+                    .map(Outcome::Value);
+                }
                 builtin
                     .check_inline_arity(args.len())
                     .map_err(|message| self.error(form.span, message))?;
                 // In tight loops the common unary and binary calls do not
                 // need an argument-vector allocation.
                 let result = match args {
-                    [] => builtin.apply(&[], self.output),
+                    [] => builtin.apply_with_state(&[], self.output, self.engine),
                     [a] => {
                         let a = self.form(a, false)?;
-                        builtin.apply(&[a], self.output)
+                        if builtin.consumes_lazy() && a.is_lazy_sequence() {
+                            return vm::call(
+                                self,
+                                Value::Builtin(builtin),
+                                vec![a],
+                                head.span,
+                                form.span,
+                                Some(symbol),
+                            )
+                            .map(Outcome::Value);
+                        }
+                        builtin.apply_with_state(&[a], self.output, self.engine)
                     }
                     [a, b] => {
                         let a = self.form(a, false)?;
                         let b = self.form(b, false)?;
-                        builtin.apply(&[a, b], self.output)
+                        builtin.apply_with_state(&[a, b], self.output, self.engine)
                     }
                     _ => {
                         let values = self.values(args)?;
-                        builtin.apply(&values, self.output)
+                        builtin.apply_with_state(&values, self.output, self.engine)
                     }
                 };
                 result
@@ -802,6 +941,19 @@ impl Evaluation<'_, '_, '_> {
         let form = rewrite
             .expand(&guard, args, span)
             .map_err(|(span, error)| self.error(span, error))?;
+        // The expanded call to an inlined builtin is compiled before the
+        // reset receiver is evaluated by the reference macro.
+        if matches!(rewrite, Rewrite::SwapVolatile)
+            && let [_, callback, extra @ ..] = args
+            && let Some(builtin) = callback
+                .symbol()
+                .and_then(|name| self.core_name(name))
+                .and_then(Builtin::named)
+        {
+            builtin
+                .check_inline_arity(extra.len() + 1)
+                .map_err(|message| self.error(callback.span, message))?;
+        }
         self.evaluate(&form, top_level, recur_arity)
     }
 
@@ -857,14 +1009,67 @@ impl Evaluation<'_, '_, '_> {
         self.evaluate(last, top_level, recur_arity)
     }
 
+    fn conditional_let(
+        &mut self,
+        name: &str,
+        span: Span,
+        args: &[Form],
+        recur_arity: Option<usize>,
+    ) -> Result<Outcome, RunError> {
+        let branch = bindings::ConditionalLet::parse(name, args, span)
+            .map_err(|(span, error)| self.error(span, error))?;
+        let value = self.form(branch.init, false)?;
+        if !value.truthy() {
+            return self.body(branch.otherwise, false, recur_arity);
+        }
+
+        let scope = self.locals.len();
+        let mut names = branch.pattern.names();
+        let result = branch
+            .pattern
+            .shape()
+            .unpack(value, |value| {
+                let name = names.next().expect("one name per bound value");
+                self.locals.push((name.to_owned(), value));
+            })
+            .map_err(|error| self.error(branch.pattern_span, error))
+            .and_then(|()| self.body(branch.then, false, recur_arity));
+        self.locals.truncate(scope);
+        result
+    }
+
+    fn letfn(
+        &mut self,
+        span: Span,
+        args: &[Form],
+        recur_arity: Option<usize>,
+    ) -> Result<Outcome, RunError> {
+        let bindings =
+            bindings::LetFn::parse(args, span).map_err(|(span, error)| self.error(span, error))?;
+        let members = vm::bind_letfn(self, &bindings.members, span)?;
+        let scope = self.locals.len();
+        debug_assert_eq!(members.len(), bindings.members.len());
+        self.locals.extend(
+            bindings
+                .members
+                .iter()
+                .zip(members)
+                .map(|(decl, value)| (decl.name.to_owned(), value)),
+        );
+        let result = self.body(bindings.body, false, recur_arity);
+        self.locals.truncate(scope);
+        result
+    }
+
     fn binding_form(
         &mut self,
         span: Span,
         args: &[Form],
         recur_arity: Option<usize>,
-        looping: bool,
+        kind: bindings::BindingForm,
     ) -> Result<Outcome, RunError> {
-        let name = if looping { "loop" } else { "let" };
+        let name = kind.name();
+        let looping = kind == bindings::BindingForm::Loop;
         let Some((bindings, body)) = args.split_first() else {
             return Err(self.error(span, format!("{name} requires a binding vector")));
         };
@@ -874,9 +1079,11 @@ impl Evaluation<'_, '_, '_> {
         let (pairs, []) = bindings.as_chunks::<2>() else {
             return Err(self.error(span, format!("{name} requires a value for each binding")));
         };
-        if let Some([name, _]) = pairs.iter().find(|[name, _]| binding_name(name).is_none()) {
-            return Err(self.error(name.span, "Parenox requires simple symbol bindings"));
-        }
+        let patterns = pairs
+            .iter()
+            .map(|[pattern, init]| kind.pattern(pattern).map(|p| (p, pattern.span, init)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|(span, error)| self.error(span, error))?;
         if looping {
             // Validate even a dead branch in the compiled loop body before
             // evaluating any initializer.
@@ -884,16 +1091,22 @@ impl Evaluation<'_, '_, '_> {
                 pairs,
                 body,
                 |name| self.resolve(name).is_some(),
-                |name| self.core_excluded(name),
+                |name| self.core_excluded(name) || self.find_macro(name).is_some(),
             )
             .map_err(|(span, error)| self.error(span, error))?;
         }
         let scope = self.locals.len();
         let result = (|| {
-            for [name, value] in pairs {
-                let value = self.form(value, false)?;
-                self.locals
-                    .push((binding_name(name).unwrap().to_owned(), value));
+            for (pattern, span, init) in patterns {
+                let value = self.form(init, false)?;
+                let mut names = pattern.names();
+                pattern
+                    .shape()
+                    .unpack(value, |value| {
+                        let name = names.next().expect("one name per bound value");
+                        self.locals.push((name.to_owned(), value));
+                    })
+                    .map_err(|error| self.error(span, error))?;
             }
             if !looping {
                 return self.body(body, false, recur_arity);
@@ -926,23 +1139,31 @@ impl Evaluation<'_, '_, '_> {
             .ok_or_else(|| self.error(name.span, "def requires a simple symbol"))?;
         let value = if let Kind::List(items) = &value.kind
             && let Some((head, args)) = items.split_first()
-            && head
-                .symbol()
-                .is_some_and(|symbol| symbol == "fn*" || self.core_name(symbol) == Some("fn"))
+            && let Some(symbol) = head.symbol()
+            && (symbol == "fn*" || self.core_name(symbol) == Some("fn"))
         {
-            vm::compile(self, head.span, args, Some(name))?
+            if symbol == "fn*" {
+                vm::compile_raw(self, head.span, args, Some(name))?
+            } else {
+                vm::compile(self, head.span, args, Some(name))?
+            }
         } else {
             self.form(value, false)?
         };
-        Ok(self.set_var(name, value))
+        Ok(self.set_var(name, value, Visibility::Public))
     }
 
-    fn define_function(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
+    fn define_function(
+        &mut self,
+        form: &str,
+        span: Span,
+        args: &[Form],
+    ) -> Result<Value, RunError> {
         let Some((name, signature)) = args.split_first() else {
-            return Err(self.error(span, "defn requires a name and parameter vector"));
+            return Err(self.error(span, format!("{form} requires a name and parameter vector")));
         };
         let name = binding_name(name)
-            .ok_or_else(|| self.error(name.span, "defn requires a simple symbol"))?;
+            .ok_or_else(|| self.error(name.span, format!("{form} requires a simple symbol")))?;
         let signature = if matches!(
             signature.first().map(|form| &form.kind),
             Some(Kind::String(_))
@@ -951,20 +1172,36 @@ impl Evaluation<'_, '_, '_> {
         } else {
             signature
         };
+        let signature = if let Some((attributes, rest)) = signature.split_first()
+            && let Kind::Map(entries) = &attributes.kind
+        {
+            descriptive_function_attributes(attributes.span, entries)
+                .map_err(|(span, error)| self.error(span, error))?;
+            rest
+        } else {
+            signature
+        };
         if let Some(token) = signature.first()
             && token.symbol().is_some()
         {
-            return Err(self.error(token.span, "defn requires a parameter vector"));
+            return Err(self.error(token.span, format!("{form} requires a parameter vector")));
         }
         let value = vm::compile(self, span, signature, Some(name))?;
-        Ok(self.set_var(name, value))
+        let visibility = if form == "defn-" {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        };
+        Ok(self.set_var(name, value, visibility))
     }
 
-    fn set_var(&mut self, name: &str, value: Value) -> Value {
+    fn set_var(&mut self, name: &str, value: Value, visibility: Visibility) -> Value {
         let namespace = self.engine.namespace.clone();
         let scope = self.engine.namespaces.get_mut(&namespace).unwrap();
         scope.macros.remove(name);
-        scope.vars.insert(name.into(), value);
+        scope
+            .vars
+            .insert(name.into(), VarRoot { value, visibility });
         Value::Var {
             namespace,
             name: name.into(),
@@ -991,6 +1228,49 @@ impl Evaluation<'_, '_, '_> {
     fn error(&self, span: Span, message: impl Into<String>) -> RunError {
         RunError::new(Phase::Execution, message).at_file(self.path.to_owned(), Some(span))
     }
+}
+
+// Only descriptive literals are accepted. Compiler directives, computed
+// attributes and reflection on Var metadata are not part of this subset.
+fn descriptive_function_attributes(span: Span, entries: &[Form]) -> Result<(), (Span, String)> {
+    let pairs = map_pairs(entries).map_err(|message| (span, message))?;
+    let mut keys = BTreeSet::new();
+    for [key, value] in pairs {
+        let Some(name @ (":doc" | ":added" | ":arglists")) = key.keyword() else {
+            return Err((
+                key.span,
+                "Parenox defn only supports :doc, :added and :arglists attributes".into(),
+            ));
+        };
+        if !keys.insert(name) {
+            return Err((key.span, format!("duplicate defn attribute {name}")));
+        }
+        let valid = match name {
+            ":arglists" => matches!(
+                &value.kind,
+                Kind::Quote(literal) if matches!(literal.kind, Kind::List(_) | Kind::Vector(_))
+            ),
+            _ => matches!(value.kind, Kind::String(_)),
+        };
+        if !valid {
+            return Err((
+                value.span,
+                format!("Parenox defn requires a literal for {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Function parameters are introduced synthetically; body spans remain those of the source.
+fn deferred_body(body: &[Form], span: Span) -> Vec<Form> {
+    let mut forms = Vec::with_capacity(body.len() + 1);
+    forms.push(Form {
+        kind: Kind::Vector(Vec::new()),
+        span,
+    });
+    forms.extend_from_slice(body);
+    forms
 }
 
 fn binding_name(form: &Form) -> Option<&str> {

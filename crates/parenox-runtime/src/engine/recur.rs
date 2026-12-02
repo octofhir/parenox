@@ -1,7 +1,12 @@
 //! Lexical tail-position checks for loops in the built-in evaluator.
 use parenox_frontend::reader::{Form, Kind, Span};
 
-use super::{binding_name, core::Builtin, symbol_location};
+use super::{
+    bindings::{BindingForm, ConditionalLet, LetFn},
+    core::Builtin,
+    macros::SwapVolatile,
+    symbol_location,
+};
 
 type Checked = Result<(), (Span, String)>;
 
@@ -41,7 +46,7 @@ pub(super) fn validate_loop(
         is_bound: &is_bound,
         core_excluded: &core_excluded,
     };
-    bindings(pairs, body, Some(pairs.len()), scope)
+    bindings(pairs, body, Some(pairs.len()), scope, BindingForm::Loop)
 }
 
 fn bindings(
@@ -49,9 +54,11 @@ fn bindings(
     body_forms: &[Form],
     tail: Option<usize>,
     scope: Scope<'_>,
+    kind: BindingForm,
 ) -> Checked {
     let mut locals = Vec::new();
     for [name, init] in pairs {
+        let pattern = kind.pattern(name)?;
         form(
             init,
             None,
@@ -60,9 +67,7 @@ fn bindings(
                 ..scope
             },
         )?;
-        if let Some(name) = binding_name(name) {
-            locals.push(name);
-        }
+        locals.extend(pattern.names());
     }
     body(
         body_forms,
@@ -113,18 +118,61 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                 _ => {}
             }
             let core = scope.core_name(operator);
-            let looping = operator == "loop*" || core == Some("loop");
-            if (looping || operator == "let*" || core == Some("let"))
+            let binding = match (operator.as_str(), core) {
+                ("let*", _) => Some(BindingForm::RawLet),
+                ("loop*", _) | (_, Some("loop")) => Some(BindingForm::Loop),
+                (_, Some("let")) => Some(BindingForm::Let),
+                _ => None,
+            };
+            if let Some(kind) = binding
                 && let Some((vector, forms)) = args.split_first()
                 && let Kind::Vector(items) = &vector.kind
             {
                 let (pairs, _) = items.as_chunks::<2>();
-                let tail = if looping { Some(pairs.len()) } else { tail };
-                return bindings(pairs, forms, tail, scope);
+                let tail = if kind == BindingForm::Loop {
+                    Some(pairs.len())
+                } else {
+                    tail
+                };
+                return bindings(pairs, forms, tail, scope, kind);
             }
             match core {
-                Some("fn") => return Ok(()),
+                Some("fn" | "lazy-seq") => return Ok(()),
+                Some("vswap!") => {
+                    SwapVolatile::parse(args, head.span)?;
+                    return body(args, None, scope);
+                }
                 Some("and" | "or") => return body(args, tail, scope),
+                Some(name @ ("if-let" | "when-let")) => {
+                    let branch = ConditionalLet::parse(name, args, expr.span)?;
+                    form(branch.init, None, scope)?;
+                    body(
+                        branch.then,
+                        tail,
+                        Scope {
+                            is_bound: &|name| {
+                                branch.pattern.names().any(|local| local == name)
+                                    || (scope.is_bound)(name)
+                            },
+                            ..scope
+                        },
+                    )?;
+                    return body(branch.otherwise, tail, scope);
+                }
+                Some("letfn") => {
+                    let bindings = LetFn::parse(args, expr.span)?;
+                    return body(
+                        bindings.body,
+                        tail,
+                        Scope {
+                            is_bound: &|name| {
+                                bindings.members.iter().any(|member| member.name == name)
+                                    || (scope.is_bound)(name)
+                            },
+                            ..scope
+                        },
+                    );
+                }
                 Some("when" | "when-not") => {
                     if let Some((test, forms)) = args.split_first() {
                         form(test, None, scope)?;
@@ -142,7 +190,7 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                 body(args, None, scope)?;
             }
         }
-        Kind::Vector(items) | Kind::Map(items) => {
+        Kind::Vector(items) | Kind::Map(items) | Kind::Set(items) => {
             for item in items {
                 form(item, None, scope)?;
             }

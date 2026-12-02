@@ -87,6 +87,7 @@ pub(super) struct TemplateMacro {
 pub(super) enum Rewrite<'a> {
     User(&'a str, Arc<TemplateMacro>),
     Thread(bool),
+    SwapVolatile,
 }
 
 impl Rewrite<'_> {
@@ -100,6 +101,11 @@ impl Rewrite<'_> {
             Self::User(name, template) => template
                 .expand(name, guard, args, span)
                 .map_err(|error| (span, error)),
+            Self::SwapVolatile => {
+                let form = swap_volatile(args, span)?;
+                guard.account(&form, 0).map_err(|error| (span, error))?;
+                Ok(form)
+            }
             Self::Thread(first) => {
                 let form = super::threading::expand(args, *first, span)
                     .map_err(|error| (error.span, error.message.into()))?;
@@ -108,6 +114,81 @@ impl Rewrite<'_> {
             }
         }
     }
+}
+
+pub(super) struct SwapVolatile<'a> {
+    target: &'a Form,
+    function: &'a Form,
+    extra: &'a [Form],
+}
+
+impl<'a> SwapVolatile<'a> {
+    pub(super) fn parse(args: &'a [Form], span: Span) -> Result<Self, (Span, String)> {
+        let [target, function, extra @ ..] = args else {
+            return Err((
+                span,
+                "vswap! requires a volatile expression and a function".into(),
+            ));
+        };
+        // The JVM macro attaches a type hint to the first occurrence of target;
+        // literal scalars do not carry metadata and fail before any evaluation.
+        if matches!(
+            target.without_metadata().kind,
+            Kind::Nil
+                | Kind::Bool(_)
+                | Kind::Number
+                | Kind::SymbolicNumber(_)
+                | Kind::Keyword(_)
+                | Kind::String(_)
+                | Kind::Utf16String(_)
+                | Kind::Character(_)
+                | Kind::Regex { .. }
+        ) {
+            return Err((
+                target.span,
+                "vswap! requires a target form that can carry metadata".into(),
+            ));
+        }
+        Ok(Self {
+            target,
+            function,
+            extra,
+        })
+    }
+}
+
+fn swap_volatile(args: &[Form], span: Span) -> Result<Form, (Span, String)> {
+    let SwapVolatile {
+        target,
+        function,
+        extra,
+    } = SwapVolatile::parse(args, span)?;
+    let symbol = |name: &str| Form {
+        kind: Kind::Symbol(name.into()),
+        span,
+    };
+    let snapshot = Form {
+        kind: Kind::List(vec![symbol("clojure.core/deref"), target.clone()]),
+        span: target.span,
+    };
+    let mut call = Vec::with_capacity(extra.len() + 2);
+    call.push(function.clone());
+    call.push(snapshot);
+    call.extend_from_slice(extra);
+    // The reset receiver is evaluated first and the snapshot source second.
+    // Ordinary call lowering evaluates the function expression before its
+    // arguments, and a failed callback never reaches the reset.
+    Ok(Form {
+        kind: Kind::List(vec![
+            symbol("clojure.core/vreset!"),
+            target.clone(),
+            Form {
+                kind: Kind::List(call),
+                span,
+            },
+        ]),
+        span,
+    })
 }
 
 enum Template {

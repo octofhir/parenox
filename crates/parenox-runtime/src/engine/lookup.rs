@@ -20,18 +20,31 @@ pub(super) fn get<'a>(collection: &'a Value, key: &Value) -> Result<Option<&'a V
             .items()
             .iter()
             .find_map(|(entry, value)| (entry == key).then_some(value)),
-        Value::Vector(items) => index(key).and_then(|at| items.items().get(at)),
+        Value::Vector(items) | Value::MapEntry(items) => {
+            index(key).and_then(|at| items.items().get(at))
+        }
         Value::String(text) if string_contains(text, key) => {
             return Err("Parenox does not support Character results from string lookup".into());
+        }
+        Value::Set(_) => return Err("Parenox set lookup supports contains? only".into()),
+        Value::TransientMap(_) => {
+            return Err("Parenox transient lookup requires a direct get".into());
         }
         _ => None,
     })
 }
 
+pub(super) fn find<'a>(collection: &'a Value, key: &Value) -> Result<Option<&'a Value>, String> {
+    match collection {
+        Value::Map(_) | Value::Vector(_) | Value::MapEntry(_) | Value::Nil => get(collection, key),
+        _ => Err("Parenox find supports maps, vectors, map entries and nil".into()),
+    }
+}
+
 pub(super) fn get_in<'a>(mut value: &'a Value, path: &Value) -> Result<Option<&'a Value>, String> {
     let path = match path {
         Value::Nil => &[],
-        Value::Vector(path) | Value::List(path) => path.items(),
+        Value::Vector(path) | Value::List(path) | Value::MapEntry(path) => path.items(),
         _ => return Err("Parenox get-in supports nil, vector and list paths".into()),
     };
     for key in path {
@@ -45,10 +58,13 @@ pub(super) fn get_in<'a>(mut value: &'a Value, path: &Value) -> Result<Option<&'
 
 pub(super) fn contains(collection: &Value, key: &Value) -> Result<bool, String> {
     match collection {
-        Value::Map(_) | Value::Vector(_) | Value::Nil => get(collection, key).map(|v| v.is_some()),
+        Value::Map(_) | Value::Vector(_) | Value::MapEntry(_) | Value::Nil => {
+            get(collection, key).map(|v| v.is_some())
+        }
+        Value::Set(set) => set.contains(key),
         Value::String(text) if matches!(key, Value::Integer(_)) => Ok(string_contains(text, key)),
         _ => Err(
-            "contains? is only supported on maps, vectors, nil and strings with integer keys"
+            "contains? is only supported on maps, vectors, sets, nil and strings with integer keys"
                 .into(),
         ),
     }

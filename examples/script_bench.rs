@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const READY: &[u8] = b":ready\n";
+const MAX_BENCH_VECTOR_ITEMS: i64 = 100_000;
 
 #[derive(Parser)]
 struct Options {
@@ -60,9 +61,9 @@ fn launch(
     let mut command = Command::new(executable);
     command
         .current_dir(root)
-        .env_remove("BABASHKA_PRELOADS")
-        .env_remove("BABASHKA_CLASSPATH")
-        .env_remove("JAVA_HOME");
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", root.join("empty"));
     if parenox {
         command.args(["run", "--backend", "parenox"]);
         if let Some(timeout) = timeout_ms {
@@ -148,6 +149,8 @@ fn main() -> Result<()> {
     let total = loop_iterations * (loop_iterations - 1) / 2;
     let loop_total = i64::try_from(total)?;
     let closure_total = i64::try_from(total + 3 * loop_iterations)?;
+    let multi_arity_total = i64::try_from(3 * total + 14 * loop_iterations)?;
+    let if_let_total = i64::try_from(total + 2 * loop_iterations)?;
     let parenox = options.binary.canonicalize()?;
     let babashka = options.babashka.canonicalize()?;
     let version = Command::new(&babashka).arg("--version").output()?;
@@ -156,6 +159,7 @@ fn main() -> Result<()> {
     }
     let workspace = Workspace::new()?;
     let root = &workspace.0;
+    fs::create_dir(root.join("empty"))?;
     fs::write(
         root.join("hello.clj"),
         concat!(
@@ -169,11 +173,16 @@ fn main() -> Result<()> {
     }
     bindings.push_str("      ]\n  (prn [total (first *command-line-args*)]))\n");
     fs::write(root.join("bindings.clj"), bindings)?;
+    let integer_loop = format!(
+        "(loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total))"
+    );
     fs::write(
         root.join("loop.clj"),
-        format!(
-            "(prn :ready)\n(prn (loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total)))\n"
-        ),
+        format!("(prn :ready)\n(prn {integer_loop})\n"),
+    )?;
+    fs::write(
+        root.join("compiled-loop.clj"),
+        format!("(let [sum (fn [] {integer_loop})]\n  (prn :ready)\n  (prn (sum)))\n"),
     )?;
     fs::write(
         root.join("closures.clj"),
@@ -186,15 +195,90 @@ fn main() -> Result<()> {
                (prn (sum 0 0)))\n"
         ),
     )?;
+    fs::write(
+        root.join("multi-arity.clj"),
+        format!(
+            r#"(prn :ready)
+(let [offset 3
+      add (fn ([x] (+ x offset))
+            ([x y] (+ x y offset))
+            ([x y & xs] (+ x y (count xs) offset)))
+      sum (fn [i total]
+            (if (< i {loop_iterations})
+              (recur (inc i) (+ total (add i) (add i 2) (add i 2 :extra)))
+              total))]
+  (prn (sum 0 0)))
+"#
+        ),
+    )?;
+    fs::write(
+        root.join("if-let.clj"),
+        format!(
+            r#"(let [sum (fn [n total]
+            (if-let [[value & tail] (if (< 0 n) [n :item] nil)]
+              (recur (- value 1) (+ total value (count tail)))
+              total))]
+  (prn :ready)
+  (prn (sum {loop_iterations} 0)))
+"#
+        ),
+    )?;
+    fs::write(
+        root.join("transient-map.clj"),
+        format!(
+            r#"(let [sum (fn []
+            (loop [i 0 m (transient {{:sum 0}})]
+              (if (< i {loop_iterations})
+                (recur (inc i) (assoc! m :sum (+ (get m :sum) i)))
+                (get (persistent! m) :sum))))]
+  (prn :ready)
+  (prn (sum)))
+"#
+        ),
+    )?;
+    let vector_items = options.loop_iterations.min(MAX_BENCH_VECTOR_ITEMS);
+    let mut values = String::new();
+    for i in 0..vector_items {
+        write!(values, "{i} ")?;
+    }
+    fs::write(
+        root.join("reduce.clj"),
+        format!(
+            "(let [inputs [{values}]\n      sum (fn [xs] (reduce (fn [acc n] (+ acc n)) 0 xs))]\n  (prn :ready)\n  (prn (sum inputs)))\n"
+        ),
+    )?;
+    fs::write(
+        root.join("next-traversal.clj"),
+        format!(
+            r#"(let [inputs [{values}]
+      sum (fn [xs]
+            (loop [remaining (seq xs) total 0]
+              (if remaining
+                (recur (next remaining) (+ total (first remaining)))
+                total)))]
+  (prn :ready)
+  (prn (sum inputs)))
+"#
+        ),
+    )?;
+    let vector_checksum = format!("{}\n", vector_items * (vector_items - 1) / 2);
     let checksum = format!("[{} \"two words\"]\n", options.bindings);
     let loop_checksum = format!("{loop_total}\n");
     let closure_checksum = format!("{closure_total}\n");
+    let multi_arity_checksum = format!("{multi_arity_total}\n");
+    let if_let_checksum = format!("{if_let_total}\n");
     let mut results = Vec::new();
     for (script, expected) in [
         ("hello.clj", b"[42 \"two words\" 2]\n".as_slice()),
         ("bindings.clj", checksum.as_bytes()),
         ("loop.clj", loop_checksum.as_bytes()),
+        ("compiled-loop.clj", loop_checksum.as_bytes()),
         ("closures.clj", closure_checksum.as_bytes()),
+        ("multi-arity.clj", multi_arity_checksum.as_bytes()),
+        ("reduce.clj", vector_checksum.as_bytes()),
+        ("next-traversal.clj", vector_checksum.as_bytes()),
+        ("if-let.clj", if_let_checksum.as_bytes()),
+        ("transient-map.clj", loop_checksum.as_bytes()),
     ] {
         launch(
             &parenox,
@@ -241,6 +325,8 @@ fn main() -> Result<()> {
             "iterations": options.iterations,
             "bindings": options.bindings,
             "loop_iterations": options.loop_iterations,
+            "reduce_items": vector_items,
+            "traversal_items": vector_items,
             "scope": "Fresh processes with warm filesystem caches. Startup ends when the parent reads :ready; work ends when it reads the result line. Phases include any reading/compilation and pipe overhead within their boundaries. Each sample checks byte-identical stdout, empty stderr and exit 0.",
             "results": results,
     });

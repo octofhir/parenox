@@ -277,6 +277,72 @@ fn runs_the_last_main_alias_with_defaults_before_cli_arguments() {
 }
 
 #[test]
+fn dispatches_private_archived_main_after_combining_alias_and_cli_arguments() {
+    let project = Project::new("multi-arity alias main");
+    project.file(
+        "deps.edn",
+        r#"{:paths []
+            :deps {demo/app {:local/root "app.jar"}}
+            :aliases {:app {:main-opts ["-m" "demo.app" "from alias"]}}}"#,
+    );
+    project.jar(
+        "app.jar",
+        &[(
+            "demo/app.clj",
+            br#"(ns demo.app)
+(prn [:load *command-line-args*])
+(defn- -main
+  ([] (prn [:zero *file*]))
+  ([a b] (prn [:fixed a b *file*]))
+  ([a b c & more] (prn [:rest a b c more *file*])))"#,
+        )],
+        CompressionMethod::Stored,
+    );
+
+    for (args, expected) in [
+        (
+            &["--main", "demo.app"][..],
+            r#"[:load nil]
+[:zero "NO_SOURCE_PATH"]
+"#,
+        ),
+        (
+            &["--alias", "app", "--", ""][..],
+            r#"[:load ("from alias" "")]
+[:fixed "from alias" "" "NO_SOURCE_PATH"]
+"#,
+        ),
+        (
+            &["--alias", "app", "--", "", "--flag"][..],
+            r#"[:load ("from alias" "" "--flag")]
+[:rest "from alias" "" "--flag" nil "NO_SOURCE_PATH"]
+"#,
+        ),
+        (
+            &["--alias", "app", "--", "", "--flag", "λ"][..],
+            r#"[:load ("from alias" "" "--flag" "λ")]
+[:rest "from alias" "" "--flag" ("λ") "NO_SOURCE_PATH"]
+"#,
+        ),
+    ] {
+        let output = project.run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, expected.as_bytes(), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+
+    let wrong = project.run(&["--alias", "app"]);
+    assert_eq!(wrong.status.code(), Some(1), "{wrong:?}");
+    assert_eq!(wrong.stdout, b"[:load (\"from alias\")]\n");
+    let error = String::from_utf8_lossy(&wrong.stderr);
+    assert!(error.contains("app.jar!/demo/app.clj"), "{error}");
+    assert!(
+        error.contains("Wrong number of args (1) passed to: -main"),
+        "{error}"
+    );
+}
+
+#[test]
 fn rejects_unsupported_alias_entry_points_before_resolving_dependencies() {
     let project = Project::new("alias entry selection");
     project.file(
@@ -998,8 +1064,8 @@ fn function_boundaries_fail_explicitly() {
             "",
         ),
         (
-            "(fn [x & xs] (recur x xs))",
-            "does not support recur in variadic functions",
+            "(fn [x & xs] (recur x))",
+            "Mismatched argument count to recur, expected: 2 args, got: 1",
             "",
         ),
         (
@@ -1008,11 +1074,20 @@ fn function_boundaries_fail_explicitly() {
             "",
         ),
         (
+            "(defn select ([x & more] x) ([x y] y))",
+            "Can't have fixed arity function with more params than variadic function",
+            "",
+        ),
+        (
             "(fn [x] {:pre [(number? x)]} x)",
             "does not support function pre/post",
             "",
         ),
-        ("(fn [[x]] x)", "requires simple symbol parameters", ""),
+        (
+            "(fn* [[x :as xs]] x)",
+            "requires simple symbol parameters",
+            "",
+        ),
         (
             "(fn [] (java.time.LocalDate/now))",
             "Unsupported function or macro: java.time.LocalDate/now",
