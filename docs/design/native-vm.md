@@ -316,6 +316,27 @@ represented by this runtime.
 updates, `empty` and `into` preserve it, and `with-meta` with `nil`
 clears it. Metadata does not change equality or ordinary printing.
 
+## Persistent sets
+
+`#{...}` creates a set distinct from a list or vector. The shared
+reader rejects repeated literal forms, including inside a quote.
+If different expressions produce equal values, the runtime rejects the
+set after evaluating all of its elements. Native evaluation visits set
+expressions in source order; the JVM can visit them in hash order.
+
+`(conj s x ...)` adds values to a new set without changing `s`. Adding
+an equal value keeps the existing member. `(contains? s x)` returns a
+boolean: `nil` and `false` can both be present. Set equality ignores
+insertion order and uses the same value comparison as membership. For
+example, an equal vector and list are one member, not two. The native
+printer uses the stored order; it is not the JVM's hash iteration order.
+
+Sets hold at most 256 portable scalar or strict collection values,
+including nested sets. Lazy sequences and opaque objects such as
+closures and mutable handles cannot be members. Lookup is limited to
+`contains?`; set invocation, metadata and sequence traversal are not
+supported in this slice.
+
 ## Persistent queues
 
 `clojure.lang.PersistentQueue/EMPTY` is a truthy empty queue. `conj`
@@ -360,7 +381,7 @@ supported.
 
 ## Volatile cells
 
-`(volatile! value)` allocates a cell. `deref` and `` read it
+`(volatile! value)` allocates a cell. `deref` and `@cell` read it
 without forcing the value. `(vreset! cell value)` replaces and returns
 the value, including `nil` or `false`. Aliases share updates and compare
 by cell identity. These three functions can be passed as values.

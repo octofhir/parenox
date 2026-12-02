@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:370:28: Unsupported form in the Parenox evaluator"
+            "medley-1.9.0.jar!/medley/core.cljc:383:24: Parenox requires simple symbol parameters"
         ),
         "{error}"
     );

@@ -138,10 +138,10 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 ```
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
-Native Parenox resolves the same Maven coordinate and compiles past
-`interleave-all` and resolves `volatile!`. It stops on the `#{}` set
-literal in `distinct-by` with
-`medley/core.cljc:370:28: Unsupported form in the Parenox evaluator`
+Native Parenox resolves the same Maven coordinate and compiles the
+set literal in `distinct-by`. It stops at the function parameter
+pattern `[[x :as xs] seen]` with
+`medley/core.cljc:383:24: Parenox requires simple symbol parameters`
 and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 

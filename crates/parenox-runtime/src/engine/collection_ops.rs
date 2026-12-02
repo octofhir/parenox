@@ -107,6 +107,9 @@ pub(super) fn conj(target: &Value, items: &[Value]) -> Result<Value, String> {
     if items.is_empty() {
         return Ok(target.clone());
     }
+    if let Value::Set(set) = target {
+        return set.conj(items);
+    }
     collect(target, items, &[], "conj")
 }
 

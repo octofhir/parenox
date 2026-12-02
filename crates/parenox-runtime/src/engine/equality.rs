@@ -1,12 +1,68 @@
 //! Value equality for the subset supported by the built-in evaluator.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ptr;
 
-use super::Value;
+use super::{Value, sets::Set};
 
 type Compared = HashSet<(*const (), *const ())>;
 
-pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, String> {
+// Unordered membership is speculative: a candidate mismatch must not be
+// treated as a previously successful comparison. Memoize complete results
+// across nested set comparisons of the same immutable backing arrays.
+#[derive(Default)]
+struct SetPairs(Option<HashMap<(*const Value, *const Value), bool>>);
+
+impl SetPairs {
+    fn compare(&mut self, left: &Set, right: &Set) -> Result<bool, String> {
+        let (left, right) = (left.items(), right.items());
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        if ptr::eq(left, right) || left.is_empty() {
+            return Ok(true);
+        }
+        let key = (left.as_ptr(), right.as_ptr());
+        if let Some(result) = self.0.as_ref().and_then(|pairs| pairs.get(&key)) {
+            return Ok(*result);
+        }
+        let mut matched = true;
+        for item in left {
+            if !self.contains(right, item)? {
+                matched = false;
+                break;
+            }
+        }
+        self.0.get_or_insert_with(HashMap::new).insert(key, matched);
+        Ok(matched)
+    }
+
+    fn contains(&mut self, items: &[Value], candidate: &Value) -> Result<bool, String> {
+        for item in items {
+            if equivalent_with_sets(item, candidate, self)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub(super) fn equivalent_sets(left: &Set, right: &Set) -> Result<bool, String> {
+    SetPairs::default().compare(left, right)
+}
+
+pub(super) fn contains(items: &[Value], candidate: &Value) -> Result<bool, String> {
+    SetPairs::default().contains(items, candidate)
+}
+
+pub(super) fn equivalent(left: &Value, right: &Value) -> Result<bool, String> {
+    equivalent_with_sets(left, right, &mut SetPairs::default())
+}
+
+fn equivalent_with_sets(
+    mut left: &Value,
+    mut right: &Value,
+    sets: &mut SetPairs,
+) -> Result<bool, String> {
     let mut pending = Vec::new();
     let mut compared = HashSet::new();
     loop {
@@ -44,6 +100,11 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, St
                     }
                 }
             }
+            (Value::Set(left), Value::Set(right)) => {
+                if !sets.compare(left, right)? {
+                    return Ok(false);
+                }
+            }
             _ if left != right => return Ok(false),
             _ => {}
         }
@@ -54,7 +115,7 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, St
     }
 }
 
-fn sequential(value: &Value) -> Option<&[Value]> {
+pub(super) fn sequential(value: &Value) -> Option<&[Value]> {
     match value {
         Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => Some(items.items()),
         Value::Queue(queue) => Some(queue.items()),

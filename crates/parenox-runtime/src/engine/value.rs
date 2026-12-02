@@ -11,6 +11,7 @@ use super::{
     java::Class,
     lazy::{LazyMapId, LazySeqId},
     queue::Queue,
+    sets::Set,
     transients::TransientId,
     vm::Closure,
     volatiles::VolatileId,
@@ -35,6 +36,7 @@ pub(super) enum Value {
     MapEntry(Collection<Value>),
     List(Collection<Value>),
     Map(Map),
+    Set(Set),
     Queue(Arc<Queue>),
     TransientMap(TransientId),
     Volatile(VolatileId),
@@ -305,6 +307,7 @@ impl Value {
                 collection.depth as usize
             }
             Self::Map(collection) => collection.depth as usize,
+            Self::Set(set) => set.depth(),
             Self::Queue(queue) => queue.depth(),
             Self::Closure(closure) => closure.depth,
             Self::Reduced(reduced) => reduced.depth,
@@ -344,6 +347,12 @@ impl Value {
                 }
                 Self::Vector(items) | Self::List(items) | Self::MapEntry(items) => {
                     let items = items.items();
+                    if !items.is_empty() && seen.insert(items.as_ptr().cast::<()>()) {
+                        pending.extend(items);
+                    }
+                }
+                Self::Set(set) => {
+                    let items = set.items();
                     if !items.is_empty() && seen.insert(items.as_ptr().cast::<()>()) {
                         pending.extend(items);
                     }
@@ -410,6 +419,7 @@ impl fmt::Display for PrintedValue<'_> {
                 write_sequence(f, "[", "]", values.items(), self.readable)
             }
             Value::List(values) => write_sequence(f, "(", ")", values.items(), self.readable),
+            Value::Set(values) => write_sequence(f, "#{", "}", values.items(), self.readable),
             Value::Map(entries) => {
                 f.write_str("{")?;
                 for (index, (key, value)) in entries.items().iter().enumerate() {

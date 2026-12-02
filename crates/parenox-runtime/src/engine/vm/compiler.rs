@@ -400,6 +400,10 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 self.expressions(items)?;
                 Op::Vector(items.len())
             }
+            Kind::Set(items) => {
+                self.expressions(items)?;
+                Op::Set(items.len())
+            }
             Kind::Map(entries) => {
                 let pairs = map_pairs(entries).map_err(|error| eval.error(form.span, error))?;
                 for [key, value] in pairs {

@@ -14,6 +14,7 @@ mod lookup;
 mod macros;
 mod queue;
 mod recur;
+mod sets;
 mod threading;
 mod transients;
 mod update;
@@ -517,6 +518,10 @@ impl Evaluation<'_, '_, '_> {
                 self.collection(form.span, Value::vector(items))
             }
             Kind::Map(entries) => self.map(form.span, entries),
+            Kind::Set(items) => {
+                let items = self.values(items)?;
+                sets::Set::literal(items).map_err(|error| self.error(form.span, error))
+            }
             _ => self.scalar(form),
         }?;
         Ok(Outcome::Value(value))
@@ -584,6 +589,13 @@ impl Evaluation<'_, '_, '_> {
                     Value::vector(values)
                 };
                 self.collection(form.span, collection)
+            }
+            Kind::Set(items) => {
+                let values = items
+                    .iter()
+                    .map(|item| self.quoted(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                sets::Set::literal(values).map_err(|error| self.error(form.span, error))
             }
             Kind::Map(entries) => {
                 let mut result = Vec::new();

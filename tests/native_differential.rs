@@ -1949,3 +1949,104 @@ fn interpreted_let_reports_bad_volatile_swap_when_evaluation_reaches_it() {
         "{error}"
     );
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn persistent_sets_match_pinned_jvm_membership_and_equality() {
+    let project = Project::pinned("sets");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-sets.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":add-left\n:add-right\n",
+            "[:original true true false true]\n",
+            "[:changed true true true false false]\n",
+            "[:quoted true true true true false]\n",
+            "[:structural true true true true true true false]\n",
+            "[:compiled [true true false true] true]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn duplicate_set_forms_fail_during_reading_like_pinned_jvm() {
+    let project = Project::pinned("sets-reader-errors");
+    for form in [
+        "#{1 1}",
+        "#{nil nil}",
+        "#{false false}",
+        "#{(1 2) [1 2]}",
+        "#{{:a 1 :b 2} {:b 2 :a 1}}",
+        "#{'name (quote name)}",
+        "'#{1 1}",
+        "#{(do (prn :unreached) 1) (do (prn :unreached) 1)}",
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, b":before\n", "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_error = String::from_utf8_lossy(&jvm.stderr);
+        let own_error = String::from_utf8_lossy(&own.stderr);
+        assert!(
+            jvm_error.contains("Syntax error reading source")
+                && jvm_error.contains("Duplicate key"),
+            "{form}: {jvm_error}"
+        );
+        assert!(
+            own_error.contains("Duplicate element in set literal"),
+            "{form}: {own_error}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn duplicate_set_values_fail_only_after_all_element_effects() {
+    let project = Project::pinned("sets-runtime-errors");
+    for (form, jvm_effects, native_effects) in [
+        (
+            "#{(do (prn :z) 1) (do (prn :a) 1) (do (prn :m) 1)}",
+            ":before\n:m\n:z\n:a\n",
+            ":before\n:z\n:a\n:m\n",
+        ),
+        (
+            "((fn [] #{(do (prn :a) [1 2]) (do (prn :b) '(1 2))}))",
+            ":before\n:b\n:a\n",
+            ":before\n:a\n:b\n",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        // The JVM compiles element forms in read-time hash-set order.
+        // Parenox preserves source order, but both evaluate every element
+        // before reporting a duplicate.
+        assert_eq!(jvm.stdout, jvm_effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, native_effects.as_bytes(), "{form}: {own:?}");
+        let jvm_error = String::from_utf8_lossy(&jvm.stderr);
+        let own_error = String::from_utf8_lossy(&own.stderr);
+        assert!(
+            jvm_error.contains("IllegalArgumentException") && jvm_error.contains("Duplicate key:"),
+            "{form}: {jvm_error}"
+        );
+        assert!(own_error.contains("Duplicate key:"), "{form}: {own_error}");
+    }
+}

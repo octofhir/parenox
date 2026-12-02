@@ -190,7 +190,7 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                 body(args, None, scope)?;
             }
         }
-        Kind::Vector(items) | Kind::Map(items) => {
+        Kind::Vector(items) | Kind::Map(items) | Kind::Set(items) => {
             for item in items {
                 form(item, None, scope)?;
             }

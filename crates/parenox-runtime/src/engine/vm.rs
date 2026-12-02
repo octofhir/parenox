@@ -16,7 +16,7 @@ use parenox_frontend::reader::{MAX_NESTING_DEPTH, Span};
 
 use super::{
     Builtin, Deadline, Engine, Evaluation, Phase, RunError, ScriptBindings, Value, bindings::Shape,
-    check_map_key, concat::Concat, finish_map,
+    check_map_key, concat::Concat, finish_map, sets::Set,
 };
 
 pub(super) use compiler::{bind_letfn, compile};
@@ -179,6 +179,7 @@ enum Op {
         target: usize,
     },
     Vector(usize),
+    Set(usize),
     CheckMapKey,
     Map(usize),
     Closure(Prototype),
@@ -688,6 +689,10 @@ fn run_instructions<const TIMED: bool>(
             Op::Vector(count) => {
                 let items = take(&mut stack, *count);
                 stack.push(Value::vector(items).ok_or_else(|| error(nesting_limit()))?);
+            }
+            Op::Set(count) => {
+                let items = take(&mut stack, *count);
+                stack.push(Set::literal(items).map_err(error)?);
             }
             Op::CheckMapKey => check_map_key(&stack[stack.len() - 2]).map_err(error)?,
             Op::Map(count) => {
