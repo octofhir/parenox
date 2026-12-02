@@ -642,19 +642,43 @@ fn enter_indents_an_unclosed_form_in_the_clojure_lsp_pilot() {
 #[test]
 #[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
 fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
+    check_enter_inside_unclosed_prefix_in_pilot("parser.clj", "  `(do", 11, "    ");
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_an_unclosed_namespaced_map_in_the_clojure_lsp_pilot() {
+    check_enter_inside_unclosed_prefix_in_pilot(
+        "feature/completion_lib.clj",
+        "        #:dep{:type :version",
+        33,
+        "              ",
+    );
+}
+
+fn check_enter_inside_unclosed_prefix_in_pilot(
+    relative: &str,
+    opening_line: &str,
+    split_column: usize,
+    indent: &str,
+) {
     let project = std::env::var_os("PARENOX_LSP_PILOT")
         .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
-    let path = project.join("lib/src/clojure_lsp/parser.clj");
+    let path = project.join("lib/src/clojure_lsp").join(relative);
     let original = fs::read_to_string(&path).unwrap();
-    let fixture = Fixture::new("Enter inside an unfinished macro template");
-    let buffer = fixture.0.join("src/parser.clj");
+    let filename = path.file_name().unwrap();
+    let fixture = Fixture::new(filename.to_str().unwrap());
+    let buffer = fixture.0.join("src").join(filename);
     fs::write(&buffer, &original).unwrap();
     let file = uri(&buffer);
 
-    // Simulate typing zspy up to the start of its syntax quote. The comment
-    // puts a supplementary character immediately before the Enter position.
-    let start = original.find("  `(do\n").unwrap();
-    let prefix = format!("{}  `(do ; 🧪", original[..start].replace('\n', "\r\n"));
+    // Simulate typing up to the start of the form. The comment puts an
+    // astral character immediately before the Enter position.
+    let start = original.find(&format!("\n{opening_line}\n")).unwrap() + 1;
+    let prefix = format!(
+        "{} ; 🧪",
+        original[..start + opening_line.len()].replace('\n', "\r\n")
+    );
     let before = format!("{prefix}\t");
     let line = before.lines().count() - 1;
     let messages = transcript(&[
@@ -662,11 +686,11 @@ fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
         json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
             "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":before}
         }}),
-        on_type(2, &file, line, 10, "\n"), // Between the emoji's UTF-16 surrogates.
+        on_type(2, &file, line, split_column - 1, "\n"), // Between the emoji's UTF-16 surrogates.
         json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
             "textDocument":{"uri":file,"version":2},
             "contentChanges":[{"range":{
-                "start":{"line":line,"character":11},"end":{"line":line,"character":11}
+                "start":{"line":line,"character":split_column},"end":{"line":line,"character":split_column}
             },"text":"\r\n"}]
         }}),
         on_type(3, &file, line + 1, 1, "\n"),
@@ -680,7 +704,7 @@ fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
         edits,
         &json!([{"range":{
         "start":{"line":line + 1,"character":0},"end":{"line":line + 1,"character":1}
-    },"newText":"    "}])
+        },"newText":indent}])
     );
     let mut after = format!("{prefix}\r\n\t");
     let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
@@ -688,7 +712,7 @@ fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
         Lines::new(&after).byte_range(range).unwrap(),
         edits[0]["newText"].as_str().unwrap(),
     );
-    assert_eq!(after, format!("{prefix}\r\n    "));
+    assert_eq!(after, format!("{prefix}\r\n{indent}"));
     assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }

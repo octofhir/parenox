@@ -15,3 +15,18 @@
 
 (defn nullable-java-result []
   (string/starts-with? "abc" (System/getProperty "parenox.missing-property")))
+
+(defn nullable-replacement-argument [namespace]
+  (-> (string/replace namespace #"-" "_")
+      (string/replace #"\." (Matcher/quoteReplacement (System/getProperty "file.separator")))))
+
+(defn tagged-method-value-rejects-nil []
+  (let [quote-replacement ^[String] Matcher/quoteReplacement]
+    (quote-replacement nil)))
+
+(defn guarded-replacement-argument []
+  (when-some [separator (System/getProperty "file.separator")]
+    (Matcher/quoteReplacement separator)))
+
+(defn other-static-string-argument-can-be-nil []
+  (Boolean/parseBoolean nil))

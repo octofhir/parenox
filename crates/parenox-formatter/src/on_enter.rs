@@ -99,7 +99,7 @@ fn only_missing_closers(syntax: &SyntaxNode, errors: &[reader::ReadError], eof: 
                 let Some(node) = element.as_node() else {
                     return false;
                 };
-                if unclosed_quote(node, eof).is_some() {
+                if unclosed_prefix(node, eof).is_some() {
                     continue;
                 }
                 let Some(expected) = node
@@ -123,25 +123,48 @@ fn only_missing_closers(syntax: &SyntaxNode, errors: &[reader::ReadError], eof: 
     origin
 }
 
-// An unfinished quote is captured as Error, but the prefix token still
-// identifies its layout context. Accept only quotes with an operand whose
-// recovery also reaches EOF; only_missing_closers checks that operand.
-fn unclosed_quote(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxNode)> {
+// An unfinished reader prefix is captured as Error. Recognize shapes whose
+// operand also reaches EOF; only_missing_closers checks that operand.
+fn unclosed_prefix(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxNode)> {
     use SyntaxKind::*;
 
     if node.kind() != Error || usize::from(node.text_range().end()) != eof {
         return None;
     }
-    let kind = match node.first_child_or_token()?.kind() {
+    let mut elements = node.children_with_tokens();
+    let marker = elements.next()?.into_token()?;
+    let kind = match marker.kind() {
         QuoteMark => Quote,
         SyntaxQuoteMark => SyntaxQuote,
         UnquoteMark => Unquote,
         UnquoteSplicingMark => UnquoteSplicing,
+        NamespacedMapMark => NamespacedMap,
         _ => return None,
     };
     let operand = node.last_child_or_token()?.into_node()?;
-    (operand.kind() == Error && usize::from(operand.text_range().end()) == eof)
-        .then_some((kind, operand))
+    if operand.kind() != Error || usize::from(operand.text_range().end()) != eof {
+        return None;
+    }
+    if kind == NamespacedMap {
+        // Distinguish the braces of a simple namespaced map from an
+        // unfinished form in place of its namespace.
+        let before_map = operand.text_range().start();
+        let mut namespace = elements
+            .take_while(|element| element.text_range().start() < before_map)
+            .filter(|element| !element.kind().is_trivia());
+        let simple_namespace = match namespace.next() {
+            None => marker.text() == "#::",
+            // An auto-resolved alias may already be invalid before the map
+            // starts. The formatter's preserving read does not resolve it.
+            Some(name) => {
+                marker.text() == "#:" && name.kind() == Symbol && namespace.next().is_none()
+            }
+        };
+        if !simple_namespace || operand.first_child_or_token()?.kind() != OpenBrace {
+            return None;
+        }
+    }
+    Some((kind, operand))
 }
 
 struct Location<'a> {
@@ -166,7 +189,7 @@ impl Location<'_> {
         let context = context.in_prefix(node.kind());
         let opener = node.first_child_or_token().map(|e| e.kind());
         if node.kind() != Root && opener.and_then(matching_close).is_none() {
-            if let Some((kind, operand)) = unclosed_quote(node, self.source.len())
+            if let Some((kind, operand)) = unclosed_prefix(node, self.source.len())
                 && usize::from(operand.text_range().start()) < self.start
             {
                 return self.inside(&operand, context.in_prefix(kind));

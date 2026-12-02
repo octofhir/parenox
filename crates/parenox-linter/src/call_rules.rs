@@ -10,7 +10,7 @@ use parenox_frontend::reader::{Form, Kind, Span};
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Config, Finding, Level, case_expressions, function_bodies, strip_first};
-use macro_imports::MacroImports;
+use macro_imports::CallImports;
 use test_imports::{TestForm, TestImports};
 
 const CORE: &str = "clojure.core/";
@@ -42,11 +42,13 @@ pub(super) fn check(
     // Refers are written in the ns form, so only body bindings can shadow
     // an otherwise unambiguous test import here.
     let tests = TestImports::from_clauses(clauses, names.bare_is_visible, &names.possibly_bound);
-    let macros = if !config.macro_bodies.is_empty() && !names.mutates_namespaces {
-        MacroImports::from_clauses(&forms[0], clauses, &names.possibly_bound, config)
+    let imports = if (!config.macro_bodies.is_empty() || config.has_function_calls())
+        && !names.mutates_namespaces
+    {
+        CallImports::from_clauses(&forms[0], clauses, &names.possibly_bound, config)
             .unwrap_or_default()
     } else {
-        MacroImports::default()
+        CallImports::default()
     };
     if !names.collect(&forms[0]) {
         return;
@@ -55,7 +57,7 @@ pub(super) fn check(
     Walk {
         names,
         tests,
-        macros,
+        imports,
         config,
         single_key_in,
         reduce_without_init,
@@ -178,7 +180,7 @@ impl<'a> WrittenNames<'a> {
 struct Walk<'a, 'report> {
     names: WrittenNames<'a>,
     tests: TestImports<'a>,
-    macros: MacroImports<'a>,
+    imports: CallImports<'a>,
     config: &'report Config,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
@@ -254,6 +256,15 @@ impl Walk<'_, '_> {
                 return;
             }
             (Some("let" | "loop"), _) => return self.visit_bindings(args),
+            (Some("with-redefs"), [bindings, body @ ..]) => {
+                if self.imports.functions_in_scope
+                    && let Some(bindings) = bindings.vector()
+                    && self.imports.external_redefs(bindings, self.config)
+                {
+                    self.visit_all(body);
+                }
+                return;
+            }
             (Some("when-let"), [bindings, body @ ..]) => {
                 if let Some([binding, init]) = bindings.vector()
                     && (binding
@@ -279,7 +290,7 @@ impl Walk<'_, '_> {
             | (Some("and" | "or"), _) => {}
             _ => {
                 if let Some(body) = self
-                    .macros
+                    .imports
                     .body_after(spelling, self.config)
                     .and_then(|offset| args.get(offset..))
                 {
@@ -301,13 +312,18 @@ impl Walk<'_, '_> {
                 // is dispatches on the assertion head. Do not treat other
                 // forms or custom assertions as ordinary expression lists.
                 if let Kind::List(items) = &assertion.without_metadata().kind
-                    && let [predicate, value] = items.as_slice()
-                    && predicate
-                        .symbol()
-                        .and_then(|name| self.names.core_name(name))
-                        == Some("nil?")
+                    && let Some((head, operands)) = items.split_first()
                 {
-                    self.visit(value);
+                    match (
+                        head.symbol().and_then(|name| self.names.core_name(name)),
+                        operands,
+                    ) {
+                        (Some("nil?"), [value]) => self.visit(value),
+                        (Some("="), [_, _]) if self.imports.functions_in_scope => {
+                            self.visit_all(operands);
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}

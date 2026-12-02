@@ -1,4 +1,4 @@
-//! Resolve only explicit macro body models and their static JVM qualifiers.
+//! Resolve explicit call models and statically imported JVM qualifiers.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,13 +7,14 @@ use parenox_frontend::reader::{Form, Kind};
 use crate::{Config, strip_first};
 
 #[derive(Default)]
-pub(super) struct MacroImports<'a> {
+pub(super) struct CallImports<'a> {
     loaded: BTreeSet<&'a str>,
     aliases: BTreeMap<&'a str, Option<(&'a str, bool)>>,
     rebound: BTreeSet<(&'a str, &'a str)>,
+    pub(super) functions_in_scope: bool,
 }
 
-impl<'a> MacroImports<'a> {
+impl<'a> CallImports<'a> {
     pub(super) fn from_clauses(
         declaration: &'a Form,
         clauses: &'a [Form],
@@ -35,6 +36,7 @@ impl<'a> MacroImports<'a> {
             return None;
         }
         let mut imports = Self::default();
+        let track_external = config.has_function_calls();
         // single_namespace already validates the shapes of the clauses and options.
         for clause in clauses {
             let Kind::List(items) = &clause.without_metadata().kind else {
@@ -48,7 +50,7 @@ impl<'a> MacroImports<'a> {
             }
             for spec in specs {
                 if let Some(library) = spec.symbol() {
-                    if config.macro_bodies.contains_key(library) {
+                    if track_external || config.has_call_model_in(library) {
                         imports.loaded.insert(library);
                     }
                     continue;
@@ -70,8 +72,8 @@ impl<'a> MacroImports<'a> {
                         _ => return None,
                     }
                 }
-                let modeled = config.macro_bodies.contains_key(library);
-                if alias.is_none_or(|(_, loads)| loads) && modeled {
+                let track = track_external || config.has_call_model_in(library);
+                if alias.is_none_or(|(_, loads)| loads) && track {
                     imports.loaded.insert(library);
                 }
                 if let Some((name, loads)) = alias {
@@ -80,7 +82,7 @@ impl<'a> MacroImports<'a> {
                         .aliases
                         .entry(name)
                         .and_modify(|previous| *previous = None)
-                        .or_insert(modeled.then_some((library, loads)));
+                        .or_insert(track.then_some((library, loads)));
                 }
             }
         }
@@ -89,15 +91,22 @@ impl<'a> MacroImports<'a> {
                 .iter()
                 .filter_map(|symbol| symbol.split_once('/'))
             {
-                if let Some(namespace) = imports.namespace(prefix, false) {
+                if let Some(namespace) = imports.namespace(prefix, false)
+                    && config.has_call_model_in(namespace)
+                {
                     imports.rebound.insert((namespace, name));
                 }
                 // A reference to the canonical spelling also makes alias calls opaque.
-                if imports.loaded.contains(prefix) {
+                if imports.loaded.contains(prefix) && config.has_call_model_in(prefix) {
                     imports.rebound.insert((prefix, name));
                 }
             }
         }
+        imports.functions_in_scope = track_external
+            && imports
+                .loaded
+                .iter()
+                .any(|name| config.has_function_calls_in(name));
         Some(imports)
     }
 
@@ -121,6 +130,25 @@ impl<'a> MacroImports<'a> {
         if self.rebound.contains(&(namespace, name)) {
             return None;
         }
-        config.macro_bodies.get(namespace)?.get(name).copied()
+        config.call_body_start(namespace, name)
+    }
+
+    pub(super) fn external_redefs(&self, bindings: &[Form], config: &Config) -> bool {
+        let (pairs, []) = bindings.as_chunks::<2>() else {
+            return false;
+        };
+        let mut seen = BTreeSet::new();
+        pairs.iter().all(|[target, _]| {
+            let Some((prefix, name)) = target.symbol().and_then(|symbol| symbol.split_once('/'))
+            else {
+                return false;
+            };
+            let Some(namespace) = self.namespace(prefix, true) else {
+                return false;
+            };
+            !matches!(namespace, "clojure.core" | "clojure.test")
+                && config.call_body_start(namespace, name).is_none()
+                && seen.insert((namespace, name))
+        })
     }
 }

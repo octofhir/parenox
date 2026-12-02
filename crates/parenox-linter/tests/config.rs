@@ -171,6 +171,48 @@ fn rejects_malformed_namespace_rule_overrides() {
 }
 
 #[test]
+fn rejects_malformed_or_conflicting_function_models() {
+    for (source, message) in [
+        (
+            "{:function-calls [fixture/ordinary]}",
+            "Expected a set of qualified function symbols",
+        ),
+        (
+            "{:function-calls #{ordinary}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{:fixture/ordinary}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{\"fixture/ordinary\"}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{clojure.core/find}}",
+            "Cannot configure a built-in function namespace",
+        ),
+        (
+            "{:function-calls #{fixture/ordinary} :function-calls #{}}",
+            "Duplicate",
+        ),
+        (
+            "{:function-calls #{fixture/f} :macro-body-after {fixture/f 0}}",
+            "both a function and a macro",
+        ),
+        (
+            "{:macro-body-after {fixture/f 0} :function-calls #{fixture/f}}",
+            "both a function and a macro",
+        ),
+    ] {
+        let error = Config::from_edn(source).expect_err(source);
+        assert!(error.message.contains(message), "{source}: {error:?}");
+        assert!(error.span.start.line > 0);
+    }
+}
+
+#[test]
 fn constant_if_rule_only_lints_boolean_or_nil_tests_when_enabled() {
     let source =
         "'(if true 0 1)\n(if nil 1)\n(if false 0 1)\n(if true 0 1)\n(if local 0 1)\n(if 0 0 1)";

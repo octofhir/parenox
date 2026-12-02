@@ -348,6 +348,24 @@ are not modeled. Only the JVM dialect
 uses the contract. Built-in `clojure.core` and `clojure.test` forms are not
 configurable. Parenox does not load or expand the macro.
 
+List known ordinary functions in the same file when rules should inspect
+their arguments:
+
+```edn
+{:rules {:single-key-in :warning}
+ :function-calls #{example.tools/inspect example.tools/compare}}
+```
+
+These symbols use the same static import and rebinding checks as macro
+models. Declare only functions whose arguments are ordinary expressions.
+In a file that imports a declared function's namespace, the lint walk
+also recognizes the body of stock JVM `with-redefs` with statically
+resolved external targets, and both operands of unshadowed binary `=`
+in stock `clojure.test/is`. These additional positions apply across that
+file once it imports a declared namespace. They assume stock assertion
+dispatch and skip a visible `assert-expr` extension or a redefinition of
+a stock form or a declared function. No project code runs.
+
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
 Warnings still appear in plain text, JSON and SARIF, for both files and

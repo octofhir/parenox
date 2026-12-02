@@ -1230,7 +1230,7 @@ fn tagged_jvm_values_work_as_callbacks_and_local_functions() {
 }
 
 #[test]
-fn matcher_quote_replacement_returns_a_non_nil_string() {
+fn matcher_quote_replacement_requires_and_returns_a_non_nil_string() {
     let classes = Classpath::new("jvm-matcher-quote-replacement");
     let descriptor = "(Ljava/lang/String;)Ljava/lang/String;";
     classes.write(
@@ -1244,6 +1244,12 @@ fn matcher_quote_replacement_returns_a_non_nil_string() {
         Some("java/lang/Object"),
         &[],
         &[(0x0009, "getProperty", descriptor)],
+    );
+    classes.write(
+        "java/lang/Boolean",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "parseBoolean", "(Ljava/lang/String;)Z")],
     );
 
     let source = include_str!("fixtures/jvm-matcher-quote-replacement.clj");
@@ -1263,13 +1269,17 @@ fn matcher_quote_replacement_returns_a_non_nil_string() {
         .collect();
     assert_eq!(
         errors,
-        [(
-            "PNX2322",
-            r#"(System/getProperty "parenox.missing-property")"#
-        )],
+        [
+            (
+                "PNX2322",
+                r#"(System/getProperty "parenox.missing-property")"#
+            ),
+            ("PNX2322", r#"(System/getProperty "file.separator")"#),
+            ("PNX2322", "nil"),
+        ],
         "{report:#?}"
     );
-    assert_eq!(report.stats.checked_functions, 3);
+    assert_eq!(report.stats.checked_functions, 7);
 }
 
 #[test]

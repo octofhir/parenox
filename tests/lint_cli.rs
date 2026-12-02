@@ -407,6 +407,40 @@ fn clj_kondo_pilot_reduce_without_init_matches_known_expression_positions() {
     assert_eq!(kondo_pilot_findings(&theirs), reference);
 }
 
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
+fn clj_kondo_pilot_single_key_in_matches_with_function_contracts() {
+    let ([unmodeled, modeled], theirs) = pilot_lint_reports(
+        "single key lint pilot",
+        [
+            "{:rules {:empty-do :off :identical-if-literals :off :single-key-in :warning}}",
+            "{:rules {:empty-do :off :identical-if-literals :off :single-key-in :warning}
+              :function-calls #{clojure-lsp.clj-depend/analyze-uri!
+                                clojure-lsp.clj-depend/analyze-paths!}}",
+        ],
+        "{:output {:format :json}
+          :linters ^:replace {:single-key-in {:level :warning}}}",
+    );
+    let finding =
+        |path, line, start, end| (path, "single-key-in", "warning", line, start, line, end);
+    let matching = [
+        finding("lib/src/clojure_lsp/internal_api.clj", 32, 43, 62),
+        finding(
+            "lib/test/clojure_lsp/feature/completion_test.clj",
+            920,
+            99,
+            111,
+        ),
+    ];
+    assert_eq!(parenox_pilot_findings(&unmodeled), matching);
+    let mut reference = matching.to_vec();
+    let tests = "lib/test/clojure_lsp/clj_depend_test.clj";
+    reference.extend([finding(tests, 111, 114, 126), finding(tests, 160, 114, 126)]);
+    reference.sort_unstable();
+    assert_eq!(parenox_pilot_findings(&modeled), reference);
+    assert_eq!(kondo_pilot_findings(&theirs), reference);
+}
+
 fn pilot_lint_reports<const N: usize>(
     name: &str,
     configs: [&str; N],

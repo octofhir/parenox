@@ -12,7 +12,12 @@ The same smoke compares the opt-in `reduce-without-init` rule separately.
 Parenox matches four findings without a macro model and all five with
 `:macro-body-after {clojure-lsp.shared/logging-task 1}`. The fifth match
 is `classpath.clj:52:10–22`. The linter does not execute the pilot or
-load the macro. The timings below still cover only the two rules above.
+load the macro. For `single-key-in`, the smoke also checks two exact
+matches without function contracts and four with explicit contracts for
+`clojure-lsp.clj-depend/analyze-uri!` and
+`clojure-lsp.clj-depend/analyze-paths!`. The added matches are at
+`clj_depend_test.clj:111:114–126` and `160:114–126`. The timings below
+still cover only the two rules at the start of this section.
 
 On macOS arm64, native release Parenox `2f44f04` took 40.32 ms p50 and
 42.71 ms p95; native clj-kondo `2026.10.26` took 939.74 and 978.06 ms.

@@ -75,6 +75,17 @@ an explicit `:require` in a plain `ns` can match the symbol. Namespace
 metadata and attribute maps can run code, so such headers do not enable
 models. This is not a clj-kondo configuration or a hook.
 
+`:function-calls` declares a set of fully qualified ordinary functions.
+It shares static import resolution with macro models and visits all
+arguments, not a suffix. Only files that load one of the declared
+namespaces gain the additional stock test contexts: the body of
+`with-redefs` with statically known external targets and the operands
+of a stock binary equality assertion. This enables those test positions
+throughout such a file, even outside the declared calls. Visible
+assertion extensions and core, test and declared function redefinitions
+keep those contexts opaque. No implementation is loaded
+or executed to infer these declarations.
+
 `:cljc-branches` accepts `:clj` (the default), `:cljs`, or `:both`. It doesn't affect `.clj` or `.cljs` files. In `:both` mode, Parenox checks the two reader branches separately and reports findings in source order. Findings with the same code, level, span and message appear once. An error in one branch does not hide findings in the other. JVM-only rules still run only on the JVM branch. `unused-alias` checks both branches once regardless of this setting.
 
 `unused-binding` starts with JVM `let*`, a [compiler special form](https://github.com/clojure/clojure/blob/master/src/jvm/clojure/lang/Compiler.java), rather than `let`, a macro whose resolution can change. It tracks names in initializers and nested scopes in known expression positions, such as a `def` initializer, `do`, `if`, or a collection literal. It ignores names beginning with `_`. It leaves a binding group alone if any expression could hide a reference, for example an unknown call, a tagged literal, an auto-namespaced map, metadata, or a syntax quote. It does not check destructuring, function parameters, or ClojureScript. Enable it with `{:rules {:unused-binding :warning}}`.

@@ -60,3 +60,30 @@ fn enter_recovers_missing_delimiters_inside_quotes_but_not_missing_operands() {
         );
     }
 }
+
+#[test]
+fn enter_recovers_statically_prefixed_maps_but_not_damaged_namespaces() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("#:dep{:type :v\r\n\t|", Some(6)),
+        ("#::{:type :v\r\n|", Some(4)),
+        ("#::dep{:type :v\r\n\t|", None),
+        ("#:dep\r\n\t|", None),
+        ("#:#_x{:type :v\r\n\t|", None),
+        ("#:[dep\r\n\t|", None),
+        ("#:dep{:type :v]\r\n\t|", None),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let source = buffer.replacen('|', "", 1);
+        let indent_start = if source.as_bytes()[cursor - 1] == b'\t' {
+            cursor - 1
+        } else {
+            cursor
+        };
+        assert_eq!(
+            indent_after_enter(&source, Language::Clojure, &options, cursor),
+            expected.map(|spaces| (indent_start..cursor, " ".repeat(spaces))),
+            "{buffer:?}"
+        );
+    }
+}
