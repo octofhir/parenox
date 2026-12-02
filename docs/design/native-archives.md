@@ -139,8 +139,9 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
 Native Parenox resolves the same Maven coordinate and compiles past
-`queue` and `queue?`. It exits 1 with empty stdout while compiling
-`least`: `medley/core.cljc:208:15: Unsupported function or macro: neg?`.
+`neg?`, `pos?` and `compare`. It exits 1 with empty stdout while
+compiling `join`:
+`medley/core.cljc:263:4: Unsupported function or macro: lazy-seq`.
 This is a namespace loading probe, not a successful native run of Medley.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)

@@ -1193,3 +1193,127 @@ fn recognizing_the_queue_field_does_not_enable_other_java_fields() {
         assert!(stderr.contains(symbol), "{stderr}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn long_signs_and_compare_match_pinned_jvm() {
+    let project = Project::pinned("numeric-predicates");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-numeric-predicates.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:signs [true false] [true false] [false false] [false true] [false true]]\n",
+            "[:crossed -1 1 0 0 -1 -1]\n[:nil 0 -1 1]\n",
+            ":script-left\n:script-right\n:compiled-left\n:compiled-right\n",
+            "[:effects 1 -1]\n[:indirect [true false -1] [false true 1]]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn numeric_arity_errors_match_pinned_jvm() {
+    let project = Project::pinned("numeric-arity");
+    for (form, expected_output, diagnostic) in [
+        ("(neg?)", ":before\n", "Wrong number of args (0)"),
+        (
+            "(pos? (do (prn :unreached) 1) (do (prn :also-unreached) 2))",
+            ":before\n",
+            "Wrong number of args (2)",
+        ),
+        (
+            "(defn cannot-compile [] (compare (do (prn :unreached) 1)))",
+            ":before\n",
+            "Wrong number of args (1)",
+        ),
+        (
+            "((fn [cmp] (cmp (do (prn :argument) 1))) compare)",
+            ":before\n:argument\n",
+            "Wrong number of args (1)",
+        ),
+        (
+            "(let [sign pos?] (sign (do (prn :first) 1) (do (prn :second) 2)))",
+            ":before\n:first\n:second\n",
+            "Wrong number of args (2)",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        for output in [jvm, own] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(diagnostic), "{form}: {stderr}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn numeric_type_errors_follow_argument_effects() {
+    let project = Project::pinned("numeric-type");
+    for (form, expected_output, native_error) in [
+        (
+            "(neg? (do (prn :number) \"not a Long\"))",
+            ":number\n",
+            "Expected Long",
+        ),
+        (
+            "((fn [p] (p (do (prn :value) false))) pos?)",
+            ":value\n",
+            "Expected Long",
+        ),
+        (
+            "((fn [cmp] (cmp (do (prn :left) false) (do (prn :right) 1))) compare)",
+            ":left\n:right\n",
+            "Parenox compare supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        assert!(
+            String::from_utf8_lossy(&jvm.stderr).contains("ClassCastException"),
+            "{form}: {jvm:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&own.stderr).contains(native_error),
+            "{form}: {own:?}"
+        );
+    }
+}
+
+#[test]
+fn compare_rejects_ordering_outside_long_and_nil() {
+    let project = Project::new("unsupported-compare");
+    // JVM compares String/String and permits nil against any object.
+    // The native runner deliberately supports only Long and nil.
+    for form in [r#"(prn (compare "z" "a"))"#, "(prn (compare nil []))"] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let own = project.run("parenox", &[]);
+        assert_eq!(own.status.code(), Some(1), "{form}: {own:?}");
+        assert!(own.stdout.is_empty(), "{form}: {own:?}");
+        let stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(stderr.contains("Parenox compare supports"), "{stderr}");
+        assert!(stderr.contains("Long"), "{stderr}");
+    }
+}

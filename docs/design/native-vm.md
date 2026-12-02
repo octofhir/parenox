@@ -57,8 +57,9 @@ and reading Var metadata remain unsupported.
 
 The VM holds the current closure, instruction index and locals per frame.
 It shares an operand stack across frames, with a base index per frame.
-Calls evaluate the target and arguments left to right before checking the
-callee's arity. The VM uses a matching fixed clause first, then a variadic
+Ordinary calls evaluate the target and arguments left to right before
+checking arity. Some direct core calls can check arity before their
+arguments. The VM uses a matching fixed clause first, then a variadic
 clause if there are at least as many arguments as it requires. A variadic
 call binds the remaining arguments in one rest slot, or binds `nil` if
 there are none. Tail `recur` evaluates all replacements, then rebinds the
@@ -115,6 +116,21 @@ are the same parameter, `%N` supplies all slots up to N, and `%&` binds
 the rest. Generated names do not collide with source locals. Quoting
 the literal produces a `fn*` form with generated symbols. Nested `#()`
 literals are rejected by the reader.
+
+## Numeric predicates and comparison
+
+`neg?` and `pos?` accept signed `Long` values. Both return false
+for zero and work at both ends of the signed 64-bit range.
+
+`compare` accepts arguments drawn from `Long` and `nil`. It returns
+`-1`, `0` or `1` and orders `nil` before any `Long`. It compares
+integers without subtraction. Other operand types are unsupported,
+even when paired with `nil`. Native results use the existing signed
+integer representation, not the JVM's boxed `Integer` class.
+
+Direct calls to these functions check arity before evaluating
+their arguments. Calls through a function value evaluate arguments
+first, then check arity.
 
 ## Lazy map
 

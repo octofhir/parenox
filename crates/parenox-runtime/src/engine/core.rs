@@ -1,12 +1,13 @@
 //! Core functions supported by the Parenox evaluator.
 use std::io::Write;
 
-use super::{Engine, Value, collection_ops, equality, lookup, update};
+use super::{Engine, Value, collection_ops, comparison, equality, lookup, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
     Arithmetic(IntegerBinary),
     Less,
+    Compare,
     Equal,
     NotEqual,
     Not,
@@ -14,6 +15,8 @@ pub(super) enum Builtin {
     IsNil,
     IsInstance,
     IsZero,
+    IsNegative,
+    IsPositive,
     IsRecord,
     Inc,
     Str,
@@ -62,6 +65,7 @@ impl Builtin {
     pub(super) fn named(name: &str) -> Option<Self> {
         Some(match name {
             "<" => Self::Less,
+            "compare" => Self::Compare,
             "=" => Self::Equal,
             "not=" => Self::NotEqual,
             "not" => Self::Not,
@@ -69,6 +73,8 @@ impl Builtin {
             "nil?" => Self::IsNil,
             "instance?" => Self::IsInstance,
             "zero?" => Self::IsZero,
+            "neg?" => Self::IsNegative,
+            "pos?" => Self::IsPositive,
             "record?" => Self::IsRecord,
             "inc" => Self::Inc,
             "str" => Self::Str,
@@ -189,14 +195,19 @@ impl Builtin {
     }
 
     pub(super) fn check_inline_arity(self, count: usize) -> Result<(), String> {
-        if count != 1 {
-            match self {
-                Self::Inc => return Err(arity("inc", count)),
-                Self::Count => return Err(arity("count", count)),
-                _ => {}
-            }
+        let (name, expected) = match self {
+            Self::Inc => ("inc", 1),
+            Self::Count => ("count", 1),
+            Self::IsNegative => ("neg?", 1),
+            Self::IsPositive => ("pos?", 1),
+            Self::Compare => ("compare", 2),
+            _ => return Ok(()),
+        };
+        if count == expected {
+            Ok(())
+        } else {
+            Err(arity(name, count))
         }
-        Ok(())
     }
 
     pub(super) fn apply(self, args: &[Value], output: &mut dyn Write) -> Result<Value, String> {
@@ -213,6 +224,10 @@ impl Builtin {
                 }
                 Ok(Value::Bool(true))
             }
+            Self::Compare => match args {
+                [left, right] => comparison::compare(left, right),
+                _ => Err(arity("compare", args.len())),
+            },
             Self::Equal | Self::NotEqual => {
                 let negated = matches!(self, Self::NotEqual);
                 if args.is_empty() {
@@ -244,6 +259,14 @@ impl Builtin {
             Self::IsZero => match args {
                 [value] => Ok(Value::Bool(integer(value)? == 0)),
                 _ => Err(arity("zero?", args.len())),
+            },
+            Self::IsNegative => match args {
+                [value] => Ok(Value::Bool(integer(value)? < 0)),
+                _ => Err(arity("neg?", args.len())),
+            },
+            Self::IsPositive => match args {
+                [value] => Ok(Value::Bool(integer(value)? > 0)),
+                _ => Err(arity("pos?", args.len())),
             },
             Self::IsRecord => match args {
                 // The native runtime cannot construct records; its maps and

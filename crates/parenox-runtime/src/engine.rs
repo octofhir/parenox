@@ -2,6 +2,7 @@
 mod anonymous;
 mod bindings;
 mod collection_ops;
+mod comparison;
 mod core;
 mod equality;
 mod java;
