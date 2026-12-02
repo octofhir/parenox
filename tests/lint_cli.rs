@@ -112,6 +112,76 @@ fn fail_level_changes_status_but_not_findings_for_files_or_stdin() {
 }
 
 #[test]
+fn unused_import_reaches_json_and_sarif_at_either_failure_threshold() {
+    let project = TestDir::new("unused-import");
+    let path = "app.clj";
+    let source = b"(ns app (:import [java.time Instant]))\r\n(defn now [] :not-yet)\r\n";
+    fs::write(project.0.join(path), source).unwrap();
+    fs::write(
+        project.0.join("lint.edn"),
+        "{:rules {:unused-import :warning}}",
+    )
+    .unwrap();
+    let mut reports = Vec::new();
+    for format in ["json", "sarif"] {
+        let mut warning_report = None;
+        for (threshold, status) in [("warning", 1), ("error", 0)] {
+            let common = [
+                "--config",
+                "lint.edn",
+                "--format",
+                format,
+                "--fail-level",
+                threshold,
+            ];
+            let file = project.lint(&[&common[..], &[path]].concat());
+            let stdin = project.lint_stdin(
+                &[&common[..], &["--stdin-filename", path, "-"]].concat(),
+                source,
+            );
+            for output in [&file, &stdin] {
+                assert_eq!(output.status.code(), Some(status), "{output:?}");
+                assert!(output.stderr.is_empty(), "{output:?}");
+            }
+            assert_eq!(file.stdout, stdin.stdout);
+            if let Some(report) = &warning_report {
+                assert_eq!(report, &file.stdout);
+            } else {
+                warning_report = Some(file.stdout);
+            }
+        }
+        reports.push(serde_json::from_slice::<Value>(&warning_report.unwrap()).unwrap());
+    }
+
+    let [finding] = reports[0]["findings"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly one JSON warning: {}", reports[0]);
+    };
+    assert_eq!(finding["code"], "unused-import");
+    assert_eq!(finding["level"], "warning");
+    assert_eq!(finding["path"], path);
+    let start = finding["span"]["start"]["offset"].as_u64().unwrap() as usize;
+    let end = finding["span"]["end"]["offset"].as_u64().unwrap() as usize;
+    assert_eq!(&source[start..end], b"Instant");
+
+    let [sarif] = reports[1]["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .as_slice()
+    else {
+        panic!("expected exactly one SARIF warning: {}", reports[1]);
+    };
+    assert_eq!(sarif["ruleId"], finding["code"]);
+    assert_eq!(sarif["level"], finding["level"]);
+    assert_eq!(sarif["message"]["text"], finding["message"]);
+    let location = &sarif["locations"][0]["physicalLocation"];
+    assert_eq!(location["artifactLocation"]["uri"], path);
+    assert_eq!(
+        location["region"],
+        serde_json::json!({"startLine":1,"startColumn":start+1,"endLine":1,"endColumn":end+1})
+    );
+}
+
+#[test]
 fn emits_lint_findings_as_sarif_with_relative_uris_and_code_point_columns() {
     let project = TestDir::new("sarif");
     let path = "src/demo #é%.cljc";

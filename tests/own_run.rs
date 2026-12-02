@@ -948,6 +948,41 @@ fn runs_fixed_arity_closures_without_java() {
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+const OVERLOADS: &str = include_str!("fixtures/native-overloads.clj");
+const OVERLOAD_ARGS: &[&str] = &["overloads.clj", "--", "two words", "λ🙂"];
+
+#[test]
+fn runs_overloaded_closures_without_java() {
+    let project = Project::new("overloaded closures");
+    project.file("overloads.clj", OVERLOADS);
+    let output = project.run(OVERLOAD_ARGS);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        "[:seed [:seed \"two words\"] [:seed \"two words\" (\"two words\" \"λ🙂\")] [:fast \"two words\"]]\n".as_bytes()
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+#[ignore = "requires the Clojure CLI and pinned JVM Clojure"]
+fn overloaded_closures_match_the_pinned_jvm() {
+    let project = Project::new("JVM overload parity");
+    project.file("deps.edn", include_str!("../deps.edn"));
+    project.file("overloads.clj", OVERLOADS);
+    let own = project.run(OVERLOAD_ARGS);
+    let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&project.0)
+        .arg("run")
+        .args(OVERLOAD_ARGS)
+        .output()
+        .unwrap();
+    assert!(jvm.status.success(), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout);
+    assert_eq!(own.stderr, jvm.stderr);
+}
+
 #[test]
 fn function_boundaries_fail_explicitly() {
     let project = Project::new("function boundaries");
@@ -968,8 +1003,8 @@ fn function_boundaries_fail_explicitly() {
             "",
         ),
         (
-            "(defn select ([] 0) ([x] x))",
-            "does not support multiple arities",
+            "(defn select ([x] x) ([y] y))",
+            "Can't have 2 overloads with same arity",
             "",
         ),
         (

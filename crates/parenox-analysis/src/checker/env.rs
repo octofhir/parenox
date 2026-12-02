@@ -423,7 +423,7 @@ impl Env {
                 && let Some(ty) = project(&selector.keys)
                 && let Some(binding) = self.bindings.get_mut(name)
                 && ty != binding.value.known
-                && ty.subtype_of(&binding.value.known)
+                && projection_refines(&ty, &binding.value.known)
             {
                 binding.value.narrow(ty);
             }
@@ -520,6 +520,21 @@ impl Env {
             .filter(|selector| selector.keys.is_empty())
             .cloned()
             .or_else(|| self.direct_selector(name))
+    }
+}
+
+fn projection_refines(projected: &Type, previous: &Type) -> bool {
+    if projected.subtype_of(previous) {
+        return true;
+    }
+    // Eliminating a branch can leave an unchanged, unchecked member of the
+    // union. This removes alternatives without proving any new type contract.
+    let Type::Union(previous) = previous else {
+        return false;
+    };
+    match projected {
+        Type::Union(parts) => parts.iter().all(|part| previous.contains(part)),
+        part => previous.contains(part),
     }
 }
 

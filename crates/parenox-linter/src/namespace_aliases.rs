@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, Span};
 
 use crate::namespace_declaration::leading_namespace;
+use crate::written_forms::visit_all;
 use crate::{Code, Finding, Language, Level};
 
 pub(super) fn check(
@@ -230,29 +231,4 @@ fn known_conditional(form: &Form) -> bool {
     pairs
         .iter()
         .all(|[selector, _]| matches!(selector.keyword(), Some(":clj" | ":cljs" | ":default")))
-}
-
-fn visit_all(forms: &[Form], visit: &mut impl FnMut(&Form) -> bool) -> bool {
-    forms.iter().all(|form| {
-        visit(form)
-            && match &form.kind {
-                Kind::List(items)
-                | Kind::Vector(items)
-                | Kind::Map(items)
-                | Kind::Set(items)
-                | Kind::AutoNamespacedMap { entries: items, .. } => visit_all(items, visit),
-                Kind::AnonymousFunction(f) => visit_all(&f.body, visit),
-                Kind::Quote(form)
-                | Kind::SyntaxQuote(form)
-                | Kind::Unquote { form, .. }
-                | Kind::Conditional { form, .. } => {
-                    visit_all(std::slice::from_ref(form.as_ref()), visit)
-                }
-                Kind::Metadata(meta, form) | Kind::Tagged(meta, form) => {
-                    visit_all(std::slice::from_ref(meta.as_ref()), visit)
-                        && visit_all(std::slice::from_ref(form.as_ref()), visit)
-                }
-                _ => true,
-            }
-    })
 }

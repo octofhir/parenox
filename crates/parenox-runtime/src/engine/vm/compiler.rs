@@ -4,7 +4,7 @@ use std::sync::Arc;
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    Arity, Builtin, Evaluation, Function, Instruction, Op, Prototype, RunError, Slot, Value,
+    Arity, Builtin, Clause, Evaluation, Function, Instruction, Op, Prototype, RunError, Slot, Value,
 };
 use crate::engine::{binding_name, macros::Rewrite, map_pairs, recur, symbol_location};
 
@@ -51,6 +51,23 @@ struct Context<'a, 'eval, 'session, 'log> {
     var: Option<&'a str>,
 }
 
+struct Signature<'a> {
+    span: Span,
+    required: &'a [Form],
+    rest: Option<&'a Form>,
+    body: &'a [Form],
+}
+
+impl Signature<'_> {
+    fn arity(&self) -> Arity {
+        if self.rest.is_some() {
+            Arity::Variadic(self.required.len())
+        } else {
+            Arity::Fixed(self.required.len())
+        }
+    }
+}
+
 impl<'a> Context<'a, '_, '_, '_> {
     fn function(
         &self,
@@ -69,22 +86,97 @@ impl<'a> Context<'a, '_, '_, '_> {
             }
             _ => (None, forms),
         };
-        let forms = match forms {
-            [
-                Form {
-                    kind: Kind::List(clause),
-                    ..
-                },
-            ] => clause,
-            _ => forms,
+        let Some(first) = forms.first() else {
+            return Err(self.eval.error(span, "fn requires a parameter vector"));
         };
+        let mut signatures: Vec<Signature<'_>> = Vec::new();
+        if matches!(first.kind, Kind::Vector(_)) {
+            signatures.push(self.signature(forms, span)?);
+        } else {
+            for clause in forms {
+                let Kind::List(items) = &clause.kind else {
+                    return Err(self.eval.error(
+                        clause.span,
+                        "Parenox expects a parameter vector or lists of arity clauses",
+                    ));
+                };
+                let signature = self.signature(items, clause.span)?;
+                for other in &signatures {
+                    let message = match (signature.arity(), other.arity()) {
+                        (Arity::Fixed(left), Arity::Fixed(right)) if left == right => {
+                            "Can't have 2 overloads with same arity"
+                        }
+                        (Arity::Variadic(_), Arity::Variadic(_)) => {
+                            "Can't have more than 1 variadic overload"
+                        }
+                        (Arity::Fixed(fixed), Arity::Variadic(required))
+                        | (Arity::Variadic(required), Arity::Fixed(fixed))
+                            if fixed > required =>
+                        {
+                            "Can't have fixed arity function with more params than variadic function"
+                        }
+                        _ => continue,
+                    };
+                    return Err(self.eval.error(signature.span, message));
+                }
+                signatures.push(signature);
+            }
+        }
+
+        let mut code = Vec::new();
+        let mut captures = Vec::new();
+        let mut clauses = Vec::with_capacity(signatures.len());
+        for signature in signatures {
+            let arity = signature.arity();
+            clauses.push(Clause {
+                arity,
+                entry: code.len(),
+            });
+            let mut compiler = Compiler {
+                cx: self,
+                enclosing,
+                code: &mut code,
+                locals: this
+                    .into_iter()
+                    .map(|name| (name.to_owned(), Slot::This))
+                    .collect(),
+                local_count: 0,
+                captures: &mut captures,
+                arity,
+            };
+            for param in signature.required.iter().chain(signature.rest) {
+                let name = binding_name(param).ok_or_else(|| {
+                    self.eval
+                        .error(param.span, "Parenox requires simple symbol parameters")
+                })?;
+                compiler.bind(name);
+            }
+            compiler.body(signature.body, true, span)?;
+            compiler.emit(Op::Return, span);
+        }
+        Ok(Prototype {
+            captures: captures.into_iter().map(|(_, slot)| slot).collect(),
+            function: Arc::new(Function {
+                name: this.or(var).unwrap_or("<anonymous>").into(),
+                path: self.path.clone(),
+                clauses: clauses.into_boxed_slice(),
+                code,
+            }),
+        })
+    }
+
+    fn signature<'form>(
+        &self,
+        forms: &'form [Form],
+        span: Span,
+    ) -> Result<Signature<'form>, RunError> {
         let Some((params, body)) = forms.split_first() else {
             return Err(self.eval.error(span, "fn requires a parameter vector"));
         };
         let Kind::Vector(params_vec) = &params.kind else {
             return Err(self.eval.error(
                 params.span,
-                "Parenox does not support multiple arities or metadata on function signatures; expected a parameter vector",
+                "Parenox expects a parameter vector without metadata",
             ));
         };
         let (required, rest) = match params_vec
@@ -118,44 +210,11 @@ impl<'a> Context<'a, '_, '_, '_> {
                 "Parenox does not support function pre/post conditions",
             ));
         }
-        let arity = if rest.is_some() {
-            Arity::Variadic(required.len())
-        } else {
-            Arity::Fixed(required.len())
-        };
-        let mut compiler = Compiler {
-            cx: self,
-            enclosing,
-            code: Vec::new(),
-            locals: this
-                .into_iter()
-                .map(|name| (name.to_owned(), Slot::This))
-                .collect(),
-            local_count: 0,
-            captures: Vec::new(),
-            arity,
-        };
-        for param in required.iter().chain(rest) {
-            let name = binding_name(param).ok_or_else(|| {
-                self.eval
-                    .error(param.span, "Parenox requires simple symbol parameters")
-            })?;
-            compiler.bind(name);
-        }
-        compiler.body(body, true, span)?;
-        compiler.emit(Op::Return, span);
-        Ok(Prototype {
-            captures: compiler
-                .captures
-                .into_iter()
-                .map(|(_, slot)| slot)
-                .collect(),
-            function: Arc::new(Function {
-                name: this.or(var).unwrap_or("<anonymous>").into(),
-                path: self.path.clone(),
-                arity,
-                code: compiler.code,
-            }),
+        Ok(Signature {
+            span: params.span,
+            required,
+            rest,
+            body,
         })
     }
 }
@@ -163,10 +222,10 @@ impl<'a> Context<'a, '_, '_, '_> {
 struct Compiler<'a, 'borrow, 'eval, 'session, 'log> {
     cx: &'borrow Context<'a, 'eval, 'session, 'log>,
     enclosing: &'borrow mut dyn Lexical,
-    code: Vec<Instruction>,
+    code: &'borrow mut Vec<Instruction>,
     locals: Vec<(String, Slot)>,
     local_count: usize,
-    captures: Vec<(Arc<str>, Slot)>,
+    captures: &'borrow mut Vec<(Arc<str>, Slot)>,
     arity: Arity,
 }
 

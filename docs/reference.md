@@ -298,6 +298,10 @@ flag the returned value or code already unreachable after a direct throw.
 Enable `unused-alias` to find an explicit namespace alias not used as
 a prefix in the file. The rule considers both platforms of a portable
 file and does not suggest removing the dependency itself.
+Enable `unused-import` with `{:rules {:unused-import :warning}}` to
+find JVM imports whose short names do not appear in the file. Type
+hints, quoted symbols and macro arguments can count as written uses.
+The rule skips sources with visible dynamic namespace lookup or mutation.
 `duplicate-refer` marks a repeated name in one explicit `:refer` vector;
 it does not combine names across library specifications or branches.
 
@@ -1932,16 +1936,17 @@ Small loops over integer locals with pure arithmetic are lowered once, so
 they don't resolve local names or core calls on every iteration. Other
 loops use the same general evaluator as the rest of the script.
 
-`fn`, `fn*` and top-level `defn` compile one parameter list with up to
-20 required parameters and an optional `& rest` to native bytecode.
-Parameters must be simple symbols. Rest is a sequence of the extra
+`fn`, `fn*` and top-level `defn` compile one or several arities to
+native bytecode. Each clause accepts up to 20 required simple symbol
+parameters. An exact arity wins over the single optional variadic clause.
+Rest is a sequence of the extra
 arguments, or nil if there are none. Closures capture lexical values,
 can be stored and passed to other functions, and read Vars from the
 namespace where they were defined. Named `fn` supports recursion; tail
 `recur` in a fixed-arity function reuses the call frame. Function bodies support `let`, conditionals,
 literal collections and the core operations below. `loop` remains
-available outside compiled function bodies. Multi-arity functions,
-variadic `recur`, destructuring, and `#()` are not supported by this backend.
+available outside compiled function bodies. Variadic `recur`,
+destructuring, and `#()` are not supported by this backend.
 
 `->` and `->>` thread source forms without running them during expansion.
 The native runner supports a restricted `defmacro` with one fixed arity
@@ -1990,7 +1995,7 @@ The same built-in evaluator runs a `.clj` or `.cljc` file or calls a
 namespace's `-main` without invoking an external runtime or falling back to
 the JVM. Parenox loads a main namespace through the same source roots
 as libraries and passes each argument as a string. The entry function
-can have one fixed or variadic parameter list; its return value is ignored.
+uses the same arity rules as any other function; its return value is ignored.
 A relative path is resolved from `--project` (the current directory by
 default). Parenox checks that an explicit script path exists and has
 a supported extension before resolving dependencies. Shebangs are

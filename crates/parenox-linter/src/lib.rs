@@ -4,6 +4,8 @@ mod config;
 mod jvm_forms;
 mod namespace_aliases;
 mod namespace_declaration;
+mod namespace_imports;
+mod written_forms;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
@@ -44,6 +46,7 @@ pub enum Code {
     ShadowedLetBinding,
     DiscardedPureDoValue,
     UnusedAlias,
+    UnusedImport,
     DuplicateRefer,
     ReaderError,
     ReaderUnsupported,
@@ -60,6 +63,7 @@ impl Code {
         Self::ShadowedLetBinding,
         Self::DiscardedPureDoValue,
         Self::UnusedAlias,
+        Self::UnusedImport,
         Self::DuplicateRefer,
         Self::ReaderError,
         Self::ReaderUnsupported,
@@ -75,6 +79,7 @@ impl Code {
             Self::ShadowedLetBinding => "shadowed-let-binding",
             Self::DiscardedPureDoValue => "discarded-pure-do-value",
             Self::UnusedAlias => "unused-alias",
+            Self::UnusedImport => "unused-import",
             Self::DuplicateRefer => "duplicate-refer",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
@@ -137,9 +142,14 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
             namespace_declaration::check_duplicate_refer(forms, level, &mut lint.findings);
         }
     }
-    if let Some((forms, _)) = &clj {
+    if let Some((forms, error)) = &clj {
         lint.visit_all(forms);
         jvm_forms::check(forms, rules, &mut lint.findings);
+        if error.is_none()
+            && let Some(level) = rules.level(Code::UnusedImport)
+        {
+            namespace_imports::check(forms, level, &mut lint.findings);
+        }
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);

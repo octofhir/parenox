@@ -1090,3 +1090,39 @@ to the earlier cache and to a fresh check. The edit rechecks 34
 bodies instead of 16,354 and still reports the new argument error
 at the consumer. Reuse is per file and namespace, not per function
 or Var.
+
+## Destructuring after narrowing a sibling field
+
+Clojure LSP destructures `exit-message` and `options` from the same
+map. On paths where `exit-message` is falsey, the variant that lacks
+`options` can be impossible. Refresh the projected local after narrowing
+the map, even if the remaining member of its prior union is unknown.
+Removing the known nil alternative does not prove that the remaining
+value is callable.
+
+At `cli/src/clojure_lsp/main.clj:191:17` on `1e93ac5`, this removes
+two false `PNX2322` errors (one each through rename and references).
+All other findings and per-file coverage are identical: 38 errors
+instead of 40, 958 warnings, and 1,486 functions across 129 files.
+The [JVM fixture](../../crates/parenox-analysis/tests/fixtures/selected_map_options.clj)
+also keeps a real failure: if the variant lacking `options` can take
+the same branch, calling it still throws on Clojure `1.13.0-alpha11`.
+
+## Exact URI-to-Path factory result
+
+The [JDK URI overload of `Paths.get`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/Paths.html#get(java.net.URI))
+returns a `Path` when it succeeds. Keep the concrete receiver class
+unknown: the file system provider chooses it. Do not extend the rule
+to other descriptors or same-named classes. Virtual calls such as
+`getParent` and `toString` still do not get a non-nil guarantee from
+their bytecode descriptors.
+
+On Clojure LSP `1e93ac5`, this removes three false receiver errors
+for one expression at `shared.clj:196:11`, including two copies
+reported through callers. The downstream string result remains
+nullable. Both checks cover the same functions in all 129 files.
+The [pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/jvm_uri_paths.clj)
+checks URI conversion, a root path with no parent, a user-defined
+`Path.toString` returning nil, and an unsupported URI scheme. A
+separate checker case keeps the error when a namespace alias resolves
+the same spelling to a Clojure Var instead of the JDK method.

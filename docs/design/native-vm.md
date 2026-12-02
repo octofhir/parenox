@@ -46,10 +46,12 @@ namespace. A named `fn` reads its own closure from the active frame.
 The VM holds the current closure, instruction index and locals per frame.
 It shares an operand stack across frames, with a base index per frame.
 Calls evaluate the target and arguments left to right before checking the
-callee's arity. A variadic call binds the remaining arguments in order in
-one rest slot, or binds `nil` if there are none. Tail `recur` in a fixed-arity
-function replaces the current frame's locals after evaluating all
-replacement arguments; it does not push a frame.
+callee's arity. An exact fixed clause takes precedence over a variadic
+clause. All clauses share the closure's capture table; a frame starts at
+the selected clause's instruction index. A variadic call binds the
+remaining arguments in order in one rest slot, or binds `nil` if there
+are none. Tail `recur` in a fixed clause replaces the current frame's
+locals and jumps back to that clause without dispatching again.
 
 New captures and immutable collections can point only to existing values.
 A named function can look itself up but does not store a reference to
@@ -84,13 +86,14 @@ passed functions, recursive calls, late Var reads, and evaluation order.
 The error tests cover arity, non-tail `recur`, original source locations,
 unsupported Java calls and bounded recursion and capture depth.
 
-The compiler supports one clause with up to 20 required simple symbol
-parameters and an optional `& rest` parameter. A nonempty rest uses the
-native immutable sequence representation, not a JVM `ArraySeq`. The
-compiler rejects `recur` in variadic functions, multiple arities,
-destructuring, pre/post conditions, `#()`, arbitrary macro evaluation,
-and `loop` inside compiled bodies. These errors retain their source
-position. The script evaluator retains its separate `loop/recur` behavior.
+Each clause supports up to 20 required simple symbol parameters. As on
+the JVM, fixed arities must be distinct and cannot exceed the minimum
+arity of the optional variadic clause. A nonempty rest uses the native
+immutable sequence representation, not a JVM `ArraySeq`. The compiler
+rejects `recur` in variadic clauses, destructuring, pre/post conditions,
+`#()`, arbitrary macro evaluation, and `loop` inside compiled bodies.
+These errors retain their source position. The script evaluator retains
+its separate `loop/recur` behavior.
 
 ## Local projects
 
@@ -173,12 +176,14 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0)
-as `:local/root`, the runner accepts the library's multiline namespace
-docstring and core exclusions. It then rejects the first multi-arity
-definition, `find-first`, at `medley/core.cljc:10:3`, with no stdout.
-Clojure/JVM `1.13.0-alpha11` loads the same archive and prints `2` from
-`(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.
-This verifies the declaration boundary, not execution of Medley.
+as `:local/root`, the runner accepts the arity clauses of `find-first`
+and starts compiling their bodies. It stops at `ensure-reduced` in
+`medley/core.cljc:17:12`. Two native runs exit 1 without stdout and
+leave the archive unchanged. Clojure/JVM `1.13.0-alpha11` loads the
+same archive; direct lookup returns `2` and the transducer yields
+`[2]` with the same script arguments. Run
+`just native-medley-archive-smoke /path/to/medley-1.9.0.jar` to verify
+this boundary. Native Medley does not yet run.
 
 ## Application entry point
 

@@ -207,6 +207,10 @@ native-differential-smoke cache:
 native-archive-smoke jar:
     PARENOX_DYNALOAD_JAR={{quote(jar)}} cargo test --locked --test native_archive published_dynaload_archive -- --ignored
 
+# Compare the same published Medley JAR at the current native load boundary.
+native-medley-archive-smoke jar:
+    PARENOX_MEDLEY_JAR={{quote(jar)}} cargo test --locked --test native_archive published_medley_archive -- --ignored
+
 # Compare the same published Pliers JAR on native Parenox and pinned JVM Clojure.
 native-pliers-smoke jar:
     PARENOX_PLIERS_JAR={{quote(jar)}} cargo test --locked --test native_archive published_pliers_archive -- --ignored

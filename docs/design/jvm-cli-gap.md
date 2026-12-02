@@ -87,7 +87,7 @@ full resolver or install the CLI.
 | Task | Parenox |
 |---|---|
 | Evaluate forms or run a script | `eval --expr` and `run` select JVM, clojurust or Parenox explicitly; JVM is the CLI default. `run -` reads a script from stdin on JVM or Parenox. The native evaluator is a subset. |
-| Run a namespace main | `run --main ns` works on the JVM and natively. Native `-main` accepts one fixed or variadic parameter list and gets positional strings. |
+| Run a namespace main | `run --main ns` works on the JVM and natively. Native `-main` uses normal fixed or variadic arity selection and gets positional strings. |
 | Run an existing `-M` alias | The JVM backend passes the alias to the installed CLI. Native `--alias` can run `:main-opts ["-m" "my.app" ...]` without an explicit entry point. The last alias supplying [`:main-opts`](https://clojure.org/reference/deps_edn#_main_opts) wins; command-line arguments follow the configured defaults. |
 | Resolve dependencies | JVM execution delegates to the CLI. Native execution uses directories, local source archives and a bounded Maven subset. It can fetch missing JAR/POM pairs over HTTPS unless `--offline` is set. `deps fetch` can also prepare the cache without running code. Neither native path switches to Java. |
 | Tests and interactive work | `test` uses the project's JVM or explicit clojurust runner. `nrepl` is a client for an existing server, not a local REPL. |

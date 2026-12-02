@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
 
 struct Workspace(PathBuf);
 
@@ -67,6 +70,54 @@ fn published_dynaload_archive_reaches_the_explicit_native_macro_gap() {
         "{error}"
     );
     assert!(error.contains("macro"), "{error}");
+}
+
+#[test]
+#[ignore = "requires PARENOX_MEDLEY_JAR at 1.9.0 and the pinned Clojure CLI"]
+fn published_medley_archive_passes_arity_parsing_and_stops_at_ensure_reduced() {
+    let artifact = std::env::var_os("PARENOX_MEDLEY_JAR").expect("PARENOX_MEDLEY_JAR");
+    let workspace = Workspace::new("medley");
+    let archive = workspace.0.join("medley-1.9.0.jar");
+    let original = fs::read(artifact).unwrap();
+    fs::write(&archive, &original).unwrap();
+    fs::write(
+        workspace.0.join("deps.edn"),
+        r#"{:deps {org.clojure/clojure {:mvn/version "1.13.0-alpha11"}
+                  dev.weavejester/medley {:local/root "medley-1.9.0.jar"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.0.join("probe.clj"),
+        "(ns demo.probe (:require [medley.core :as medley]))\n\
+         (prn [(medley/find-first even? [1 2 3])\n\
+               (transduce (medley/find-first even?) conj [] [1 2 4])\n\
+               *command-line-args*])\n",
+    )
+    .unwrap();
+    let args = ["probe.clj", "--", "two words", "λ🙂", "", "--dash"];
+    let jvm = workspace.run_args("jvm", &args);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        "[2 [2] (\"two words\" \"λ🙂\" \"\" \"--dash\")]\n".as_bytes()
+    );
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+
+    let first = workspace.run_args("parenox", &args);
+    let second = workspace.run_args("parenox", &args);
+    for own in [&first, &second] {
+        assert_eq!(own.status.code(), Some(1), "{own:?}");
+        assert!(own.stdout.is_empty(), "{own:?}");
+        let error = String::from_utf8_lossy(&own.stderr);
+        assert!(
+            error.ends_with(
+                "medley-1.9.0.jar!/medley/core.cljc:17:12: Unsupported function or macro: ensure-reduced\n"
+            ),
+            "{error}"
+        );
+    }
+    assert_eq!(first.stderr, second.stderr);
+    assert_eq!(fs::read(&archive).unwrap(), original);
 }
 
 #[test]
@@ -174,13 +225,13 @@ fn published_pliers_main_alias_survives_the_check_lint_and_format_workflow() {
     );
     let file = workspace.0.join("src/pilot/app.clj");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let broken = "(ns pilot.app (:require [dev.chrisodonnell.pliers :as spare]))\n\
+    let broken = "(ns pilot.app (:require dev.chrisodonnell.pliers) (:import java.time.Instant))\n\
                   (defn answer [] (+ 40 \"2\"))\n\
                   (defn -main [& args]\n (prn [args (dev.chrisodonnell.pliers/then> (answer) (fn [n] n))]))\n";
     fs::write(&file, broken).unwrap();
     fs::write(
         workspace.0.join("lint.edn"),
-        "{:rules {:unused-alias :warning}}",
+        "{:rules {:unused-import :warning}}",
     )
     .unwrap();
     let cli = |args: &[&str]| {
@@ -210,7 +261,7 @@ fn published_pliers_main_alias_survives_the_check_lint_and_format_workflow() {
     ];
     let before = cli(&check);
     assert_eq!(before.status.code(), Some(1), "{before:?}");
-    let before: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
     assert!(
         before["diagnostics"]
             .as_array()
@@ -220,30 +271,63 @@ fn published_pliers_main_alias_survives_the_check_lint_and_format_workflow() {
     );
     let before = cli(&lint);
     assert_eq!(before.status.code(), Some(0), "{before:?}");
-    let before: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
-    assert_eq!(before["findings"][0]["code"], "unused-alias");
+    let before: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before["findings"][0]["code"], "unused-import");
 
-    fs::write(
-        &file,
-        broken
-            .replace(
-                "[dev.chrisodonnell.pliers :as spare]",
-                "dev.chrisodonnell.pliers",
-            )
-            .replace("\"2\"", "2"),
-    )
-    .unwrap();
+    let fixed = broken
+        .replace(" (:import java.time.Instant)", "")
+        .replace("\"2\"", "2");
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&workspace.0)
+        .args(["serve", "--check-unannotated"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let root = workspace.0.canonicalize().unwrap();
+    let mut input = serve.stdin.take().unwrap();
+    for request in [
+        json!({"id":1,"op":"open_project","root":root,"aliases":["app"]}),
+        json!({"id":2,"op":"update","changes":[{"path":file.canonicalize().unwrap(),"source":fixed}]}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let report = serve.wait_with_output().unwrap();
+    assert!(report.status.success(), "{report:?}");
+    let replies: Vec<Value> = String::from_utf8(report.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (reply, still_broken) in replies.iter().zip([true, false]) {
+        let files = reply["result"]["files"].as_array().unwrap();
+        let diagnostics = files
+            .iter()
+            .find(|report| report["path"] == json!(file.canonicalize().unwrap()))
+            .unwrap()["diagnostics"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            diagnostics.iter().any(|d| d["code"] == "PNX2322"),
+            still_broken,
+            "{reply}"
+        );
+    }
+    assert_eq!(replies.len(), 2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+    fs::write(&file, fixed).unwrap();
     assert_eq!(cli(&["fmt", "--check"]).status.code(), Some(1));
     assert!(cli(&["fmt", "--write"]).status.success());
     assert!(cli(&["fmt", "--check"]).status.success());
     let after = cli(&check);
     assert_eq!(after.status.code(), Some(0), "{after:?}");
-    let after: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(after["complete"], false);
     let after = cli(&lint);
     assert_eq!(after.status.code(), Some(0), "{after:?}");
-    let after: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
-    assert_eq!(after["findings"], serde_json::json!([]));
+    let after: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after["findings"], json!([]));
 
     let args = ["--alias", "app", "--", "from CLI"];
     let jvm = workspace.run_args("jvm", &args);

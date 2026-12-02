@@ -55,7 +55,7 @@ fn rejects_too_few_arguments_after_evaluating_supplied_ones() {
 }
 
 #[test]
-fn rejects_malformed_parameters_multiple_clauses_and_variadic_recur_at_compile_time() {
+fn rejects_malformed_parameters_and_variadic_recur_at_compile_time() {
     for (source, message) in [
         ("(fn [&] nil)", "exactly one rest parameter after &"),
         (
@@ -66,10 +66,6 @@ fn rejects_malformed_parameters_multiple_clauses_and_variadic_recur_at_compile_t
         (
             "(fn [x & library/rest] x)",
             "requires simple symbol parameters",
-        ),
-        (
-            "(fn ([x] x) ([x & args] args))",
-            "does not support multiple arities",
         ),
         (
             "(fn [& xs] (if false (recur xs) xs))",

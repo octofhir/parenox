@@ -68,6 +68,8 @@ mod namespace_definition;
 mod prefix_types;
 #[path = "lsp/protocol_implementations.rs"]
 mod protocol_implementations;
+#[path = "lsp/require_completion.rs"]
+mod require_completion;
 #[path = "lsp/thread_first.rs"]
 mod thread_first;
 #[path = "lsp/thread_refactoring.rs"]

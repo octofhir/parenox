@@ -484,6 +484,24 @@ The checkout was unchanged. Observed p50/p95 were 11.22/13.21 ms for
 overflow and 11.23/13.23 ms for restore. This tests long-lived session
 correctness, not a before/after speedup.
 
+### Narrowing and the URI factory
+
+Compared with `a794685` on macOS arm64, Rust 1.100.0 and JDK
+21.0.13.1. These are medians of three alternating pairs with eight
+release `Session` checks per phase, excluding startup, I/O and JSON.
+
+| Workload | Cold before → after | Warm before → after | Edit before → after |
+|---|---:|---:|---:|
+| Clojure LSP, 129 files | 120.20 → 120.22 ms | 9.46 → 9.39 ms | 11.40 → 11.51 ms |
+| Unannotated arrays, 512 files | 111.67 → 110.95 ms | 10.21 → 10.21 ms | 10.20 → 9.86 ms |
+
+Both pilot versions cover 1,486 functions and recheck 69 after the
+edit. The original and edited reports each lose exactly the same five
+false receiver or call-target errors; all other findings and per-file
+coverage match. Both array versions cover 16,385 functions, recheck 33
+after the edit, and produce identical normalized reports. These results
+confirm the diagnostic changes, not a speedup.
+
 ## Built-in script runner versus Babashka
 
 `just bench-own-run /path/to/bb` compares `parenox run --backend parenox`

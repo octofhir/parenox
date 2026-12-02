@@ -240,7 +240,7 @@ pub fn complete(
     } = position;
     let source = lines.source();
     let Some(site) = Site::at(syntax, offset) else {
-        if let Some(target) = require::refer_gap(syntax, offset) {
+        if let Some(target) = require::gap(syntax, offset) {
             let cursor = lines.position(offset)?;
             let range = json!({"start":cursor,"end":cursor});
             let items =

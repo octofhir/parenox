@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use parenox::{ProjectReport, Session, Source};
+use parenox::reader::{Position, Span};
+use parenox::{Diagnostic, ProjectReport, Report, Session, Source};
 use serde_json::{Value, json};
 
 #[path = "support/java_arrays.rs"]
@@ -108,6 +109,110 @@ fn timings(samples: &mut [u64]) -> Value {
 const SPLIT_EXPR: &str = r#"(string/split ident-conformed #"/" 2)"#;
 const OVERFLOW_LIMIT: &str = "2147483648";
 
+struct SplitEdit<'a> {
+    path: &'a str,
+    start: Position,
+}
+
+impl SplitEdit<'_> {
+    fn is_overflow(&self, finding: &Diagnostic) -> bool {
+        finding.code == "PNX2801" && finding.span.start.offset == self.start.offset
+    }
+
+    fn overflow_span(&self) -> Span {
+        Span {
+            start: self.start,
+            end: Position {
+                offset: self.start.offset + OVERFLOW_LIMIT.len(),
+                column: self.start.column + OVERFLOW_LIMIT.len(),
+                ..self.start
+            },
+        }
+    }
+
+    fn shift_span(&self, mut span: Span) -> Span {
+        let growth = OVERFLOW_LIMIT.len() - 1;
+        for point in [&mut span.start, &mut span.end] {
+            if point.offset > self.start.offset {
+                point.offset += growth;
+                if point.line == self.start.line {
+                    point.column += growth;
+                }
+            }
+        }
+        span
+    }
+
+    fn comparable_finding(&self, finding: &Diagnostic, shift: bool) -> Diagnostic {
+        let mut finding = finding.clone();
+        // Occurrence IDs are valid within a snapshot. Checkpoints still compare them.
+        finding.id = None;
+        if shift {
+            finding.span = self.shift_span(finding.span);
+            for suggestion in &mut finding.suggestions {
+                suggestion.span = self.shift_span(suggestion.span);
+            }
+        }
+        finding
+    }
+
+    fn comparable_findings(&self, file: &Report, shift: bool) -> Value {
+        let diagnostics: Vec<_> = file
+            .diagnostics
+            .iter()
+            .filter(|finding| shift || !self.is_overflow(finding))
+            .map(|finding| self.comparable_finding(finding, shift))
+            .collect();
+        let suppressed: Vec<_> = file
+            .suppressed
+            .iter()
+            .map(|entry| {
+                let directive = if shift && entry.config_path.is_none() {
+                    self.shift_span(entry.directive)
+                } else {
+                    entry.directive
+                };
+                (
+                    self.comparable_finding(&entry.diagnostic, shift),
+                    &entry.reason,
+                    directive,
+                    &entry.config_path,
+                )
+            })
+            .collect();
+        json!([diagnostics, suppressed])
+    }
+
+    fn assert_only_overflow_changed(
+        &self,
+        (original, original_snapshot): (&ProjectReport, &Value),
+        (overflow, overflow_snapshot): (&ProjectReport, &Value),
+    ) {
+        assert_eq!(original.complete, overflow.complete);
+        assert!(!overflow.ok);
+        assert_same_file_coverage(original, overflow);
+        for (index, (before, after)) in original.files.iter().zip(&overflow.files).enumerate() {
+            if before.path == self.path {
+                assert_eq!(before.complete, after.complete);
+                assert_ne!(before.source_hash, after.source_hash);
+                assert!(!after.ok);
+                assert_eq!(
+                    self.comparable_findings(before, true),
+                    self.comparable_findings(after, false),
+                    "Unexpected finding delta in {}",
+                    self.path
+                );
+            } else {
+                assert!(
+                    original_snapshot["files"][index] == overflow_snapshot["files"][index],
+                    "Unrelated report changed: {}",
+                    before.path
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SoakChecks {
     files: usize,
@@ -117,7 +222,7 @@ struct SoakChecks {
     new_split_errors: usize,
 }
 
-fn soak_checks(report: &ProjectReport, path: &str, offset: usize) -> SoakChecks {
+fn soak_checks(report: &ProjectReport, edit: &SplitEdit<'_>) -> SoakChecks {
     let mut checks = SoakChecks {
         files: report.files.len(),
         covered: report.stats.checked_functions + report.stats.reused_functions,
@@ -130,8 +235,8 @@ fn soak_checks(report: &ProjectReport, path: &str, offset: usize) -> SoakChecks 
             checks.errors += usize::from(finding.severity == "error");
             if finding.code == "PNX2801" {
                 checks.range_errors += 1;
-                if file.path == path && finding.span.start.offset == offset {
-                    assert_eq!(finding.span.end.offset, offset + OVERFLOW_LIMIT.len());
+                if file.path == edit.path && edit.is_overflow(finding) {
+                    assert_eq!(finding.span, edit.overflow_span());
                     assert_eq!(finding.severity, "error");
                     assert_eq!(
                         finding.contract.as_ref().map(|origin| origin.name.as_str()),
@@ -143,6 +248,19 @@ fn soak_checks(report: &ProjectReport, path: &str, offset: usize) -> SoakChecks 
         }
     }
     checks
+}
+
+fn assert_same_file_coverage(expected: &ProjectReport, actual: &ProjectReport) {
+    assert_eq!(expected.files.len(), actual.files.len());
+    for (before, after) in expected.files.iter().zip(&actual.files) {
+        assert_eq!(before.path, after.path);
+        assert_eq!(
+            before.stats.checked_functions + before.stats.reused_functions,
+            after.stats.checked_functions + after.stats.reused_functions,
+            "Coverage changed in {}",
+            before.path
+        );
+    }
 }
 
 #[derive(Default)]
@@ -195,6 +313,15 @@ fn soak(
         .filter(|_| sites.next().is_none())
         .ok_or("Expected one stock split call in clojure-lsp feature/rename.clj")?;
     let offset = call + SPLIT_EXPR.len() - "2)".len();
+    let prefix = &source[..offset];
+    let split_edit = SplitEdit {
+        path,
+        start: Position {
+            offset,
+            line: prefix.lines().count(),
+            column: prefix.lines().last().unwrap().chars().count() + 1,
+        },
+    };
     let mut edited = source.to_owned();
     edited.replace_range(offset..offset + 1, OVERFLOW_LIMIT);
     let mut changed = input.to_vec();
@@ -209,8 +336,8 @@ fn soak(
         .with_unannotated_bodies(true)
         .check_project(&changed, None);
     let expected = [
-        soak_checks(&overflow, path, offset),
-        soak_checks(&original, path, offset),
+        soak_checks(&overflow, &split_edit),
+        soak_checks(&original, &split_edit),
     ];
     assert_eq!(expected[0].new_split_errors, 1, "{:?}", expected[0]);
     assert_eq!(expected[1].new_split_errors, 0, "{:?}", expected[1]);
@@ -220,6 +347,8 @@ fn soak(
     assert_eq!(expected[0].errors, expected[1].errors + 1);
 
     let references = [stable_report(&overflow), stable_report(&original)];
+    split_edit
+        .assert_only_overflow_changed((&original, &references[1]), (&overflow, &references[0]));
     let cold_us = json!({
         "original": original.stats.elapsed_us,
         "overflow": overflow.stats.elapsed_us,
@@ -230,8 +359,9 @@ fn soak(
         let phase = step % 2;
         let report = session.check_project(snapshots[phase], None);
         phases[phase].record(&report);
+        assert_same_file_coverage(&original, &report);
         assert_eq!(
-            soak_checks(&report, path, offset),
+            soak_checks(&report, &split_edit),
             expected[phase],
             "Soak checks changed at edit {}",
             step + 1
@@ -341,4 +471,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         }))?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soak_preserves_coverage_and_unrelated_findings_when_offsets_move() {
+        let input = [
+            Source {
+                path: "pilot/lib/src/clojure_lsp/feature/rename.clj",
+                source: r#"(ns pilot.rename (:require [clojure.string :as string]))
+(defn ident-split [ident-conformed]
+  (string/split ident-conformed #"/" 2)) (defn same-line [] (inc "same line"))
+(defn other [] (inc "following line"))
+"#,
+            },
+            Source {
+                path: "pilot/lib/src/clojure_lsp/other.clj",
+                source: "(ns pilot.other) (defn other [x] (inc x))",
+            },
+        ];
+        soak(&input, 6, 2).unwrap();
+    }
 }

@@ -36,6 +36,24 @@ The lint results use source `parenox-lint`, skip reader findings the
 checker already publishes, and are reused while the buffer is unchanged.
 Closing a document clears both sets of diagnostics.
 
+## Completing an empty require
+
+Inside a top-level `ns`, completion can insert a project namespace
+after `(:require ` or immediately inside the libspec vector, even if
+the form has no closing delimiters. It inserts only the name; it does
+not change the alias, surrounding whitespace or any neighboring form.
+
+On Clojure LSP `1e93ac5`, the test completes
+`clojure-lsp.feature.file-management` in two unsaved versions of
+`signature_help.clj`: one stops at the opening bracket, and one keeps
+the alias and the rest of the file. In the second version applying
+the edit restores the exact original bytes. A separate CRLF fixture
+checks the UTF-16 insertion point after a supplementary character.
+
+```sh
+cargo test --locked --test lsp require_completion -- --include-ignored
+```
+
 ## Live lint on Clojure LSP source
 
 On Clojure LSP `1e93ac5`, the test opens `lib/src/clojure_lsp/feature/signature_help.clj`

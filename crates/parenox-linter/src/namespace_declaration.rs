@@ -37,7 +37,7 @@ pub(super) fn single_namespace(forms: &[Form]) -> Option<&str> {
 
 // Only select scoped levels for recognized declaration shapes. Failing this
 // check is not a lint finding; ordinary rules still inspect the same forms.
-fn static_clause(form: &Form) -> bool {
+pub(super) fn static_clause(form: &Form) -> bool {
     let Kind::List(items) = &form.without_metadata().kind else {
         return false;
     };
@@ -105,7 +105,7 @@ fn symbols(form: &Form) -> bool {
     list_or_vector(form).is_some_and(|items| items.iter().all(simple_symbol))
 }
 
-fn list_or_vector(form: &Form) -> Option<&[Form]> {
+pub(super) fn list_or_vector(form: &Form) -> Option<&[Form]> {
     match &form.without_metadata().kind {
         Kind::List(items) | Kind::Vector(items) => Some(items),
         _ => None,

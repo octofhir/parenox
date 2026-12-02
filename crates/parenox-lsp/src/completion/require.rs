@@ -33,9 +33,9 @@ pub(super) fn target(token: &SyntaxToken) -> Option<Target> {
     refer(&parent, Some(token))
 }
 
-/// Find an insertion point between refer names, where both sides already
-/// separate tokens. Editing an existing name goes through `target` instead.
-pub(super) fn refer_gap(root: &SyntaxNode, offset: usize) -> Option<Target> {
+/// Find an insertion point where both sides already separate tokens.
+/// Editing an existing name goes through `target` instead.
+pub(super) fn gap(root: &SyntaxNode, offset: usize) -> Option<Target> {
     use SyntaxKind::*;
 
     let offset = u32::try_from(offset).ok()?.into();
@@ -57,6 +57,28 @@ pub(super) fn refer_gap(root: &SyntaxNode, offset: usize) -> Option<Target> {
         }
     }
 
+    if matches!(left.kind(), Whitespace | Comma)
+        && clause(&parent, ":require")
+        && forms(&parent, OpenParen)
+            .and_then(|mut items| items.next())
+            .is_some_and(|head| head.text_range().end() < offset)
+    {
+        return Some(Target::Namespace);
+    }
+    if parent
+        .parent()
+        .is_some_and(|enclosing| clause(&enclosing, ":require"))
+        && forms(&parent, OpenBracket).is_some_and(|mut items| {
+            items.next().is_none_or(|head| {
+                matches!(
+                    token_text(&head, Keyword),
+                    Some(":as" | ":as-alias" | ":refer" | ":rename")
+                ) && head.text_range().start() > offset
+            })
+        })
+    {
+        return Some(Target::Namespace);
+    }
     refer(&parent, None)
 }
 

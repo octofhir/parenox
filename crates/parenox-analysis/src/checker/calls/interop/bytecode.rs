@@ -747,6 +747,18 @@ fn reference_array(descriptor: &str) -> bool {
 
 fn method_result_type(class: &str, method: &JavaMember, result: &str, exact_static: bool) -> Type {
     if exact_static
+        && class == "java.nio.file.Paths"
+        && method.name == "get"
+        && method.descriptor.as_ref() == "(Ljava/net/URI;)Ljava/nio/file/Path;"
+    {
+        // The Java SE URI factory returns a Path on success. Its provider
+        // determines the concrete class, and virtual Path results are separate.
+        return Type::JvmObject {
+            class: "java.nio.file.Path".into(),
+            exact: false,
+        };
+    }
+    if exact_static
         && class == "java.security.MessageDigest"
         && method.name == "getInstance"
         && result == "Ljava/security/MessageDigest;"
