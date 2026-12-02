@@ -490,20 +490,25 @@ correctness, not a before/after speedup.
 with `bb` in an empty project. Both processes read the same files:
 [a small script](own-run/hello.clj), a generated `let` with 512
 successive bindings, an integer accumulator using `loop`/`recur`, and
-an accumulator that calls a captured closure on each iteration of a
-compiled function.
-Every timed launch must have identical stdout,
+two compiled accumulators: one calls a single-arity closure, the
+other calls fixed and variadic branches of a multi-arity closure. Both
+runtimes receive the same arguments in a temporary project with no
+executables on `PATH`. Every timed launch must have identical stdout,
 empty stderr and exit 0. The order alternates; the filesystem cache is
 warm but every launch starts a new process.
 
 The benchmark now separates launch to the first `:ready` line from
 `:ready` to the result line, and also reports time through process exit.
-These are observed from the parent, so they include pipe overhead. A
-runtime may read or compile code on either side of the marker; the work
-interval is not an isolated instruction throughput measurement.
+The parent times each interval for each launch; it does not subtract
+aggregate startup times from total times. A runtime may read or
+compile code on either side of the marker. Both intervals include
+pipe overhead, and the parent can read both lines together on very
+short workloads. The work interval is not a CPU time or an instruction
+throughput measurement.
 
-On macOS 26.7.1 arm64, `just bench-own-run /path/to/bb 30 512 100000`
-gave these medians with Babashka 1.13.228:
+Before the multi-arity scenario was added,
+`just bench-own-run /path/to/bb 30 512 100000` gave these medians on
+macOS 26.7.1 arm64 with Babashka 1.13.228:
 
 | Script | Startup, Parenox / Babashka | Work, Parenox / Babashka |
 |---|---:|---:|

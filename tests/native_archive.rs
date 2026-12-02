@@ -92,6 +92,76 @@ fn published_cached_pliers_maven_matches_the_pinned_jvm_without_java() {
 }
 
 #[test]
+#[ignore = "requires PARENOX_MEDLEY_MAVEN_CACHE with the published Medley JAR/POM and the pinned Clojure CLI cache"]
+fn published_cached_medley_maven() {
+    let seed = PathBuf::from(
+        std::env::var_os("PARENOX_MEDLEY_MAVEN_CACHE").expect("PARENOX_MEDLEY_MAVEN_CACHE"),
+    );
+    let workspace = Workspace::new("cached-medley");
+    let repository = workspace.0.join("repository");
+    for (stem, jar) in [
+        ("dev/weavejester/medley/1.9.0/medley-1.9.0", true),
+        (
+            "org/clojure/clojure/1.13.0-alpha11/clojure-1.13.0-alpha11",
+            true,
+        ),
+        ("org/clojure/spec.alpha/0.6.249/spec.alpha-0.6.249", true),
+        (
+            "org/clojure/core.specs.alpha/0.6.148-alpha12/core.specs.alpha-0.6.148-alpha12",
+            true,
+        ),
+        ("org/clojure/pom.contrib/1.4.0/pom.contrib-1.4.0", false),
+        ("org/clojure/pom.contrib/1.4.5/pom.contrib-1.4.5", false),
+    ] {
+        let pom = format!("{stem}.pom");
+        let target = repository.join(&pom);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(seed.join(pom), target).unwrap();
+        if jar {
+            let jar = format!("{stem}.jar");
+            fs::copy(seed.join(&jar), repository.join(jar)).unwrap();
+        }
+    }
+    let empty_repo = format!("file:{}/", workspace.0.join("empty").display());
+    fs::write(
+        workspace.0.join("deps.edn"),
+        format!(
+            r#"{{:mvn/local-repo "repository"
+                  :mvn/repos {{"central" {{:url {empty_repo:?}}} "clojars" {{:url {empty_repo:?}}}}}
+                  :deps {{org.clojure/clojure {{:mvn/version "1.13.0-alpha11"}}
+                          dev.weavejester/medley {{:mvn/version "1.9.0"}}}}}}"#,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        workspace.0.join("probe.clj"),
+        "(ns demo.medley (:require [medley.core :as medley]))\n\
+         (prn (medley/find-first even? [1 2 3]))\n",
+    )
+    .unwrap();
+    let clj_config = workspace.0.join("clj-config");
+    fs::create_dir(&clj_config).unwrap();
+    let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&workspace.0)
+        .env("CLJ_CONFIG", clj_config)
+        .args(["run", "--backend", "jvm", "probe.clj"])
+        .output()
+        .unwrap();
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert_eq!(jvm.stdout, b"2\n");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+
+    let own = workspace.run_args("parenox", &["--offline", "probe.clj"]);
+    assert_eq!(own.status.code(), Some(1), "{own:?}");
+    assert!(own.stdout.is_empty(), "{own:?}");
+    let error = String::from_utf8_lossy(&own.stderr);
+    assert!(
+        error.contains("medley-1.9.0.jar!/medley/core.cljc:17:12: Unsupported function or macro: ensure-reduced"),
+        "{error}"
+    );
+}
+
+#[test]
 #[ignore = "requires PARENOX_PLIERS_MAVEN_CACHE with the published Pliers JAR/POM and the pinned Clojure CLI cache"]
 fn published_pliers_main_alias_matches_the_pinned_jvm_without_java() {
     let workspace = cached_pliers_workspace(

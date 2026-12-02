@@ -77,9 +77,11 @@ fn reads_only_literal_compile_and_runtime_dependencies_in_a_published_pom_shape(
         r#"<packaging>jar</packaging>
         <build><sourceDirectory>src</sourceDirectory></build>
         <repositories><repository><id>unused</id><url>https://example.invalid</url></repository></repositories>
+        <dependencyManagement><dependencies/></dependencyManagement>
         <dependencies>
           <dependency><groupId>org.clojure</groupId><artifactId>clojure</artifactId><version>1.11.1</version></dependency>
           <dependency><groupId>dev.app</groupId><artifactId>common</artifactId><version>2.0</version><scope>runtime</scope></dependency>
+          <dependency><groupId>org.clojure</groupId><artifactId>clojurescript</artifactId><version>1.10.439</version><scope>provided</scope></dependency>
           <dependency><groupId>dev.app</groupId><artifactId>test-lib</artifactId><version>${test.lib}</version><scope>test</scope></dependency>
         </dependencies>"#,
     );
@@ -158,13 +160,7 @@ fn rejects_bad_identity_and_inherited_or_ambiguous_pom_models() {
     .unwrap();
     assert!(cache.error().contains("POM coordinates do not match"));
 
-    for element in [
-        "parent",
-        "profiles",
-        "dependencyManagement",
-        "distributionManagement",
-        "properties",
-    ] {
+    for element in ["parent", "profiles", "distributionManagement", "properties"] {
         cache.put_pom(&format!("<{element}/>"));
         let error = cache.error();
         assert!(
@@ -179,14 +175,36 @@ fn rejects_bad_identity_and_inherited_or_ambiguous_pom_models() {
 }
 
 #[test]
+fn rejects_nonempty_or_malformed_dependency_management() {
+    let cache = Cache::new();
+    cache.put_jar();
+    for (contents, expected) in [
+        (
+            "<dependencies><dependency/></dependencies>",
+            "unsupported POM project element <dependencyManagement>",
+        ),
+        (
+            "<dependencies/><dependencies/>",
+            "unsupported POM project element <dependencyManagement>",
+        ),
+        (
+            "<dependencies>oops</dependencies>",
+            "unexpected POM text inside <dependencies>",
+        ),
+    ] {
+        cache.put_pom(&format!(
+            "<dependencyManagement>{contents}</dependencyManagement>"
+        ));
+        let error = cache.error();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn rejects_unsupported_effective_dependency_scopes_modifiers_and_versions() {
     let cache = Cache::new();
     cache.put_jar();
     for (fields, expected) in [
-        (
-            "<scope>provided</scope>",
-            "unsupported Maven dependency scope provided",
-        ),
         (
             "<scope>system</scope>",
             "unsupported Maven dependency scope system",

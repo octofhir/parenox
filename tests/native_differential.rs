@@ -10,9 +10,9 @@ const ROUNDS: usize = 64;
 struct Project(PathBuf);
 
 impl Project {
-    fn new() -> Self {
+    fn new(name: &str) -> Self {
         let directory = std::env::temp_dir().join(format!(
-            "parenox-native-differential-{}",
+            "parenox-native-differential-{name}-{}",
             std::process::id()
         ));
         fs::create_dir(&directory).unwrap();
@@ -21,6 +21,11 @@ impl Project {
             fs::create_dir(project.0.join(dir)).unwrap();
         }
 
+        project
+    }
+
+    fn pinned(name: &str) -> Self {
+        let project = Self::new(name);
         // Use the ordinary Maven cache by default, or an explicitly seeded
         // one. The empty local repositories prevent fetching missing files.
         let cache = std::env::var_os("PARENOX_DIFFERENTIAL_MAVEN_CACHE")
@@ -51,7 +56,7 @@ impl Project {
         command
     }
 
-    fn run(&self, backend: &str) -> Output {
+    fn run(&self, backend: &str, args: &[&str]) -> Output {
         let mut command = self.cli();
         command.args(["run", "--backend", backend, "--timeout-ms", "30000"]);
         if backend == "parenox" {
@@ -62,7 +67,11 @@ impl Project {
         } else {
             command.env("CLJ_CONFIG", self.0.join("clj-config"));
         }
-        command.arg(SCRIPT).output().unwrap()
+        command.arg(SCRIPT);
+        if !args.is_empty() {
+            command.arg("--").args(args);
+        }
+        command.output().unwrap()
     }
 
     fn format(&self) -> Vec<u8> {
@@ -168,10 +177,10 @@ fn assert_same(stage: &str, expected: &Output, actual: &Output, cases: &[String]
 #[test]
 #[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
 fn generated_native_cases_match_pinned_jvm_before_and_after_formatting() {
-    let project = Project::new();
+    let project = Project::pinned("generated");
     let (source, cases) = generate();
     fs::write(project.0.join(SCRIPT), &source).unwrap();
-    let jvm = project.run("jvm");
+    let jvm = project.run("jvm", &[]);
     assert!(
         jvm.status.success() && jvm.stderr.is_empty(),
         "pinned JVM failed; last case output: {:?}; stderr: {}",
@@ -182,7 +191,7 @@ fn generated_native_cases_match_pinned_jvm_before_and_after_formatting() {
     assert_same(
         "original native script",
         &jvm,
-        &project.run("parenox"),
+        &project.run("parenox", &[]),
         &cases,
     );
 
@@ -192,12 +201,12 @@ fn generated_native_cases_match_pinned_jvm_before_and_after_formatting() {
         source.as_bytes(),
         "fixture was already formatted"
     );
-    let jvm_after = project.run("jvm");
+    let jvm_after = project.run("jvm", &[]);
     assert_same("formatted JVM script", &jvm, &jvm_after, &cases);
     assert_same(
         "formatted native script",
         &jvm_after,
-        &project.run("parenox"),
+        &project.run("parenox", &[]),
         &cases,
     );
     assert_eq!(
@@ -205,4 +214,120 @@ fn generated_native_cases_match_pinned_jvm_before_and_after_formatting() {
         formatted,
         "a second --write changed the generated script"
     );
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn multi_arity_calls_match_pinned_jvm() {
+    let project = Project::pinned("multi-arity");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-multi-arity.clj"),
+    )
+    .unwrap();
+    let args = ["two words", "", "--flag", "λ🙂"];
+    let jvm = project.run("jvm", &args);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:zero [:fixed \"x\"] [:variadic \"x\" (nil \"y\")]]\n",
+            "(\"two words\" \"\" \"--flag\" \"λ🙂\")\n",
+            "[[:left \"outer\" \"outer\"] [:left 0 \"outer\"] [:right 3 4 \"inner\"]]\n",
+            "12502500\n",
+            "(:a :b)\n",
+            "nil\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &args);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn multi_arity_failures_match_pinned_jvm() {
+    let project = Project::pinned("multi-arity-errors");
+    for (fixture, expected_output, diagnostic) in [
+        (
+            include_str!("fixtures/native-multi-arity-wrong.clj"),
+            b":target\n:first-argument\n:second-argument\n".as_slice(),
+            "Wrong number of args (2) passed to:",
+        ),
+        (
+            include_str!("fixtures/native-multi-arity-duplicate.clj"),
+            b"".as_slice(),
+            "Can't have 2 overloads with same arity",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), fixture).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{jvm:?}");
+        assert_eq!(own.status, jvm.status, "{own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+        // Exception classes, names and report paths are backend-specific.
+        for output in [jvm, own] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(diagnostic), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn offline_runtime_scope_is_not_treated_as_provided() {
+    for (scope, accepted) in [("provided", true), ("runtime", false)] {
+        let project = Project::new(scope);
+        let release = project.0.join("repository/demo/scoped/1.0");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(
+            project.0.join("deps.edn"),
+            r#"{:mvn/local-repo "repository" :deps {demo/scoped {:mvn/version "1.0"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            release.join("scoped-1.0.pom"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId>\
+                 <artifactId>scoped</artifactId><version>1.0</version>\
+                 <dependencyManagement><dependencies/></dependencyManagement>\
+                 <dependencies><dependency><groupId>demo</groupId><artifactId>base</artifactId>\
+                 <version>1.0</version><scope>{scope}</scope></dependency></dependencies></project>"
+            ),
+        )
+        .unwrap();
+        let mut jar =
+            zip::ZipWriter::new(fs::File::create(release.join("scoped-1.0.jar")).unwrap());
+        jar.start_file("demo/scoped.clj", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut jar, b"(ns demo.scoped)\n(def result :loaded)").unwrap();
+        jar.finish().unwrap();
+        fs::write(
+            project.0.join(SCRIPT),
+            "(ns probe (:require [demo.scoped :as scoped]))\n(prn scoped/result)\n",
+        )
+        .unwrap();
+
+        let output = project.run("parenox", &[]);
+        if accepted {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(output.stdout, b":loaded\n");
+            assert!(output.stderr.is_empty(), "{output:?}");
+        } else {
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains(
+                    "Unsupported transitive Maven dependency demo/base 1.0 in demo/scoped 1.0"
+                ),
+                "{diagnostic}"
+            );
+        }
+        assert!(!project.0.join("repository/demo/base").exists());
+    }
 }

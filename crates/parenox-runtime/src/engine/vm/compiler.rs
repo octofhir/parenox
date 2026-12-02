@@ -4,7 +4,7 @@ use std::sync::Arc;
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    Arity, Builtin, Evaluation, Function, Instruction, Op, Prototype, RunError, Slot, Value,
+    Arity, Builtin, Evaluation, Function, Instruction, Method, Op, Prototype, RunError, Slot, Value,
 };
 use crate::engine::{binding_name, macros::Rewrite, map_pairs, recur, symbol_location};
 
@@ -69,81 +69,38 @@ impl<'a> Context<'a, '_, '_, '_> {
             }
             _ => (None, forms),
         };
-        let forms = match forms {
-            [
-                Form {
-                    kind: Kind::List(clause),
-                    ..
-                },
-            ] => clause,
-            _ => forms,
-        };
-        let Some((params, body)) = forms.split_first() else {
+        let Some(head) = forms.first() else {
             return Err(self.eval.error(span, "fn requires a parameter vector"));
         };
-        let Kind::Vector(params_vec) = &params.kind else {
-            return Err(self.eval.error(
-                params.span,
-                "Parenox does not support multiple arities or metadata on function signatures; expected a parameter vector",
-            ));
-        };
-        let (required, rest) = match params_vec
-            .iter()
-            .position(|param| matches!(&param.kind, Kind::Symbol(name) if name == "&"))
-        {
-            Some(marker) => {
-                let [rest] = &params_vec[marker + 1..] else {
-                    return Err(self.eval.error(
-                        params_vec[marker].span,
-                        "Parenox requires exactly one rest parameter after &",
-                    ));
-                };
-                (&params_vec[..marker], Some(rest))
+        let (first, overloads) = match &head.kind {
+            Kind::Vector(_) => (forms, &[][..]),
+            Kind::List(first) => (&first[..], &forms[1..]),
+            _ => {
+                return Err(self
+                    .eval
+                    .error(head.span, "fn requires a parameter vector or arity clauses"));
             }
-            None => (&params_vec[..], None),
-        };
-        if required.len() > MAX_ARITY {
-            return Err(self
-                .eval
-                .error(params.span, "Parenox supports up to 20 fixed parameters"));
-        }
-        if let [map, _, ..] = body
-            && let Kind::Map(entries) = &map.kind
-            && entries.iter().step_by(2).any(
-                |key| matches!(&key.kind, Kind::Keyword(name) if name == ":pre" || name == ":post"),
-            )
-        {
-            return Err(self.eval.error(
-                map.span,
-                "Parenox does not support function pre/post conditions",
-            ));
-        }
-        let arity = if rest.is_some() {
-            Arity::Variadic(required.len())
-        } else {
-            Arity::Fixed(required.len())
         };
         let mut compiler = Compiler {
             cx: self,
             enclosing,
             code: Vec::new(),
-            locals: this
-                .into_iter()
-                .map(|name| (name.to_owned(), Slot::This))
-                .collect(),
+            locals: Vec::new(),
             local_count: 0,
             captures: Vec::new(),
-            arity,
+            recur_arity: 0,
         };
-        for param in required.iter().chain(rest) {
-            let name = binding_name(param).ok_or_else(|| {
-                self.eval
-                    .error(param.span, "Parenox requires simple symbol parameters")
-            })?;
-            compiler.bind(name);
+        let first = compiler.method(first, head.span, this, std::iter::empty())?;
+        let mut methods = Vec::<Method>::new();
+        for overload in overloads {
+            let Kind::List(clause) = &overload.kind else {
+                return Err(self
+                    .eval
+                    .error(overload.span, "fn requires an arity clause"));
+            };
+            let previous = std::iter::once(first).chain(methods.iter().copied());
+            methods.push(compiler.method(clause, overload.span, this, previous)?);
         }
-        compiler.body(body, true, span)?;
-        compiler.emit(Op::Return, span);
         Ok(Prototype {
             captures: compiler
                 .captures
@@ -153,10 +110,27 @@ impl<'a> Context<'a, '_, '_, '_> {
             function: Arc::new(Function {
                 name: this.or(var).unwrap_or("<anonymous>").into(),
                 path: self.path.clone(),
-                arity,
+                first,
+                overloads: methods,
                 code: compiler.code,
             }),
         })
+    }
+}
+
+fn check_overload(arity: Arity, previous: Arity) -> Result<(), &'static str> {
+    match (arity, previous) {
+        (Arity::Fixed(a), Arity::Fixed(b)) if a == b => {
+            Err("Can't have 2 overloads with same arity")
+        }
+        (Arity::Variadic(_), Arity::Variadic(_)) => Err("Can't have more than 1 variadic overload"),
+        (Arity::Fixed(fixed), Arity::Variadic(variadic))
+        | (Arity::Variadic(variadic), Arity::Fixed(fixed))
+            if fixed > variadic =>
+        {
+            Err("Can't have fixed arity function with more params than variadic function")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -167,7 +141,7 @@ struct Compiler<'a, 'borrow, 'eval, 'session, 'log> {
     locals: Vec<(String, Slot)>,
     local_count: usize,
     captures: Vec<(Arc<str>, Slot)>,
-    arity: Arity,
+    recur_arity: usize,
 }
 
 impl Lexical for Compiler<'_, '_, '_, '_, '_> {
@@ -206,6 +180,78 @@ impl Name {
 }
 
 impl<'a> Compiler<'a, '_, '_, '_, '_> {
+    fn method(
+        &mut self,
+        forms: &[Form],
+        span: Span,
+        this: Option<&str>,
+        previous: impl Iterator<Item = Method>,
+    ) -> Result<Method, RunError> {
+        let eval = self.cx.eval;
+        let Some((params, body)) = forms.split_first() else {
+            return Err(eval.error(span, "fn requires a parameter vector"));
+        };
+        let Kind::Vector(params_vec) = &params.kind else {
+            return Err(eval.error(params.span, "fn requires a parameter vector"));
+        };
+        let (required, rest) = match params_vec
+            .iter()
+            .position(|param| matches!(&param.kind, Kind::Symbol(name) if name == "&"))
+        {
+            Some(marker) => {
+                let [rest] = &params_vec[marker + 1..] else {
+                    return Err(eval.error(
+                        params_vec[marker].span,
+                        "Parenox requires exactly one rest parameter after &",
+                    ));
+                };
+                (&params_vec[..marker], Some(rest))
+            }
+            None => (&params_vec[..], None),
+        };
+        if required.len() > MAX_ARITY {
+            return Err(eval.error(params.span, "Parenox supports up to 20 fixed parameters"));
+        }
+        if let [map, _, ..] = body
+            && let Kind::Map(entries) = &map.kind
+            && entries.iter().step_by(2).any(
+                |key| matches!(&key.kind, Kind::Keyword(name) if name == ":pre" || name == ":post"),
+            )
+        {
+            return Err(eval.error(
+                map.span,
+                "Parenox does not support function pre/post conditions",
+            ));
+        }
+
+        let arity = if rest.is_some() {
+            Arity::Variadic(required.len())
+        } else {
+            Arity::Fixed(required.len())
+        };
+        for method in previous {
+            check_overload(arity, method.arity).map_err(|message| eval.error(span, message))?;
+        }
+
+        // Every clause has its own locals, but the closure shares captures across clauses.
+        self.locals.clear();
+        self.local_count = 0;
+        self.recur_arity = arity.slots();
+        if let Some(name) = this {
+            self.locals.push((name.to_owned(), Slot::This));
+        }
+        for param in required.iter().chain(rest) {
+            let name = binding_name(param).ok_or_else(|| {
+                eval.error(param.span, "Parenox requires simple symbol parameters")
+            })?;
+            self.bind(name);
+        }
+        let entry = self.code.len();
+        self.body(body, true, span)?;
+        self.emit(Op::Return, span);
+        Ok(Method { arity, entry })
+    }
+
     fn resolve(&mut self, symbol: &str) -> Option<Name> {
         let (namespace, name) = symbol_location(symbol);
         if namespace.is_none()
@@ -339,12 +385,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 "let*" => return self.bindings(args, span, tail),
                 "fn*" => return self.closure(args, head.span),
                 "recur" => {
-                    let Arity::Fixed(arity) = self.arity else {
-                        return Err(eval.error(
-                            head.span,
-                            "Parenox does not support recur in variadic functions",
-                        ));
-                    };
+                    let arity = self.recur_arity;
                     recur::check_arity(tail.then_some(arity), args.len())
                         .map_err(|message| eval.error(head.span, message))?;
                     self.expressions(args)?;

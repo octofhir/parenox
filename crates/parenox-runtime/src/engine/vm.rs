@@ -36,12 +36,42 @@ enum Arity {
     Variadic(usize),
 }
 
+impl Arity {
+    fn slots(self) -> usize {
+        match self {
+            Self::Fixed(required) => required,
+            Self::Variadic(required) => required + 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Method {
+    arity: Arity,
+    entry: usize,
+}
+
 #[derive(Debug)]
 struct Function {
     name: Arc<str>,
     path: Arc<str>,
-    arity: Arity,
+    first: Method,
+    overloads: Vec<Method>,
     code: Vec<Instruction>,
+}
+
+impl Function {
+    fn select(&self, count: usize) -> Option<Method> {
+        let mut variadic = None;
+        for method in std::iter::once(self.first).chain(self.overloads.iter().copied()) {
+            match method.arity {
+                Arity::Fixed(required) if count == required => return Some(method),
+                Arity::Variadic(required) if count >= required => variadic = Some(method),
+                _ => {}
+            }
+        }
+        variadic
+    }
 }
 
 #[derive(Debug)]
@@ -116,24 +146,21 @@ enum Op {
 struct Frame {
     closure: Arc<Closure>,
     pc: usize,
+    entry: usize,
     base: usize,
     locals: Vec<Value>,
 }
 
 impl Frame {
     fn new(closure: Arc<Closure>, mut locals: Vec<Value>, base: usize) -> Result<Self, String> {
-        let accepts = match closure.function.arity {
-            Arity::Fixed(required) => locals.len() == required,
-            Arity::Variadic(required) => locals.len() >= required,
-        };
-        if !accepts {
-            return Err(format!(
+        let method = closure.function.select(locals.len()).ok_or_else(|| {
+            format!(
                 "Wrong number of args ({}) passed to: {}",
                 locals.len(),
                 closure.function.name
-            ));
-        }
-        if let Arity::Variadic(required) = closure.function.arity {
+            )
+        })?;
+        if let Arity::Variadic(required) = method.arity {
             let rest = locals.split_off(required);
             locals.push(if rest.is_empty() {
                 Value::Nil
@@ -143,7 +170,8 @@ impl Frame {
         }
         Ok(Self {
             closure,
-            pc: 0,
+            pc: method.entry,
+            entry: method.entry,
             base,
             locals,
         })
@@ -320,7 +348,7 @@ fn run_instructions<const TIMED: bool>(
                 debug_assert_eq!(stack.len(), frame.base + arity);
                 frame.locals.clear();
                 frame.locals.extend(stack.drain(frame.base..));
-                frame.pc = 0;
+                frame.pc = frame.entry;
             }
             Op::Return => {
                 debug_assert_eq!(stack.len(), frame.base + 1);

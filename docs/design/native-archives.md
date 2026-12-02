@@ -74,9 +74,11 @@ pairs for Clojure `1.13.0-alpha11`, `spec.alpha` `0.6.249` and
 This is not Maven resolution in general. It accepts fixed non-snapshot
 versions and flat POMs with no compile/runtime dependency except Clojure
 at the pin or an older stable 1.x release. It rejects missing cache files
-when offline, parent POMs, profiles, dependency management and other transitive
-dependencies. POMs use a bounded XML parser with DTDs disabled, rather
-than an ad hoc text scan; nothing in the POM is executed.
+when offline, parent POMs, profiles, nonempty dependency management and
+other transitive dependencies. Empty dependency management blocks emitted
+by Leiningen are accepted. Dependencies scoped to `provided` or `test`
+are not inherited by consumers. POMs use a bounded XML parser with DTDs
+disabled, rather than an ad hoc text scan; nothing in the POM is executed.
 
 ## Published package parity
 
@@ -119,7 +121,25 @@ a lint warning. After repairing both, `fmt --write` and `fmt --check`
 agree. Running the alias with an empty executable search path prints
 `[("preset" "from CLI") 42]`, matching the pinned JVM with status 0.
 
-## Published artifact probe
+## Published artifact probes
+
+[Medley 1.9.0](https://clojars.org/dev.weavejester/medley/versions/1.9.0)
+uses an empty dependency management block and declares ClojureScript as
+`provided`. To reproduce the source loading boundary using an ordinary
+`dev.weavejester/medley {:mvn/version "1.9.0"}` coordinate, seed a disposable
+Maven cache with the pinned JVM artifacts and the published Medley JAR/POM:
+
+- JAR SHA-256: `78d9598cd6eec467a54c464b2fb8020bcc5120ad484aa795f7f0aa7b3b183e13`
+- POM SHA-256: `9c0c57560ea60737e85e185c9245ac7478fe47fa716002680413591b778affe5`
+
+```sh
+PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
+  cargo test --locked --test native_archive published_cached_medley_maven -- --ignored
+```
+
+JVM Clojure prints `2` from `find-first`. Native Parenox reaches
+`ensure-reduced` at `medley/core.cljc:17:12` and exits 1. The Maven
+coordinate resolves, but the library is not runnable on the native backend.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)
 is one of the dependencies declared by the pinned Clojure LSP project.

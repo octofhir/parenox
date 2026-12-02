@@ -60,9 +60,9 @@ fn launch(
     let mut command = Command::new(executable);
     command
         .current_dir(root)
-        .env_remove("BABASHKA_PRELOADS")
-        .env_remove("BABASHKA_CLASSPATH")
-        .env_remove("JAVA_HOME");
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", root.join("empty"));
     if parenox {
         command.args(["run", "--backend", "parenox"]);
         if let Some(timeout) = timeout_ms {
@@ -148,6 +148,7 @@ fn main() -> Result<()> {
     let total = loop_iterations * (loop_iterations - 1) / 2;
     let loop_total = i64::try_from(total)?;
     let closure_total = i64::try_from(total + 3 * loop_iterations)?;
+    let multi_arity_total = i64::try_from(3 * total + 14 * loop_iterations)?;
     let parenox = options.binary.canonicalize()?;
     let babashka = options.babashka.canonicalize()?;
     let version = Command::new(&babashka).arg("--version").output()?;
@@ -156,6 +157,7 @@ fn main() -> Result<()> {
     }
     let workspace = Workspace::new()?;
     let root = &workspace.0;
+    fs::create_dir(root.join("empty"))?;
     fs::write(
         root.join("hello.clj"),
         concat!(
@@ -186,15 +188,33 @@ fn main() -> Result<()> {
                (prn (sum 0 0)))\n"
         ),
     )?;
+    fs::write(
+        root.join("multi-arity.clj"),
+        format!(
+            r#"(prn :ready)
+(let [offset 3
+      add (fn ([x] (+ x offset))
+            ([x y] (+ x y offset))
+            ([x y & xs] (+ x y (count xs) offset)))
+      sum (fn [i total]
+            (if (< i {loop_iterations})
+              (recur (inc i) (+ total (add i) (add i 2) (add i 2 :extra)))
+              total))]
+  (prn (sum 0 0)))
+"#
+        ),
+    )?;
     let checksum = format!("[{} \"two words\"]\n", options.bindings);
     let loop_checksum = format!("{loop_total}\n");
     let closure_checksum = format!("{closure_total}\n");
+    let multi_arity_checksum = format!("{multi_arity_total}\n");
     let mut results = Vec::new();
     for (script, expected) in [
         ("hello.clj", b"[42 \"two words\" 2]\n".as_slice()),
         ("bindings.clj", checksum.as_bytes()),
         ("loop.clj", loop_checksum.as_bytes()),
         ("closures.clj", closure_checksum.as_bytes()),
+        ("multi-arity.clj", multi_arity_checksum.as_bytes()),
     ] {
         launch(
             &parenox,
