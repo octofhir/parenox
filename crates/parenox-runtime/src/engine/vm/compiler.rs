@@ -492,6 +492,9 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     Some("let") => return self.bindings(args, span, tail, BindingForm::Let),
                     Some("loop") => return self.bindings(args, span, tail, BindingForm::Loop),
                     Some("letfn") => return self.letfn(args, span, tail),
+                    Some("vswap!") => {
+                        return self.expand(Rewrite::SwapVolatile, head.span, args, false);
+                    }
                     Some(core @ ("if-let" | "when-let")) => {
                         return self.conditional_let(core, args, span, tail);
                     }

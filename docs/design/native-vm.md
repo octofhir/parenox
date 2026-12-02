@@ -358,6 +358,30 @@ depth limits as for persistent maps apply. Transient vectors, sets,
 promotion to larger maps and `get-in` through a transient are not
 supported.
 
+## Volatile cells
+
+`(volatile! value)` allocates a cell. `deref` and `` read it
+without forcing the value. `(vreset! cell value)` replaces and returns
+the value, including `nil` or `false`. Aliases share updates and compare
+by cell identity. These three functions can be passed as values.
+
+`(vswap! cell-expr f args...)` is a macro, not a function value. It
+evaluates `cell-expr` once for the destination, evaluates `f`, reads
+the cell produced by a second evaluation of `cell-expr`, then evaluates
+the extra arguments. It calls `f` with the snapshot and those arguments
+and writes and returns the result. A failed callback skips the final
+write but does not undo earlier side effects. The callback uses ordinary
+VM dispatch and its existing frame and time limits. Compiled bodies
+reject a malformed swap before execution. Interpreted forms that are
+validated on demand can run earlier expressions before reaching that
+error.
+
+Cells are session-owned, with at most 1024 allocations per session. A
+handle does not own its cell, so a cell can hold a collection or closure
+that refers back to it without an owning cycle. There is no reclamation
+before the session ends. Printing a cell and using timed `deref` are
+unsupported; native `deref` in this slice reads volatile cells only.
+
 ## JVM class values
 
 The native runner recognizes `java.lang.Object`, `Class`, `Long`,

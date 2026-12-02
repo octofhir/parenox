@@ -53,6 +53,9 @@ pub(super) enum Builtin {
     Transient,
     AssocMut,
     Persistent,
+    Volatile,
+    Deref,
+    Vreset,
     Meta,
     WithMeta,
     Reduce,
@@ -119,6 +122,9 @@ impl Builtin {
             "transient" => Self::Transient,
             "assoc!" => Self::AssocMut,
             "persistent!" => Self::Persistent,
+            "volatile!" => Self::Volatile,
+            "deref" => Self::Deref,
+            "vreset!" => Self::Vreset,
             "meta" => Self::Meta,
             "with-meta" => Self::WithMeta,
             "reduce" => Self::Reduce,
@@ -171,11 +177,16 @@ impl Builtin {
     }
 
     pub(super) fn writes_state(self) -> bool {
-        matches!(self, Self::Transient | Self::AssocMut | Self::Persistent)
+        matches!(
+            self,
+            Self::Transient | Self::AssocMut | Self::Persistent | Self::Volatile | Self::Vreset
+        )
     }
 
     pub(super) fn uses_state(self) -> bool {
-        self.writes_state() || self.consumes_lazy() || matches!(self, Self::Get | Self::Find)
+        self.writes_state()
+            || self.consumes_lazy()
+            || matches!(self, Self::Get | Self::Find | Self::Deref)
     }
 
     pub(super) fn apply_with_state(
@@ -185,6 +196,15 @@ impl Builtin {
         engine: &mut Engine,
     ) -> Result<Value, String> {
         match (self, args) {
+            (Self::Volatile, [value]) => engine.volatiles.create(value.clone()),
+            (Self::Volatile, _) => Err(arity("volatile!", args.len())),
+            (Self::Deref, [Value::Volatile(id)]) => Ok(engine.volatiles.get(*id).clone()),
+            (Self::Deref, [_]) => Err("Parenox deref requires a volatile".into()),
+            (Self::Deref, [_, _, _]) => Err("Parenox timed deref is unsupported".into()),
+            (Self::Deref, _) => Err(arity("deref", args.len())),
+            (Self::Vreset, [Value::Volatile(id), value]) => Ok(engine.volatiles.reset(*id, value)),
+            (Self::Vreset, [_, _]) => Err("Parenox vreset! requires a volatile".into()),
+            (Self::Vreset, _) => Err(arity("vreset!", args.len())),
             (Self::Transient, [Value::Map(map)]) => {
                 engine.transients.create(map).map(Value::TransientMap)
             }
@@ -499,6 +519,9 @@ impl Builtin {
                 [collection, keys @ ..] => update::dissoc(collection, keys),
                 _ => Err(arity("dissoc", args.len())),
             },
+            Self::Volatile | Self::Deref | Self::Vreset => {
+                unreachable!("volatile operations require session state")
+            }
             Self::Transient | Self::AssocMut | Self::Persistent => {
                 unreachable!("transient operations require session state")
             }

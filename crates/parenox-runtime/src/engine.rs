@@ -19,6 +19,7 @@ mod transients;
 mod update;
 mod value;
 mod vm;
+mod volatiles;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -105,6 +106,7 @@ pub struct Engine {
     namespaces: BTreeMap<Arc<str>, Namespace>,
     namespace: Arc<str>,
     transients: transients::Transients,
+    volatiles: volatiles::Volatiles,
     lazy_maps: lazy::LazyMaps,
     lazy_seqs: lazy::LazySeqs,
 }
@@ -116,6 +118,7 @@ impl Default for Engine {
             namespaces: BTreeMap::from([(namespace.clone(), Namespace::default())]),
             namespace,
             transients: transients::Transients::default(),
+            volatiles: volatiles::Volatiles::default(),
             lazy_maps: lazy::LazyMaps::default(),
             lazy_seqs: lazy::LazySeqs::default(),
         }
@@ -841,6 +844,7 @@ impl Evaluation<'_, '_, '_> {
                 top_level,
                 recur_arity,
             ),
+            "vswap!" => self.expand(Rewrite::SwapVolatile, head.span, args, false, None),
             "and" | "or" => self.short_circuit(args, core == "and", recur_arity),
             "when" | "when-not" => {
                 let Some((test, body)) = args.split_first() else {
@@ -924,6 +928,19 @@ impl Evaluation<'_, '_, '_> {
         let form = rewrite
             .expand(&guard, args, span)
             .map_err(|(span, error)| self.error(span, error))?;
+        // The expanded call to an inlined builtin is compiled before the
+        // reset receiver is evaluated by the reference macro.
+        if matches!(rewrite, Rewrite::SwapVolatile)
+            && let [_, callback, extra @ ..] = args
+            && let Some(builtin) = callback
+                .symbol()
+                .and_then(|name| self.core_name(name))
+                .and_then(Builtin::named)
+        {
+            builtin
+                .check_inline_arity(extra.len() + 1)
+                .map_err(|message| self.error(callback.span, message))?;
+        }
         self.evaluate(&form, top_level, recur_arity)
     }
 

@@ -13,6 +13,7 @@ use super::{
     queue::Queue,
     transients::TransientId,
     vm::Closure,
+    volatiles::VolatileId,
 };
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
@@ -36,6 +37,7 @@ pub(super) enum Value {
     Map(Map),
     Queue(Arc<Queue>),
     TransientMap(TransientId),
+    Volatile(VolatileId),
     LazyMap(LazyMapId),
     LazySeq(LazySeqId),
     Closure(Arc<Closure>),
@@ -329,6 +331,11 @@ impl Value {
                 Self::Queue(_) => {
                     return Err("Parenox does not support printing PersistentQueue; use seq".into());
                 }
+                Self::Volatile(_) => {
+                    return Err(
+                        "Parenox does not support printing volatile values; use deref".into(),
+                    );
+                }
                 Self::LazySeq(_) => {
                     return Err("Parenox does not support printing lazy sequence values".into());
                 }
@@ -420,6 +427,7 @@ impl fmt::Display for PrintedValue<'_> {
             }
             Value::Queue(_) => f.write_str("#<persistent-queue>"),
             Value::TransientMap(_) => f.write_str("#<transient-map>"),
+            Value::Volatile(_) => f.write_str("#<volatile>"),
             Value::LazyMap(_) => f.write_str("#<lazy-map>"),
             Value::LazySeq(_) => f.write_str("#<lazy-seq>"),
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),

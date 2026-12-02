@@ -1813,3 +1813,139 @@ fn keep_reports_unsupported_transducers_and_lazy_sources() {
         assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn volatiles_match_pinned_jvm_reads_writes_and_swap_evaluation_order() {
+    let project = Project::pinned("volatiles");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-volatiles.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:initial nil nil true false]\n[:prefix nil :shadow]\n",
+            "[:reset false false]\n[:previous false]\n[:swap nil nil]\n",
+            "[:target 1]\n[:function 10 20]\n[:target 2]\n[:arg 30]\n[:suffix 10]\n",
+            "[:callback 30 2 :done 10 40]\n[:done 32 32 40 2]\n",
+            "[:retained 5 5 10 10]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn volatile_errors_match_pinned_jvm_effect_boundaries() {
+    let project = Project::pinned("volatile-errors");
+    for (form, effects, jvm_error, native_error) in [
+        (
+            "(volatile!)",
+            ":before\n",
+            "Wrong number of args (0)",
+            "Wrong number of args (0)",
+        ),
+        (
+            "(volatile! (prn :left) (prn :right))",
+            ":before\n:left\n:right\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "((fn [op] (op (prn :left) (prn :right))) deref)",
+            ":before\n:left\n:right\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "(vreset! (prn :target))",
+            ":before\n:target\n",
+            "Wrong number of args (1)",
+            "Wrong number of args (1)",
+        ),
+        (
+            "(vswap!)",
+            ":before\n",
+            "Wrong number of args (0)",
+            "vswap! requires a volatile expression and a function",
+        ),
+        (
+            "((fn [] (prn :unreached) (vswap! (prn :target))))",
+            ":before\n",
+            "Wrong number of args (1)",
+            "vswap! requires a volatile expression and a function",
+        ),
+        (
+            "((fn [] (let [cell (do (prn :unreached) (volatile! 0))] (vswap! cell))))",
+            ":before\n",
+            "Wrong number of args (1)",
+            "vswap! requires a volatile expression and a function",
+        ),
+        (
+            "(let [v (volatile! 1)] (deref v (prn :timeout) (prn :default)))",
+            ":before\n:timeout\n:default\n",
+            "java.util.concurrent.Future",
+            "Parenox timed deref is unsupported",
+        ),
+        (
+            "(let [turn (volatile! 0) v (volatile! 10)]\n\
+               (vswap! (do (vreset! turn (inc @turn)) (prn [:target @turn])\n\
+                           (if (= @turn 1) nil v))\n\
+                       (do (prn :function) (fn [x y] (prn [:callback x y]) x))\n\
+                       (do (prn :arg) 9)))",
+            ":before\n[:target 1]\n:function\n[:target 2]\n:arg\n[:callback 10 9]\n",
+            "NullPointerException",
+            "Parenox vreset! requires a volatile",
+        ),
+        (
+            "(let [v (volatile! 1)]\n\
+               (vswap! v (fn [x] (prn [:previous x @v])\n\
+                                 (identity (vreset! v :inner) :extra))))",
+            ":before\n[:previous 1 1]\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_stderr = String::from_utf8_lossy(&jvm.stderr);
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(jvm_stderr.contains(jvm_error), "{form}: {jvm_stderr}");
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}
+
+#[test]
+fn interpreted_let_reports_bad_volatile_swap_when_evaluation_reaches_it() {
+    let project = Project::new("volatile-interpreted-let");
+    fs::write(
+        project.0.join(SCRIPT),
+        "(prn :before)\n\
+         (let [cell (do (prn :initializer) (volatile! 0))] (vswap! cell))\n",
+    )
+    .unwrap();
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status.code(), Some(1), "{own:?}");
+    // Unlike the Clojure compiler, the native script evaluator does not
+    // expand the whole let body before running the initializer.
+    assert_eq!(own.stdout, b":before\n:initializer\n");
+    let error = String::from_utf8_lossy(&own.stderr);
+    assert!(
+        error.contains("vswap! requires a volatile expression and a function"),
+        "{error}"
+    );
+}

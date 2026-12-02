@@ -4,6 +4,7 @@ use parenox_frontend::reader::{Form, Kind, Span};
 use super::{
     bindings::{BindingForm, ConditionalLet, LetFn},
     core::Builtin,
+    macros::SwapVolatile,
     symbol_location,
 };
 
@@ -137,6 +138,10 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
             }
             match core {
                 Some("fn" | "lazy-seq") => return Ok(()),
+                Some("vswap!") => {
+                    SwapVolatile::parse(args, head.span)?;
+                    return body(args, None, scope);
+                }
                 Some("and" | "or") => return body(args, tail, scope),
                 Some(name @ ("if-let" | "when-let")) => {
                     let branch = ConditionalLet::parse(name, args, expr.span)?;
