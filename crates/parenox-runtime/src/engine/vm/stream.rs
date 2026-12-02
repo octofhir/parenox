@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::{CallSite, Deadline, Engine, RunError, Span, Value, lazy::Access, pop};
 use crate::engine::{
+    collection_ops,
     concat::Concat,
     lazy::{LazyMapId, LazySeqId, LazySeqState},
 };
@@ -105,11 +106,6 @@ impl Demand {
             }
             Cursor::AwaitMap => Cursor::Ready(pop(stack)),
             Cursor::Source(source) => match source {
-                Value::Nil => Cursor::Ready(Value::Nil),
-                Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => {
-                    Cursor::Ready(items.nonempty_suffix(0).map_or(Value::Nil, Value::List))
-                }
-                Value::Queue(queue) => Cursor::Ready(queue.seq(0).unwrap_or(Value::Nil)),
                 Value::LazyMap(id) => {
                     self.cursor = Some(Cursor::AwaitMap);
                     return Ok(Step::ForceMap(id));
@@ -152,11 +148,7 @@ impl Demand {
                         }
                     }
                 },
-                _ => {
-                    return Err(error(
-                        "Parenox lazy sequence supports nil, lists, vectors, map entries, queues and lazy sequences".into(),
-                    ));
-                }
+                eager => Cursor::Ready(eager_seq(eager, "lazy sequence").map_err(error)?),
             },
             Cursor::Ready(ready) => {
                 let empty = matches!(ready, Value::Nil);
@@ -239,6 +231,27 @@ impl Demand {
             Access::Apply(_) => unreachable!("unknown lazy apply is unsupported"),
         }
     }
+}
+
+fn eager_seq(value: Value, context: &str) -> Result<Value, String> {
+    Ok(match value {
+        Value::Nil => Value::Nil,
+        Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => {
+            items.nonempty_suffix(0).map_or(Value::Nil, Value::List)
+        }
+        Value::Queue(queue) => queue.seq(0).unwrap_or(Value::Nil),
+        Value::Map(map) => return collection_ops::map_seq(&map, 0),
+        _ => {
+            return Err(format!(
+                "Parenox {context} supports nil, lists, vectors, map entries, maps, queues and lazy sequences"
+            ));
+        }
+    })
+}
+
+pub(super) fn cons_eager(head: Value, tail: Value) -> Result<Value, String> {
+    let tail = eager_seq(tail, "cons tail")?;
+    collection_ops::conj(&tail, &[head])
 }
 
 fn split(ready: &Value, engine: &Engine) -> (Value, Value) {

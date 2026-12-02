@@ -409,6 +409,25 @@ fn invoke<const TIMED: bool>(
                     .map(Dispatch::Value)
                     .map_err(error)
             }
+            Value::Builtin(Builtin::Cons) => {
+                let [head, tail] = args.try_into().map_err(|args: Vec<_>| {
+                    error(format!(
+                        "Wrong number of args ({}) passed to: cons",
+                        args.len()
+                    ))
+                })?;
+                if TIMED {
+                    deadline.check()?;
+                }
+                let result = if tail.is_lazy_sequence() {
+                    // Both lazy variants already represent ISeq. Cons retains their
+                    // handle without asking for the tail's first element.
+                    engine.lazy_seqs.cons(head, tail)
+                } else {
+                    stream::cons_eager(head, tail)
+                };
+                result.map(Dispatch::Value).map_err(error)
+            }
             Value::Builtin(Builtin::Concat) => {
                 if TIMED {
                     deadline.check()?;

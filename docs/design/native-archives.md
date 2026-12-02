@@ -138,9 +138,10 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 ```
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
-Native Parenox resolves the same Maven coordinate and reaches the
-local function in the `letfn` of `deep-merge`. It stops inside that body: `medley/core.cljc:282:43: Unsupported function or macro: map?`.
-It exits 1 with empty stdout. This is a namespace loading probe,
+Native Parenox resolves the same Maven coordinate and compiles past
+`deep-merge`. It stops in `mapply` at
+`medley/core.cljc:297:43: Unsupported function or macro: butlast`
+and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)

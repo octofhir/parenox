@@ -123,8 +123,8 @@ a list. Nested patterns, map patterns and `:as` remain unsupported.
 The low-level `let*`, function parameters and loop bindings still
 require simple symbols.
 
-`seq`, `next` and `nnext` accept lists, vectors, map entries and `nil`.
-They return a nonempty list after skipping zero, one or two items, or
+`seq`, `next` and `nnext` accept lists, vectors, queues, maps, map entries
+and `nil`. They return a nonempty list after skipping zero, one or two items, or
 `nil` if no items remain. `second` returns the second item or `nil`.
 Items can themselves be `nil`. A tail normally shares its original
 array at a new offset instead of copying the remaining items. The
@@ -173,7 +173,14 @@ read the new head to check for emptiness as `next` does. `first`,
 `second`, `seq`, `next`, `nnext`, `empty?` and `count` also consume
 deferred sequences.
 
-Deferred sources can be lists, vectors, map entries, queues,
+`cons` evaluates its two argument expressions before building the
+sequence, but does not force an already lazy tail. Its `first` reads
+only the head and its `rest` returns the lazy tail as supplied. `next`
+checks whether that tail has an element. For an eager tail the
+native runner copies the visible values into a printable list;
+this does not preserve chunk boundaries of an eager vector tail.
+
+Deferred sources can be lists, vectors, maps, map entries, queues,
 `nil` and supported lazy sequences. The session owns at most
 262144 deferred entries (thunks, concat cursors or realized values).
 Handles do not own these entries or form reference cycles. Direct
@@ -252,6 +259,13 @@ it. The original sequence and these views use the same memo. A variadic
 call with no rest arguments still binds `nil`.
 
 ## Maps and metadata
+
+`map?` is true for native persistent maps, not for transients or map
+entries. `first`, `second`, `seq`, `rest`, `next` and `nnext` read a
+map in storage order and expose actual `MapEntry` values, including
+entries with a `nil` key or value. A map's sequence has no map metadata;
+the empty tail is `nil` for `seq` and `next`, and an empty list for
+`rest`.
 
 `find` returns a map entry, not a vector, and distinguishes an absent
 key from a present `nil`. `key` and `val` read entries. Entries can also

@@ -4,6 +4,26 @@ use std::sync::Arc;
 use super::update::assoc_map_entry;
 use super::value::{Map, Value};
 
+pub(super) fn map_entry_at(map: &Map, index: usize) -> Result<Value, String> {
+    map.items().get(index).map_or(Ok(Value::Nil), map_entry)
+}
+
+pub(super) fn map_seq(map: &Map, skip: usize) -> Result<Value, String> {
+    let entries = map.items().get(skip..).unwrap_or_default();
+    if entries.is_empty() {
+        return Ok(Value::Nil);
+    }
+    let items = entries
+        .iter()
+        .map(map_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    Value::list(items).ok_or_else(nesting_limit)
+}
+
+fn map_entry((key, value): &(Value, Value)) -> Result<Value, String> {
+    Value::map_entry(key.clone(), value.clone()).ok_or_else(nesting_limit)
+}
+
 pub(super) fn empty(value: &Value) -> Result<Value, String> {
     let result = match value {
         Value::Nil | Value::MapEntry(_) => return Ok(Value::Nil),
@@ -88,9 +108,8 @@ fn collect(
         result.extend_from_slice(target_items);
     }
     result.extend_from_slice(items);
-    for (key, value) in entries {
-        let entry = Value::map_entry(key.clone(), value.clone()).ok_or_else(nesting_limit)?;
-        result.push(entry);
+    for entry in entries {
+        result.push(map_entry(entry)?);
     }
     if prepend {
         result.reverse();

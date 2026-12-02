@@ -483,11 +483,7 @@ fn rejects_sequence_and_binding_shapes_outside_the_native_subset() {
             "",
             "Parenox vector binding supports nil, lists, vectors and map entries",
         ),
-        (
-            "(prn (seq {:a 1}))",
-            "",
-            "Parenox seq supports nil, lists and vectors",
-        ),
+        ("(prn (seq 42))", "", "Parenox seq supports"),
         (
             "(prn (empty? \"\"))",
             "",
@@ -1474,5 +1470,75 @@ fn letfn_errors_match_pinned_effect_timing() {
             String::from_utf8_lossy(&own.stderr).contains(native_error),
             "{form}: {own:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn map_entry_sequences_and_cons_demand_match_pinned_jvm() {
+    let project = Project::pinned("map-seq-cons");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-map-seq-cons.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:map-predicate false true false false false false true]\n",
+            "[:views [([:a nil] [nil :found] [:b false]) :a nil true [:a nil] [nil :found] ",
+            "([nil :found] [:b false]) ([nil :found] [:b false]) ([:b false])]]\n",
+            "[:metadata {:source :keep} nil nil]\n",
+            "[:empty nil nil nil () nil nil () nil]\n",
+            "[:into [[:a nil] [nil :found] [:b false]] {nil :found, :b false}]\n",
+            "[:lazy-map-head :a nil]\n[:concat :a nil [:b false] 4]\n",
+            "[:map-tail :start :a nil 4]\n",
+            ":head-argument\n:tail-argument\n:constructed\n[:head :head]\n",
+            ":rest-taken\n[:force :rest]\n[:rest-first :tail :tail]\n[:second :tail 3]\n",
+            ":next-constructed\n[:force :next]\n[:next :tail]\n",
+            "[:single false nil 1 0 nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn cons_invalid_types_fail_at_the_same_demand_boundary_as_jvm() {
+    let project = Project::pinned("cons-invalid-tail");
+    for (form, expected_output, native_error) in [
+        (
+            "(cons (do (prn :head) 1) (do (prn :tail) 42))",
+            b":head\n:tail\n".as_slice(),
+            "Parenox cons tail supports",
+        ),
+        (
+            "(let [xs (cons 1 (lazy-seq (prn :forced) 42))]\n\
+               (prn [:first (first xs)]) (rest xs) (prn :after-rest) (next xs))",
+            b"[:first 1]\n:after-rest\n:forced\n".as_slice(),
+            "Parenox lazy sequence supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_error = String::from_utf8_lossy(&jvm.stderr);
+        let own_error = String::from_utf8_lossy(&own.stderr);
+        assert!(
+            jvm_error.contains("Don't know how to create ISeq"),
+            "{jvm_error}"
+        );
+        assert!(own_error.contains(native_error), "{own_error}");
     }
 }

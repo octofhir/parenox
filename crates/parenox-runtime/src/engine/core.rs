@@ -18,6 +18,7 @@ pub(super) enum Builtin {
     IsNegative,
     IsPositive,
     IsRecord,
+    IsMap,
     Inc,
     Str,
     Keyword,
@@ -26,6 +27,7 @@ pub(super) enum Builtin {
     Second,
     Seq,
     Rest,
+    Cons,
     LazySeq,
     Concat,
     Next,
@@ -79,6 +81,7 @@ impl Builtin {
             "neg?" => Self::IsNegative,
             "pos?" => Self::IsPositive,
             "record?" => Self::IsRecord,
+            "map?" => Self::IsMap,
             "inc" => Self::Inc,
             "str" => Self::Str,
             "keyword" => Self::Keyword,
@@ -87,6 +90,7 @@ impl Builtin {
             "second" => Self::Second,
             "seq" => Self::Seq,
             "rest" => Self::Rest,
+            "cons" => Self::Cons,
             "concat" => Self::Concat,
             "next" => Self::Next,
             "nnext" => Self::Nnext,
@@ -137,6 +141,7 @@ impl Builtin {
                 | Self::Complement
                 | Self::LazySeq
                 | Self::Concat
+                | Self::Cons
         )
     }
 
@@ -276,6 +281,10 @@ impl Builtin {
                 [value] => Ok(Value::Bool(integer(value)? > 0)),
                 _ => Err(arity("pos?", args.len())),
             },
+            Self::IsMap => match args {
+                [value] => Ok(Value::Bool(matches!(value, Value::Map(_)))),
+                _ => Err(arity("map?", args.len())),
+            },
             Self::IsRecord => match args {
                 // The native runtime cannot construct records; its maps and
                 // map entries are not records on the JVM either.
@@ -341,8 +350,9 @@ impl Builtin {
                     [Value::Queue(queue)] => {
                         Ok(queue.items().get(index).cloned().unwrap_or(Value::Nil))
                     }
+                    [Value::Map(map)] => collection_ops::map_entry_at(map, index),
                     [_] => Err(format!(
-                        "Parenox {name} supports nil, vectors and lists, or a queue"
+                        "Parenox {name} supports nil, vectors and lists, as well as maps and queues"
                     )),
                     _ => Err(arity(name, args.len())),
                 }
@@ -356,25 +366,24 @@ impl Builtin {
                     _ => unreachable!("sequence operation"),
                 };
                 let suffix = match args {
-                    [Value::Nil] => None,
+                    [Value::Nil] => Value::Nil,
                     [Value::List(items) | Value::Vector(items) | Value::MapEntry(items)] => {
-                        items.nonempty_suffix(skip).map(Value::List)
+                        items.nonempty_suffix(skip).map_or(Value::Nil, Value::List)
                     }
-                    [Value::Queue(queue)] => queue.seq(skip),
+                    [Value::Queue(queue)] => queue.seq(skip).unwrap_or(Value::Nil),
+                    [Value::Map(map)] => collection_ops::map_seq(map, skip)?,
                     [_] => {
                         return Err(format!(
-                            "Parenox {name} supports nil, lists and vectors, or a queue"
+                            "Parenox {name} supports nil, lists and vectors, as well as maps and queues"
                         ));
                     }
                     _ => return Err(arity(name, args.len())),
                 };
-                Ok(suffix.unwrap_or_else(|| {
-                    if self == Self::Rest {
-                        Value::list(Vec::new()).expect("empty list fits")
-                    } else {
-                        Value::Nil
-                    }
-                }))
+                if self == Self::Rest && matches!(suffix, Value::Nil) {
+                    Ok(Value::list(Vec::new()).expect("empty list fits"))
+                } else {
+                    Ok(suffix)
+                }
             }
             Self::IsEmpty => {
                 let empty = match args {
@@ -485,7 +494,8 @@ impl Builtin {
             | Self::Apply
             | Self::Complement
             | Self::LazySeq
-            | Self::Concat => {
+            | Self::Concat
+            | Self::Cons => {
                 unreachable!("builtin requires VM dispatch")
             }
             Self::Vector => Value::vector(args.to_vec())

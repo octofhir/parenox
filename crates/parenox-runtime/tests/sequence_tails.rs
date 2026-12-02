@@ -49,7 +49,7 @@ fn rejects_inputs_outside_the_native_sequence_subset_and_wrong_arity() {
         ("(next false)", "next supports nil, lists and vectors"),
         ("(second \"abc\")", "second supports nil, vectors and lists"),
         (
-            "((fn [] (nnext {:a 1})))",
+            "((fn [] (nnext 42)))",
             "nnext supports nil, lists and vectors",
         ),
         ("(next)", "Wrong number of args (0) passed to: next"),
@@ -60,6 +60,24 @@ fn rejects_inputs_outside_the_native_sequence_subset_and_wrong_arity() {
         assert!(error.contains(message), "{error}");
         assert!(output.is_empty(), "{output:?}");
     }
+}
+
+#[test]
+fn map_sequences_keep_entry_type_order_and_values() {
+    let (result, output) = evaluate(
+        &mut Engine::default(),
+        r#"(defn tail [m] (rest m))
+           (let [m (with-meta {:z nil nil false :a 2} {:source :test})]
+             [(map? m) (instance? clojure.lang.MapEntry (first m))
+              (key (first m)) (val (first m))
+              (second m) (seq m) (tail m) (next m) (nnext m)
+              (meta (seq m)) (seq {}) (tail {}) (tail {:only nil})])"#,
+    );
+    assert_eq!(
+        result.unwrap(),
+        "[true true :z nil [nil false] ([:z nil] [nil false] [:a 2]) ([nil false] [:a 2]) ([nil false] [:a 2]) ([:a 2]) nil nil () ()]"
+    );
+    assert!(output.is_empty());
 }
 
 #[test]

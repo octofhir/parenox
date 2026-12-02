@@ -251,6 +251,11 @@ impl LazySeqs {
         self.add(LazySeqState::Concat(concat))
     }
 
+    pub(super) fn cons(&mut self, head: Value, tail: Value) -> Result<Value, String> {
+        debug_assert!(tail.is_lazy_sequence());
+        self.add(LazySeqState::Cell { head, tail })
+    }
+
     fn add(&mut self, state: LazySeqState) -> Result<Value, String> {
         let id = self.0.len();
         if id == SEQUENCE_LIMIT {
