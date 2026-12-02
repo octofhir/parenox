@@ -7,7 +7,7 @@ Parenox checks Clojure source without loading namespaces or running project code
 | Area | What this means for Parenox |
 |---|---|
 | Contracts and externs | Parenox reads `s/def`, `:t/sig`, single-arity `s/fdef` and explicitly selected EDN files with trusted library declarations. Cross-file extern conflicts are reported at both declarations without picking a winner. Externs cannot replace a modeled built-in. |
-| Project configuration | `parenox.edn` selects source paths, library externs and separately trusted dependency externs. Relative paths resolve from the config file; JSON Lines clients still supply in-memory snapshots. |
+| Project configuration | `parenox.edn` selects source paths, library externs and separately trusted dependency externs. Relative paths resolve from the config file. The editor also checks unsaved buffers. |
 | Library contract validation | Compare selected promises to public source contracts and check source bodies without trusting those promises. Check fixed and variadic dispatch, and report incompatible or unproved promises at their EDN location. |
 | Contract change reports | Compare old and new extern snapshots with independent spec environments. Check whether every old call is still covered without analyzing implementation bodies. Report invalid inputs instead of inferring removals from them. |
 | Compatibility explanations | Report a rejected arity, argument, result or nested field. Follow the failed comparison only after it has been classified, so ordinary checking does not build diagnostic paths. |
@@ -64,7 +64,7 @@ Parenox should offer one native installation for everyday Clojure work. A develo
 
 ### Shared project analysis
 
-- Extend the existing `Session` to serve the CLI, agent protocol and LSP from the same project inputs. Resolve source roots, aliases, namespace interfaces and contract origins once per relevant revision. Use the same resolution facts for diagnostics and navigation, including when a local shadows a var.
+- Use the same project inputs for the existing `Session` in the CLI and LSP. Resolve source roots, aliases, namespace interfaces and contract origins once per relevant revision. Use the same resolution facts for diagnostics and navigation, including when a local shadows a var.
 - Keep one reader for forms and source spans. Build the lossless Rowan CST in every read. Syntax consumers receive the CST and reader errors. Semantic consumers receive the decoded forms they need for analysis. Keep name resolution, expansion and execution outside the reader. Retain the source and analysis needed by active clients and measure the cost before adding a persistent index.
 - Start with local `deps.edn` source roots and explicit aliases. Accept a classpath resolved by the Clojure CLI for dependency interfaces. Index the relevant dependencies on demand and invalidate their consumers when an interface changes. Report missing dependency information as incomplete analysis. [Clojure CLI classpath reference](https://clojure.org/reference/clojure_cli#_classpath)
 - Keep static analysis source-only. Execution commands take an explicit runtime and project configuration. Use the project's Clojure/JVM for the first test or REPL integration. Evaluate native execution by invoking a pinned `cljrs` binary for a portable `.cljc` fixture. Check reader conditionals, dependency loading and test output before claiming native support for a project. [nREPL operations](https://nrepl.org/nrepl/ops.html), [clojurust at `793ad97e`](https://github.com/csm/clojurust/blob/793ad97e57cc797878a09c66771d651cfab1ee9b/README.md)
@@ -1067,10 +1067,10 @@ one `PNX2322` instead of the warning, matching the pinned JVM's
 
 ## Repeated checks of unannotated bodies
 
-`parenox serve --check-unannotated` reuses body findings when the file
-and the project inputs it sees are unchanged. The cache keeps findings
-before suppression, so report policy does not change those results or
-force a recheck. The
+A `Session` configured with `with_unannotated_bodies(true)` reuses body
+findings when the file and the project inputs it sees are unchanged. The
+cache keeps findings before suppression, so report policy does not change
+those results or force a recheck. The
 [Clojure LSP and 512-file measurements](../../benchmarks/README.md#full-body-checks-on-clojure-lsp-and-512-files)
 show a faster repeat check and body-only edit with identical diagnostics
 and coverage. An EDN extern, spec, runtime load graph, modeled root

@@ -1,0 +1,131 @@
+use parenox_linter::{Code, Config, Finding, Language, lint, lint_with_config};
+
+const RULE: Code = Code::ReduceWithoutInit;
+
+fn findings(source: &str, language: Language) -> Vec<Finding> {
+    let config =
+        Config::from_edn("{:rules {:reduce-without-init :warning} :cljc-branches :both}").unwrap();
+    lint_with_config(source, language, &config)
+        .into_iter()
+        .filter(|finding| finding.code == RULE)
+        .collect()
+}
+
+fn sites(source: &str) -> Vec<&str> {
+    findings(source, Language::Clojure)
+        .into_iter()
+        .map(|finding| &source[finding.span.start.offset..finding.span.end.offset])
+        .collect()
+}
+
+#[test]
+fn points_at_the_written_call_in_direct_threaded_and_anonymous_forms() {
+    let source = r#"(ns checks)
+(defn direct [xs] (reduce f xs))
+(defn threaded [xs] (->> xs (reduce f)))
+(defn thread-first [xs] (-> f (reduce xs)))
+(def fold #(reduce f %))
+(def thunk #(if % (reduce g %) nil))
+"#;
+    assert!(lint(source, Language::Clojure).is_empty());
+    let findings = findings(source, Language::Clojure);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| {
+                let span = finding.span;
+                (
+                    span.start.line,
+                    span.start.column,
+                    span.end.column,
+                    &source[span.start.offset..span.end.offset],
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (2, 19, 32, "(reduce f xs)"),
+            (3, 29, 39, "(reduce f)"),
+            (4, 31, 42, "(reduce xs)"),
+            (5, 12, 24, "(reduce f %)"),
+            (6, 19, 31, "(reduce g %)"),
+        ],
+    );
+}
+
+#[test]
+fn ignores_explicit_initial_values_invalid_arities_and_opaque_steps() {
+    let source = r#"(ns checks)
+(defn quiet [xs]
+  (reduce f nil xs)
+  (reduce f)
+  (reduce f nil xs :extra)
+  (->> xs (reduce f nil))
+  (-> nil (reduce f xs))
+  (->> xs reduce)
+  (-> (reduce f xs))
+  (->> xs (reduce f) (opaque-data))
+  (some->> xs (reduce f))
+  (opaque-macro (reduce f xs))
+  '(reduce f xs)
+  (quote (reduce f xs))
+  `(reduce f xs)
+  #_(reduce f xs))
+"#;
+    assert!(sites(source).is_empty());
+}
+
+#[test]
+fn respects_referred_and_locally_shadowed_reduce_and_threading_operators() {
+    let source = r#"(ns checks (:require [other :refer [reduce]]))
+(defn fold [xs]
+  (reduce f xs)
+  (->> xs (reduce f))
+  (->> xs (clojure.core/reduce f)))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce f)"]);
+
+    let source = r#"(ns checks)
+(defn fold [xs]
+  (let [->> user-thread reduce user-fold]
+    (->> xs (clojure.core/reduce f))
+    (clojure.core/->> xs (reduce f))
+    (clojure.core/->> xs (clojure.core/reduce f))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce f)"]);
+
+    let source = r#"(ns checks (:require [other :as clojure.core]))
+(defn fold [xs]
+  (clojure.core/reduce f xs)
+  (clojure.core/->> xs (clojure.core/reduce f)))
+"#;
+    assert!(sites(source).is_empty());
+}
+
+#[test]
+fn does_not_enter_scoped_redefinitions_or_the_cljs_branch() {
+    let source = r#"(ns checks)
+(defn fold [xs]
+  (with-redefs [fixture/external identity]
+    (reduce f xs))
+  #?(:clj (reduce jvm xs) :cljs (reduce js xs)))
+"#;
+    let findings = findings(source, Language::Cljc);
+    let [finding] = &findings[..] else {
+        panic!("expected only the selected branch's ordinary call: {findings:?}");
+    };
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "(reduce jvm xs)",
+    );
+}
+
+#[test]
+fn does_not_guess_about_redefined_root_bindings() {
+    let source = r#"(ns checks)
+(defn fold [xs]
+  (with-redefs [clojure.core/reduce fixture]
+    (clojure.core/reduce f xs))
+  (reduce g xs))
+"#;
+    assert!(sites(source).is_empty());
+}

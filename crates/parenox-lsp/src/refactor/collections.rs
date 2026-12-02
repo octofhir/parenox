@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::text::{Lines, Position};
 
+use super::threading::list_forms;
 use super::{Command, REFACTOR_KIND, replace_node};
 
 const CONDITIONAL_POLICIES: [Conditionals<'_>; 3] = [
@@ -189,19 +190,31 @@ fn is_spliced(node: &SyntaxNode) -> bool {
                 value = quoted;
             }
             List => {
-                let Some(conditional) = parent.parent().filter(|node| node.kind() == Conditional)
-                else {
+                let Some(owner) = parent.parent() else {
                     return false;
                 };
-                if is_splicing_conditional(&conditional) {
-                    return true;
+                match owner.kind() {
+                    Conditional if is_splicing_conditional(&owner) => return true,
+                    Conditional => value = owner,
+                    SyntaxQuote if explicit_unquote_value(&parent).as_ref() == Some(&value) => {
+                        value = owner;
+                    }
+                    _ => return false,
                 }
-                value = conditional;
             }
             _ => return false,
         }
     }
     false
+}
+
+fn explicit_unquote_value(call: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut forms = list_forms(call, true)?;
+    let head = forms.next()?.into_token()?;
+    if head.kind() != SyntaxKind::Symbol || head.text() != "clojure.core/unquote" {
+        return None;
+    }
+    forms.next()?.into_node()
 }
 
 pub(super) fn edit(

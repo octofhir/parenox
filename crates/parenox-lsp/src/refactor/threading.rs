@@ -196,6 +196,7 @@ pub(super) fn end(form: &SyntaxElement) -> usize {
 pub(super) fn active_call(call: &SyntaxNode) -> bool {
     use SyntaxKind::*;
     call.kind() == List
+        && !call.parent().is_some_and(|node| node.kind() == Conditional)
         && !call.ancestors().skip(1).any(inactive_context)
         && !call
             .descendants_with_tokens()

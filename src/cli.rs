@@ -72,12 +72,6 @@ pub(crate) enum Command {
         #[arg(value_name = "FILE")]
         path: String,
     },
-    /// Check in-memory source snapshots over the JSON Lines protocol.
-    Serve {
-        /// Check recognized function and method bodies without a declared signature.
-        #[arg(long)]
-        check_unannotated: bool,
-    },
     /// Serve editor diagnostics and navigation using LSP over stdio.
     Lsp(LspOptions),
     /// Measure repeated checks of a single source file.

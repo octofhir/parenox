@@ -2,25 +2,28 @@
 
 ## Shared namespace
 
-`just bench-wide-project` starts the release CLI over JSON Lines. The generated
-project has one provider with 4,000 typed functions and 128 consumer namespaces
-with 8,320 calls in total. The scenario checks for one arity error per consumer,
-fixes and restores one error, and verifies that the provider's function checks
-are reused. Timings include JSON and pipe overhead, but not reading source files
-from disk.
+`just bench-wide-project` checks edits in an in-process Rust `Session`.
+The generated project has one provider with 4,000 typed functions and
+128 consumer namespaces with 8,320 calls in total. The scenario checks for
+one arity error per consumer, fixes and restores one error, and verifies
+that the provider's function checks are reused. The current recipe measures
+analyzer work, not source-file reads or transport.
 
-Run the same workload with two release binaries:
+To compare revisions, run the chosen workload in each source checkout:
 
 ```sh
-just bench-wide-project 30 4000 /tmp/parenox-before
-just bench-wide-project 30 4000 target/release/parenox
+just bench-wide-project 30 4000
+just bench-wide-project 12 1000 1024
 ```
 
-The fourth argument sets the number of consumers. For example,
-`just bench-wide-project 12 1000 target/release/parenox 1024` uses 1,025 files.
+The third argument sets the number of consumers. The second command uses
+1,025 files.
 
-On arm64 macOS (Rust 1.100.0), comparing release builds before and after the
-declaration index and parallel reader, with `57e34ca` as the baseline:
+The historical measurements below used the former JSON Lines transport,
+including JSON and pipe overhead. The runs compared arm64 macOS release
+builds (Rust 1.100.0) before and after the declaration index and parallel
+reader, with `57e34ca` as the baseline. They are not measurements of the
+current in-process recipe.
 
 | Generated project | Cold open p50 | Warm check p50 | One edit p50 |
 |---|---:|---:|---:|
@@ -47,6 +50,11 @@ matched after removing `elapsed_us` fields.
 
 ## Java instance methods
 
+The Java tables below record historical release comparisons. They use
+analyzer time even where the harness ran a separate CLI process. The
+current recipes check in process. To compare current revisions, run the
+same recipe in each source checkout with the same JDK.
+
 `just bench-java-project` generates 128 files with 2,049 calls to
 `LocalDate.getYear` and `LocalDate.plusDays`. It measures internal analyzer
 time, not process startup or JSON transport. The cold check reads the first
@@ -55,8 +63,7 @@ alternates a number and a string in one call and verifies that only that
 function is rechecked.
 
 ```sh
-just bench-java-project 50 2048 /tmp/parenox-before-java
-just bench-java-project 50 2048 target/release/parenox
+just bench-java-project 50 2048
 ```
 
 The old binary reports 2,049 coverage warnings on the valid input. The new
@@ -85,8 +92,7 @@ The edit switches one call between the `int` and `String` overloads and
 verifies that only that function is rechecked.
 
 ```sh
-just bench-java-overload-project 50 2048 /tmp/parenox-before-overloads
-just bench-java-overload-project 50 2048 target/release/parenox
+just bench-java-overload-project 50 2048
 ```
 
 The old binary reports 2,050 coverage warnings on this input. The new
@@ -98,7 +104,7 @@ Release measurements on an Apple M3 Pro with OpenJDK 21, median of three
 run medians in milliseconds. Each run uses 30 fresh processes and 50
 warm checks and edits.
 
-| Workload | Before | New resolver, same ZIP version | Current build |
+| Workload | Before | New resolver, same ZIP version | Updated build |
 |---|---:|---:|---:|
 | Overloads and varargs, cold | 14.60 | 14.73 | 13.31 |
 | Overloads and varargs, warm | 1.40 | 0.47 | 0.50 |
@@ -116,8 +122,7 @@ selection with exact signatures on `String/new` and
 `long` and verifies that only one function is rechecked.
 
 ```sh
-just bench-java-constructor-project 50 2048 /tmp/parenox-before-constructors
-just bench-java-constructor-project 50 2048 target/release/parenox
+just bench-java-constructor-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:
@@ -146,8 +151,7 @@ literal vectors and calls `String/new` through a local binding. The edit
 changes one argument and verifies that only its function is rechecked.
 
 ```sh
-just bench-java-value-project 50 2048 /tmp/parenox-before-java-values
-just bench-java-value-project 50 2048 target/release/parenox
+just bench-java-value-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:
@@ -175,8 +179,7 @@ It includes a regular `let` binding and a nil guard on the returned path.
 An edit changes one filename and rechecks just that function.
 
 ```sh
-just bench-java-chain-project 50 2048 /tmp/parenox-before-java-types
-just bench-java-chain-project 50 2048 target/release/parenox
+just bench-java-chain-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:

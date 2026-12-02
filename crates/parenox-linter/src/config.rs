@@ -180,7 +180,8 @@ impl RuleLevels<'_> {
             | Code::UnusedAlias
             | Code::DuplicateRefer
             | Code::DocstringLeadingTrailingWhitespace
-            | Code::SingleKeyIn => None,
+            | Code::SingleKeyIn
+            | Code::ReduceWithoutInit => None,
             Code::ReaderError | Code::ReaderUnsupported => Some(Level::Error),
         }
     }

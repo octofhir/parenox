@@ -293,12 +293,14 @@ impl Checker<'_> {
             *pattern_span,
             &format!("Argument 1 of {name}"),
         );
-        self.expect(
-            text,
-            &Type::String,
-            *text_span,
-            &format!("Argument 2 of {name}"),
-        );
+        if !stock || !known_regex_text(&text.known) {
+            self.expect(
+                text,
+                &Type::String,
+                *text_span,
+                &format!("Argument 2 of {name}"),
+            );
+        }
         self.note_builtin_contract(start, name);
 
         let groups = || Type::Vector(Box::new(Type::String.nilable()));
@@ -538,6 +540,22 @@ fn definitely_not_matcher(ty: &Type) -> bool {
         Type::JvmObject { class, exact } => *exact && class.as_ref() != "java.util.regex.Matcher",
         Type::Union(parts) => parts.iter().all(definitely_not_matcher),
         ty => has_closed_scalar_class(ty) || matches!(ty, Type::JvmArray(_)),
+    }
+}
+
+fn known_regex_text(ty: &Type) -> bool {
+    match ty {
+        Type::String | Type::Str(_) => true,
+        // Pattern.matcher takes a CharSequence. The final JDK buffer
+        // classes, like String, yield non-nil text for a matched group.
+        Type::JvmObject { class, .. } => {
+            matches!(
+                class.as_ref(),
+                "java.lang.StringBuilder" | "java.lang.StringBuffer"
+            )
+        }
+        Type::Union(parts) => parts.iter().all(known_regex_text),
+        _ => false,
     }
 }
 

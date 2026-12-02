@@ -1,11 +1,11 @@
 //! Built-in Clojure source rules. No namespace resolution or macro expansion.
 
+mod call_rules;
 mod config;
 mod docstrings;
 mod jvm_forms;
 mod namespace_aliases;
 mod namespace_declaration;
-mod single_key_in;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
@@ -49,6 +49,7 @@ pub enum Code {
     DuplicateRefer,
     DocstringLeadingTrailingWhitespace,
     SingleKeyIn,
+    ReduceWithoutInit,
     ReaderError,
     ReaderUnsupported,
 }
@@ -67,6 +68,7 @@ impl Code {
         Self::DuplicateRefer,
         Self::DocstringLeadingTrailingWhitespace,
         Self::SingleKeyIn,
+        Self::ReduceWithoutInit,
         Self::ReaderError,
         Self::ReaderUnsupported,
     ];
@@ -84,6 +86,7 @@ impl Code {
             Self::DuplicateRefer => "duplicate-refer",
             Self::DocstringLeadingTrailingWhitespace => "docstring-leading-trailing-whitespace",
             Self::SingleKeyIn => "single-key-in",
+            Self::ReduceWithoutInit => "reduce-without-init",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
         }
@@ -148,14 +151,7 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
     if let Some((forms, _)) = &clj {
         lint.visit_all(forms);
         jvm_forms::check(forms, rules, &mut lint.findings);
-        if let Some(level) = rules.level(Code::SingleKeyIn) {
-            let before = lint.findings.len();
-            single_key_in::check(forms, level, &mut lint.findings);
-            if lint.findings.len() != before {
-                lint.findings
-                    .sort_by_key(|finding| finding.span.start.offset);
-            }
-        }
+        call_rules::check(forms, rules, &mut lint.findings);
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);

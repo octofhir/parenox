@@ -447,6 +447,104 @@ fn threading_keeps_adjacent_discard_tokens_separate_from_symbols() {
     assert_eq!(rewrite(3), "(vec xs #_:skip)");
 }
 
+#[test]
+fn threading_ignores_reader_conditional_tables_but_threads_branch_calls() {
+    check_threading_near_reader_conditional(
+        "conditional thread",
+        concat!(
+            "(ns demo)\r\n",
+            "(defn str->int [s]\r\n",
+            "  #_\"🧪\" #?(:clj (Long/parseLong s)\r\n",
+            "             :cljs (js/parseInt s)))\r\n",
+        ),
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn threading_preserves_conditional_table_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    let original = fs::read_to_string(&path).unwrap();
+    // Discard the astral character without changing the branch's reader value.
+    let source = original.replace('\n', "\r\n").replacen(
+        "  #?(:clj (Long/parseLong s)",
+        "  #_\"🧪\" #?(:clj (Long/parseLong s)",
+        1,
+    );
+    check_threading_near_reader_conditional("rewrite-clj conditional thread", &source);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+fn check_threading_near_reader_conditional(name: &str, source: &str) {
+    use parenox_lsp::text::{Lines, Range};
+
+    let fixture = Fixture::new(name);
+    let path = fixture.0.join("src/interop.cljc");
+    let file = uri(&path);
+    fs::write(&path, source).unwrap();
+    let call = "(Long/parseLong s)";
+    let offset = source.find(&format!("#?(:clj {call}")).unwrap();
+    let line = source[..offset].bytes().filter(|&b| b == b'\n').count();
+    let table = (line, 11);
+    let branch = (line, 17);
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        code_actions(2, &file, table, "refactor.rewrite"),
+        code_actions(3, &file, branch, "refactor.rewrite"),
+        execute_command(4, &file, COMMAND, branch),
+    ];
+    for (id, command) in [
+        "thread-first-all",
+        "thread-last-all",
+        "thread-first",
+        "thread-last",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        requests.push(execute_command(id + 5, &file, command, table));
+    }
+    requests.extend([
+        json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let messages = transcript(&requests);
+    let response = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    assert!(
+        response(2)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|action| {
+                !action["command"]["command"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("thread-"))
+            }),
+        "{}",
+        response(2)
+    );
+    for id in 5..=8 {
+        assert_eq!(response(id)["error"]["code"], -32600, "{}", response(id));
+    }
+    assert_eq!(
+        thread_action(response(3), TITLE)["command"]["arguments"],
+        json!([file, line, 17]),
+    );
+    let replacement = "(-> s\r\n                     Long/parseLong)";
+    let edits = &response(4)["result"]["changes"][&file];
+    assert_eq!(edits, &edit(branch, (line, 35), replacement));
+    let range: Range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    let mut changed = source.to_owned();
+    changed.replace_range(
+        Lines::new(source).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(changed, source.replacen(call, replacement, 1));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
 struct RefactorProbe<'a> {
     title: &'a str,
     standalone_command: Option<&'a str>,

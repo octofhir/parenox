@@ -1,5 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 #[test]
 fn check_has_machine_readable_output_and_meaningful_exit_codes() {
@@ -200,45 +199,6 @@ fn extern_diff_reads_explicit_file_lists_and_configuration_snapshots() {
         String::from_utf8(output.stdout).unwrap(),
         "Extern diff: compatible (0 changes)\n"
     );
-}
-
-#[test]
-fn serve_flushes_responses_before_eof_and_survives_invalid_requests() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .arg("serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let invalid_update = br#"{"id":["update",1],"op":"update","remove":true}"#;
-    let mut line = String::new();
-    for (request, id) in [
-        (b"not json".as_slice(), serde_json::Value::Null),
-        (b"{\"id\": \"\xff\"}".as_slice(), serde_json::Value::Null),
-        (invalid_update.as_slice(), serde_json::json!(["update", 1])),
-    ] {
-        input.write_all(request).unwrap();
-        input.write_all(b"\n").unwrap();
-        line.clear();
-        output.read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], id);
-        assert_eq!(response["error"]["code"], "invalid_request");
-    }
-    let request = serde_json::json!({"id": 7, "path": "demo.clj", "source": "(defn f {:t/sig '[:-> number?]} [] 1)"});
-    for reused in [0, 1] {
-        writeln!(input, "{request}").unwrap();
-        line.clear();
-        output.read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], 7);
-        assert_eq!(response["result"]["ok"], true);
-        assert_eq!(response["result"]["stats"]["reused_functions"], reused);
-    }
-    drop(input);
-    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -457,76 +417,11 @@ fn syntax_command_keeps_trivia_and_reports_errors_without_losing_later_code() {
 }
 
 #[test]
-fn serve_rechecks_a_later_iteration_after_an_edit() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .arg("serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+fn removed_serve_subcommand_is_not_available() {
+    let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .args(["serve", "--help"])
+        .output()
         .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let failing = include_str!("../examples/loops_bad.clj");
-    let fixed = failing.replace("(recur false \"bad\")", "(recur false 12345)");
-    for (id, source, expected) in [(1, failing, 4), (2, &fixed, 3), (3, &fixed, 3)] {
-        let request = serde_json::json!({"id": id, "path": "loops.clj", "source": source});
-        writeln!(input, "{request}").unwrap();
-        input.flush().unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        let report = &response["result"];
-        assert_eq!(response["id"], id);
-        assert_eq!(
-            report["diagnostics"].as_array().unwrap().len(),
-            expected,
-            "{report}"
-        );
-        assert_eq!(report["complete"], true);
-        if id == 2 {
-            assert_eq!(report["stats"]["checked_functions"], 1);
-            assert_eq!(report["stats"]["reused_functions"], 3);
-        }
-        if id == 3 {
-            assert_eq!(report["stats"]["checked_functions"], 0);
-            assert_eq!(report["stats"]["reused_functions"], 4);
-        }
-    }
-    drop(input);
-    assert!(child.wait().unwrap().success());
-}
-
-#[test]
-fn serve_streams_typed_reports_with_arbitrary_ids_and_unicode_on_one_line() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .arg("serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let id = serde_json::json!({"editor": "сессия\n1", "seq": [1, 2]});
-    let request = serde_json::json!({
-        "id": id,
-        "files": [{
-            "path": "é.clj",
-            "source": "(defn label {:t/sig '[:-> string?]} [] \"été\")"
-        }],
-        "externs": null
-    });
-    writeln!(input, "{request}").unwrap();
-    let mut line = String::new();
-    output.read_line(&mut line).unwrap();
-    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(response["id"], id);
-    assert_eq!(response["result"]["version"], 1);
-    assert_eq!(response["result"]["files"][0]["path"], "é.clj");
-    assert_eq!(response["result"]["files"][0]["ok"], true);
-    assert_eq!(
-        response["result"]["files"][0]["diagnostics"],
-        serde_json::json!([])
-    );
-    drop(input);
-    assert!(child.wait().unwrap().success());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'serve'"));
 }

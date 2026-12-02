@@ -196,11 +196,9 @@ impl Checker<'_> {
             }
             CoreForm::VectorTransform => self.vector_transform(xs, span, env, name),
             CoreForm::RegexMatch => {
-                let stock = name == "clojure.core/re-find"
-                    && xs.len() == 2
-                    && self
-                        .model
-                        .can_use_standard_core(xs[0].symbol().unwrap(), self.globals);
+                let stock = self
+                    .model
+                    .can_use_standard_core(xs[0].symbol().unwrap(), self.globals);
                 self.regex_match(&xs[1..], span, env, name, stock)
             }
             CoreForm::Substring => {

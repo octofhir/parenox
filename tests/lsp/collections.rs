@@ -252,6 +252,8 @@ fn change_collection_respects_reader_conditional_context() {
         "[#?(:clj [5 6])]\r\n",
         "[#?@(:clj #?(:clj [11 12]))]\r\n",
         "[#?@(:clj `~[13 14])]\r\n",
+        "[\"🧪\" #?@(:clj `(clojure.core/unquote #_:ignored [17 18]))]\r\n",
+        "[#?@(:clj (clojure.core/unquote [19 20]))]\r\n",
         "[#?@(:clj ~[15 16])]\r\n",
         "[#?@(:clj [[7 8]]) #example/tag[9 0] #_[]]\r\n",
     );
@@ -272,6 +274,22 @@ fn change_collection_respects_reader_conditional_context() {
             ("^:keep ", "[3 4]", Some(&["list"]), "set", None),
             ("#?(:clj ", "[11 12]", Some(&["list"]), "set", None),
             ("`~", "[13 14]", Some(&["list"]), "set", None),
+            ("#_:ignored ", "[17 18]", Some(&["list"]), "map", None),
+            ("#_:ignored ", "[17 18]", Some(&["list"]), "set", None),
+            (
+                "#_:ignored ",
+                "[17 18]",
+                Some(&["list"]),
+                "list",
+                Some("(17 18)"),
+            ),
+            (
+                "(clojure.core/unquote ",
+                "[19 20]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{19 20}"),
+            ),
             (
                 "~",
                 "[15 16]",
@@ -405,6 +423,40 @@ fn change_collection_preserves_nested_splicing_require_in_rewrite_clj() {
             ),
             (
                 "#?@(:clj [",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "list",
+                Some("([clojure.java.io :as io])"),
+            ),
+        ],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn change_collection_preserves_explicit_unquote_splice_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    // The explicit syntax-quote/unquote leaves the selected reader value unchanged.
+    let source = original.replace('\n', "\r\n").replacen(
+        "#?@(:clj [[clojure.java.io :as io]])",
+        "#?@(:clj `(clojure.core/unquote [[clojure.java.io :as io]]))",
+        1,
+    );
+    verify_collection_rewrites(
+        "src/unquote_splicing_reader.cljc",
+        &source,
+        &[
+            (
+                "`(clojure.core/unquote ",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "set",
+                None,
+            ),
+            (
+                "`(clojure.core/unquote ",
                 "[[clojure.java.io :as io]]",
                 Some(&["list"]),
                 "list",

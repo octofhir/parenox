@@ -8,7 +8,6 @@ mod lsp;
 mod nrepl;
 mod runtime;
 mod sarif;
-mod serve;
 mod stdin_buffer;
 mod workspace;
 
@@ -72,7 +71,6 @@ fn run() -> Result<u8, String> {
         Some(Command::Fmt(options)) => format_cli::run(options),
         Some(Command::Lint(options)) => lint_cli::run(options),
         Some(Command::DiffExterns(options)) => extern_diff_cli::run(options),
-        Some(Command::Serve { check_unannotated }) => serve::run(check_unannotated),
         Some(Command::Lsp(options)) => lsp::run(options),
         Some(Command::Syntax { path }) => syntax(&path),
         Some(Command::Bench { path, iterations }) => bench(&path, iterations as usize),

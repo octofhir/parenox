@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use parenox::{Report, Session};
-use serde_json::{Value, json};
+use serde_json::Value;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 struct Classpath(PathBuf);
@@ -1337,6 +1337,70 @@ fn uri_string_matches_the_pinned_clojure_jvm() {
 }
 
 #[test]
+fn regexes_accept_jdk_text_buffers_without_treating_nil_or_numbers_as_text() {
+    let classes = Classpath::new("jvm-regex-text");
+    for class in ["java/lang/StringBuilder", "java/lang/StringBuffer"] {
+        classes.write(
+            class,
+            Some("java/lang/Object"),
+            &[],
+            &[(0x0001, "<init>", "(Ljava/lang/String;)V")],
+        );
+    }
+    let source = include_str!("fixtures/jvm-regex-text.clj");
+    let report = classes.session().check("jvm_regex_text.clj", source);
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [("PNX2322", "nil"), ("PNX2322", "7")],
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 5);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn regex_text_buffers_match_the_pinned_clojure_jvm() {
+    let oracle = r#"(do
+      (assert (= "1.13.0-alpha11" (clojure-version)))
+      (assert (= "file:///tmp/parenox.clj" (jvm-regex-text/conform-uri-scheme "file:/tmp/parenox.clj")))
+      (assert (= ["a" "a" nil] (jvm-regex-text/capture-groups)))
+      (assert (= "a" (jvm-regex-text/string-or-buffer true) (jvm-regex-text/string-or-buffer false)))
+      (assert (try (jvm-regex-text/nil-text)
+                   false
+                   (catch NullPointerException _ true)))
+      (assert (try (jvm-regex-text/not-text)
+                   false
+                   (catch ClassCastException _ true))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "-M",
+            "-i",
+            "tests/fixtures/jvm-regex-text.clj",
+            "-e",
+            oracle,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn java_results_feed_chains_without_erasing_nil_or_compiler_dispatch() {
     let classes = Classpath::new("jvm-chains");
     classes.write(
@@ -1560,7 +1624,7 @@ fn missing_classpath_metadata_stays_incomplete_and_new_classpath_invalidates_reu
 }
 
 #[test]
-fn cli_and_serve_use_only_the_selected_cached_project_jars() {
+fn cli_uses_only_the_selected_cached_project_jars() {
     let classes = Classpath::new("project-manifest");
     let root = classes.0.canonicalize().unwrap();
     let class = "fixtures/Counter";
@@ -1581,7 +1645,7 @@ fn cli_and_serve_use_only_the_selected_cached_project_jars() {
     write_jar(&selected_jar, "(J)I");
 
     // The editor can find a core JAR through a local CLI install's deps.edn.
-    // Check and serve must not use that fallback, even when it supplies the class.
+    // Check must not use that fallback, even when it supplies the class.
     let install = root.join("installed");
     let bin = install.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -1654,73 +1718,6 @@ fn cli_and_serve_use_only_the_selected_cached_project_jars() {
     incomplete(&check(&["src/demo.clj"]).1);
     incomplete(&check(&["--classpath", "classpath.txt"]).1);
 
-    let mut child = command()
-        .arg("serve")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut request = |request: Value| {
-        writeln!(input, "{request}").unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], request["id"], "{response}");
-        let result = &response["result"];
-        assert_eq!(
-            result["files"].as_array().map(Vec::len),
-            Some(1),
-            "{response}"
-        );
-        result.clone()
-    };
-    let explicit = request(json!({
-        "op":"open_project", "id":1, "root":root, "classpath":"classpath.txt"
-    }));
-    incomplete(&explicit["files"][0]);
-    let opened = request(json!({
-        "op":"open_project", "id":2, "root":root, "aliases":["test"]
-    }));
-    let tracked = &opened["files"][0];
-    assert_eq!(tracked["complete"], selected["complete"]);
-    assert_eq!(tracked["ok"], selected["ok"]);
-    let [tracked_finding] = tracked["diagnostics"].as_array().unwrap().as_slice() else {
-        panic!("expected just the Java type mismatch: {tracked}");
-    };
-    for key in ["code", "message", "span", "contract"] {
-        assert_eq!(tracked_finding[key], finding[key]);
-    }
-
-    let unchanged = request(json!({"op":"update", "id":3}));
-    assert_eq!(unchanged["stats"]["reused_functions"], 1, "{unchanged}");
-    assert_eq!(unchanged["stats"]["checked_functions"], 0);
-
-    // An explicit disk refresh reloads class metadata under the inferred
-    // project directories, while retaining the existing syntax parses.
-    let refreshed = request(json!({"op":"refresh_project", "id":4}));
-    assert_eq!(refreshed["files"][0]["diagnostics"], tracked["diagnostics"]);
-    assert_eq!(refreshed["stats"]["reused_parses"], 1);
-    assert_eq!(refreshed["stats"]["checked_functions"], 1);
-
-    let replacement = root.join("replacement.jar");
-    write_jar(&replacement, "(Z)I");
-    fs::rename(&replacement, &selected_jar).unwrap();
-    let replaced = request(json!({"op":"refresh_project", "id":5}));
-    assert_eq!(replaced["ok"], true, "{replaced}");
-    assert_eq!(replaced["complete"], true);
-    assert_eq!(replaced["stats"]["reused_parses"], 1);
-    assert_eq!(replaced["stats"]["checked_functions"], 1);
-
-    fs::remove_file(selected_jar).unwrap();
-    let removed = request(json!({"op":"refresh_project", "id":6}));
-    incomplete(&removed["files"][0]);
-    assert_eq!(removed["stats"]["reused_parses"], 1);
-    assert_eq!(removed["stats"]["checked_functions"], 1);
-
-    drop(input);
-    assert!(child.wait().unwrap().success());
     assert_eq!(
         fs::read_to_string(root.join("src/demo.clj")).unwrap(),
         source
@@ -1881,11 +1878,9 @@ fn manifest_classpath_overrides_replace_or_remove_cached_classes_without_adding_
     )
     .unwrap();
     fs::create_dir(root.join("src")).unwrap();
-    fs::write(
-        root.join("src/demo.clj"),
-        "(ns demo (:import [fixtures Counter]))\n(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))",
-    )
-    .unwrap();
+    let source = r#"(ns demo (:import [fixtures Counter]))
+(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))"#;
+    fs::write(root.join("src/demo.clj"), source).unwrap();
     let explicit = std::env::join_paths([Path::new("src"), &cached, &replacement]).unwrap();
     fs::write(root.join("explicit.txt"), explicit.to_str().unwrap()).unwrap();
 
@@ -1950,46 +1945,21 @@ fn manifest_classpath_overrides_replace_or_remove_cached_classes_without_adding_
         );
     };
     write_directory_class("(Z)I");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .current_dir(root)
-        .arg("serve")
-        .env("JAVA_HOME", root.join("no-jdk"))
-        .env("PATH", "")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut request = |request: Value| {
-        writeln!(input, "{request}").unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["id"], request["id"], "{response}");
-        let result = &response["result"];
-        assert_eq!(
-            result["files"].as_array().map(Vec::len),
-            Some(1),
-            "{response}"
-        );
-        result.clone()
-    };
-    let opened = request(json!({"op":"open_project", "id":1,"root":root,"aliases":["dir"]}));
-    assert_eq!(opened["ok"], true, "{opened}");
-    assert_eq!(opened["complete"], true, "{opened}");
+    let mut session = Session::default();
+    let paths = vec![directory.0.clone()];
+    assert!(session.set_java_classpath(paths.clone()));
+    let opened = session.check("demo.clj", source);
+    assert!(opened.ok && opened.complete, "{opened:#?}");
 
     // Rebuilding changes the descriptor but not the classpath or Clojure source.
     write_directory_class("(J)I");
-    let refreshed = request(json!({"op":"refresh_project", "id":2}));
-    drop(input);
-    assert!(child.wait().unwrap().success());
-    assert_eq!(refreshed["ok"], false, "{refreshed}");
-    assert_eq!(refreshed["complete"], true, "{refreshed}");
-    assert_eq!(refreshed["files"][0]["diagnostics"][0]["code"], "PNX2322");
-    assert_eq!(refreshed["stats"]["parsed_files"], 0);
-    assert_eq!(refreshed["stats"]["reused_parses"], 1);
-    assert_eq!(refreshed["stats"]["checked_functions"], 1);
+    assert!(session.refresh_java_classpath(paths));
+    let refreshed = session.check("demo.clj", source);
+    assert!(!refreshed.ok && refreshed.complete, "{refreshed:#?}");
+    assert_eq!(findings(source, &refreshed, "PNX2322"), ["true"]);
+    assert_eq!(refreshed.stats.parsed_files, 0);
+    assert_eq!(refreshed.stats.reused_parses, 1);
+    assert_eq!(refreshed.stats.checked_functions, 1);
 }
 
 #[test]

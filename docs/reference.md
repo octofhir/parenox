@@ -136,10 +136,10 @@ positional paths replace `:paths` and skip the default `parenox.edn` unless
 replace their matching configured list.
 
 `:suppress` maps exact diagnostic code strings to reasons. It applies to
-source reports in `check`, project diagnostics in `lsp`, and disk-backed
-`serve` sessions. `PNX9002` includes the per-file coverage warning about
-bodies checked with unknown parameter types. A rule suppresses every
-occurrence of its code, including errors and warnings that share that code.
+source reports in `check` and project diagnostics in `lsp`. `PNX9002`
+includes the per-file warning about bodies checked with unknown parameter
+types. A rule suppresses every occurrence of its code, including errors
+and warnings that share that code.
 JSON retains the original diagnostic, config path, and reason under
 `suppressed`. Suppressed findings leave the report incomplete and do not
 affect type inference. Use `--config parenox.edn` to apply the rules when
@@ -148,17 +148,14 @@ passing positional paths.
 Without configured source roots, Parenox falls back to `deps.edn`. Use
 `--deps FILE` to select a different manifest or repeat `--alias NAME` to
 include alias paths. Either option selects manifest paths instead of
-`:paths`. For `check` and disk-backed `serve`, when paths come from
-`deps.edn`, project source directories supply Java class metadata first,
-in manifest order. They are followed by direct declared JARs already on
+`:paths`. When `check` takes paths from `deps.edn`, project source
+directories supply Java class metadata first, in manifest order. They are followed by direct declared JARs already on
 disk: local JARs and exact cached Maven coordinates from the manifest and
 selected aliases. Parenox does not download them or check their Clojure
 source files.
 Selected `:classpath-overrides` can replace metadata for direct libraries
 with a local JAR or a directory of classes. For an override of a
 transitive library, provide a resolved `--classpath` instead.
-An explicit `refresh_project` also reloads class metadata from the
-manifest-selected source and override directories after a rebuild.
 
 As an alternative, use `--classpath classpath.txt`, produced by
 `clojure -Spath -M:test > classpath.txt`. Its directories supply source
@@ -166,9 +163,13 @@ files and its entries can supply Java class metadata. It cannot be
 combined with positional paths, `--deps`, or `--alias`.
 
 `:dependency-sources` adds explicit files or directories for analysis by
-`check`, `lsp`, and disk-backed `serve` sessions, including their named specs.
+`check` and `lsp`, including their named specs.
 Bulk formatting excludes dependency-only paths. For Clojure analysis of
 a dependency, supply a source checkout or use externs.
+
+Use `parenox definition --file FILE --offset N` to find the definition of a
+saved reference from the CLI. The offset is measured in UTF-8 bytes from
+the start of the file.
 
 ### Formatting
 
@@ -312,6 +313,9 @@ unknown macro arguments and names that might shadow core. It suggests
 the simpler call but does not apply a rewrite. In standard `clojure.test`
 forms, it also checks the bodies of `deftest` and `testing`, and the
 expression in `(is (nil? expr))`. It does not expand user assertions.
+Enable `reduce-without-init` to flag recognized JVM `reduce` calls that
+omit the initial value, including a final `reduce` step of `->` or `->>`.
+It suggests choosing an initial value and does not rewrite the call.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
@@ -387,7 +391,9 @@ source name with literal `:const` or `:private` metadata.
 A regex literal in a source `def` has type `java.util.regex.Pattern`.
 The reader records capture counts for supported syntax, including Java
 control escapes, noncapturing groups, and inline flags outside comment mode.
-`re-find` and `re-matches` use non-nil `String` for a top-level capture
+On the JVM, the standard two-argument `re-find` and `re-matches` also
+accept known `StringBuilder` and `StringBuffer` text. They use non-nil
+`String` for a top-level capture
 known to participate in every successful match. Possible omissions, such
 as optional captures or captures in alternatives, retain nil.
 `re-find` and `re-matches` use that count through source vars, local bindings,
@@ -1864,7 +1870,8 @@ project, a buffer has no project context.
   reader errors on supported branches. The branch table of a reader
   conditional stays a list, and a collection directly spliced by `#?@`
   can only be changed to a list or vector. For nested splices, Parenox
-  checks the surrounding conditional before offering map or set.
+  checks the surrounding conditional before offering map or set. Threading
+  skips the branch table but still works on calls inside its branches.
 - **Move all expressions to get/get-in** combines nested keyword lookups,
   resolved core `get` calls and `get-in` calls with vector paths. Invoke
   the action or `get-in-all` with `[uri, line, character]` at the opening
@@ -2291,57 +2298,6 @@ Opening or checking sources never starts or connects to nREPL.
 `just nrepl-runtime-smoke /path/to/nrepl-1.5.2.jar /path/to/java /path/to/cljrs`
 starts both pinned servers on loopback for a namespace and session smoke test.
 
-## Agent sessions
-
-`parenox serve` reads JSON Lines. Each request gets one flushed response
-with `id` and `result`, or an error. If a line is not valid JSON, its
-error response has `id: null` and the session continues. Use full file
-contents, not patches.
-
-```json
-{"id":1,"path":"demo.clj","source":"(defn f {:t/sig '[:-> number?]} [] 1)"}
-{"id":2,"op":"open","files":[{"path":"demo.clj","source":"(ns demo)"}]}
-{"id":3,"op":"update","changes":[{"path":"demo.clj","source":"(ns demo) (def limit 5) (defn f [] limit)"}]}
-{"id":4,"op":"definition","path":"demo.clj","offset":35}
-```
-
-- A request with `files` and no `op` checks a complete snapshot without
-  changing the tracked project. `open` replaces the tracked snapshot.
-- `update` accepts optional `changes` and `remove`. An omitted `externs`
-  retains the extern snapshots; an array of `{path, source}` objects
-  replaces them. A single object is also accepted. Use `null` or `[]`
-  to clear externs. A valid edit is kept even if it introduces diagnostics.
-- `{"op":"open_project","root":"/path/to/project","aliases":["test"]}`
-  loads the project from disk. Specify `classpath` instead of `aliases`
-  for a resolved classpath. `refresh_project` reloads disk while
-  retaining unsaved overlays and extern overrides. After saving or
-  discarding edits, pass `"release":["/absolute/path/to/file.clj"]` to use
-  disk contents again for those paths. Disk-backed sessions accept source
-  paths under the absolute root passed to `open_project`, even if that root
-  is a symlink. Edits and queries refer to the same file as the path in the
-  report. An alternate absolute path that resolves to an already known
-  source can also be used. Once it supplies an edit or a removal, the
-  alias stays bound to that source until release, even if the symlink is
-  moved or removed. Parenox does not guess alternate paths for unsaved
-  new files or paths with `..`. In-memory sessions created with `open`
-  use paths as written.
-  Pass `"release_externs":true` to restore the externs configured on disk.
-  If the reload fails, the current snapshot and all overlays are kept.
-- `definition` and `hover` use a zero-based UTF-8 byte offset.
-  Definition returns a source `path` and `span` or `null`. Hover returns
-  a var's qualified `name`, display `signatures`, and available `contract`,
-  `documentation` and `arglists`. An unresolved reference returns `null`.
-  Use `parenox definition --file FILE --offset N` for a disk-backed query.
-
-Results include `ok`, `complete`, diagnostics, and statistics for parsed
-and reused files and checked and reused functions. The in-memory session
-reuses unaffected results on edits; there is no on-disk cache.
-Start `parenox serve --check-unannotated` to check recognized unannotated
-bodies as in `parenox check --check-unannotated`. When only a source
-namespace's public declarations change, it can reuse body checks in
-files that did not look up that namespace. Changes to specs, EDN externs
-or the classpath still invalidate these cached checks across the project.
-
 ## Performance and development
 
 - `parenox-frontend` owns the reader, forms and CST. `parenox-analysis`
@@ -2352,10 +2308,11 @@ or the classpath still invalidate these cached checks across the project.
   `parenox-runtime` owns the Parenox, JVM and clojurust backends.
   The root package wires the CLI, disk projects and process supervision.
 - `just verify` runs formatting checks, Clippy, and tests.
-- `just agent-loop` measures the clinic edit scenario; `just bench` runs a
-  synthetic single-file workload. `just bench-wide-project` measures a shared
-  namespace with 128 consumers. `just bench-java-project` measures instance
-  method checking with a local JDK. `parenox bench FILE` measures in-process checks.
+- `just agent-loop` measures the clinic edit scenario in an in-process
+  `Session`; `just bench` runs a synthetic single-file workload.
+  `just bench-wide-project` measures a shared namespace with 128 consumers.
+  `just bench-java-project` measures instance method checking with a local
+  JDK. `parenox bench FILE` measures in-process checks.
 - `just runtime-smoke` uses Clojure/JVM. Run
   `clojure -M tests/fixtures/spec-int-conformer.clj` and
   `clojure -M tests/fixtures/spec-enum-conformer.clj` to verify the

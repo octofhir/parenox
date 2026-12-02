@@ -1,18 +1,24 @@
-//! Single-key paths in known JVM expression positions. No macro expansion.
+//! Built-in call rules in known JVM expression positions. No macro expansion.
 
 mod test_imports;
 
 use std::collections::BTreeSet;
 
-use parenox_frontend::reader::{Form, Kind};
+use parenox_frontend::reader::{Form, Kind, Span};
 
+use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Finding, Level, function_bodies, strip_first};
 use test_imports::{TestForm, TestImports};
 
 const CORE: &str = "clojure.core/";
 
-pub(super) fn check(forms: &[Form], level: Level, findings: &mut Vec<Finding>) {
+pub(super) fn check(forms: &[Form], rules: RuleLevels<'_>, findings: &mut Vec<Finding>) {
+    let single_key_in = rules.level(Code::SingleKeyIn);
+    let reduce_without_init = rules.level(Code::ReduceWithoutInit);
+    if single_key_in.is_none() && reduce_without_init.is_none() {
+        return;
+    }
     let Some((name, clauses, body)) = leading_namespace(forms) else {
         return;
     };
@@ -32,13 +38,18 @@ pub(super) fn check(forms: &[Form], level: Level, findings: &mut Vec<Finding>) {
     if !names.collect(&forms[0]) {
         return;
     }
+    let before = findings.len();
     Walk {
         names,
         tests,
-        level,
+        single_key_in,
+        reduce_without_init,
         findings,
     }
     .visit_all(body);
+    if findings.len() != before {
+        findings.sort_by_key(|finding| finding.span.start.offset);
+    }
 }
 
 fn unknown_core_imports(clause: &Form) -> bool {
@@ -160,7 +171,8 @@ impl<'a> WrittenNames<'a> {
 struct Walk<'a, 'report> {
     names: WrittenNames<'a>,
     tests: TestImports<'a>,
-    level: Level,
+    single_key_in: Option<Level>,
+    reduce_without_init: Option<Level>,
     findings: &'report mut Vec<Finding>,
 }
 
@@ -172,9 +184,16 @@ impl Walk<'_, '_> {
     }
 
     fn visit(&mut self, form: &Form) {
-        match &form.without_metadata().kind {
-            Kind::List(items) => self.visit_call(items),
-            Kind::AnonymousFunction(f) => self.visit_call(&f.body),
+        let form = form.without_metadata();
+        match &form.kind {
+            Kind::List(items) => self.visit_call(items, form.span),
+            Kind::AnonymousFunction(f) => {
+                // The implicit call starts at the '(' after the reader '#'.
+                let mut span = form.span;
+                span.start.offset += 1;
+                span.start.column += 1;
+                self.visit_call(&f.body, span);
+            }
             Kind::Vector(items)
             | Kind::Map(items)
             | Kind::Set(items)
@@ -183,7 +202,7 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn visit_call(&mut self, forms: &[Form]) {
+    fn visit_call(&mut self, forms: &[Form], span: Span) {
         let Some((head, args)) = forms.split_first() else {
             return;
         };
@@ -217,6 +236,8 @@ impl Walk<'_, '_> {
             (Some("get-in"), [_, path] | [_, path, _]) => self.path(path, "get"),
             (Some("assoc-in"), [_, path, _]) => self.path(path, "assoc"),
             (Some("update-in"), [_, path, _, ..]) => self.path(path, "update"),
+            (Some("reduce"), [_, _]) => return self.report_reduce(span),
+            (Some("->" | "->>"), [_, .., last]) => return self.final_reduce_step(last),
             (Some("let" | "loop"), _) => return self.visit_bindings(args),
             (Some("fn"), _) => return self.visit_fn(args),
             (Some("defn" | "defn-"), [name, tail @ ..]) if name.symbol().is_some() => {
@@ -271,12 +292,37 @@ impl Walk<'_, '_> {
         function_bodies(forms, |body| self.visit_all(body));
     }
 
+    fn final_reduce_step(&mut self, form: &Form) {
+        // A final step gets exactly one operand from either threading macro.
+        // Earlier steps might become data to a subsequent macro.
+        let form = form.without_metadata();
+        if let Kind::List(items) = &form.kind
+            && let [head, _] = items.as_slice()
+            && head.symbol().and_then(|name| self.names.core_name(name)) == Some("reduce")
+        {
+            self.report_reduce(form.span);
+        }
+    }
+
+    fn report_reduce(&mut self, span: Span) {
+        if let Some(level) = self.reduce_without_init {
+            self.findings.push(Finding {
+                code: Code::ReduceWithoutInit,
+                level,
+                span,
+                message: "Reduce called without an explicit initial value".into(),
+            });
+        }
+    }
+
     fn path(&mut self, path: &Form, replacement: &str) {
         // A computed/quoted/metadata-bearing path is outside this rule.
-        if matches!(&path.kind, Kind::Vector(items) if items.len() == 1) {
+        if let Some(level) = self.single_key_in
+            && matches!(&path.kind, Kind::Vector(items) if items.len() == 1)
+        {
             self.findings.push(Finding {
                 code: Code::SingleKeyIn,
-                level: self.level,
+                level,
                 span: path.span,
                 message: format!("Consider clojure.core/{replacement} for a one-key path"),
             });

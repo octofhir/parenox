@@ -36,6 +36,7 @@ The `parenox-linter` crate uses the shared reader. It reports reader failures an
 | `duplicate-refer` | A repeated symbol in one `:require` libspec's `:refer` vector | `:off` |
 | `docstring-leading-trailing-whitespace` | Whitespace at either end of an explicit top-level docstring | `:off` |
 | `single-key-in` | A written one-element vector path in known JVM `get-in`, `assoc-in` or `update-in` calls | `:off` |
+| `reduce-without-init` | A known JVM `reduce` call without an initial value | `:off` |
 
 To override rule levels, run `parenox lint --config lint.edn src` and put one EDN map in `lint.edn`:
 
@@ -97,6 +98,11 @@ For `single-key-in`, Parenox and clj-kondo agreed on two findings:
 `lib/test/clojure_lsp/feature/completion_test.clj:920:99–111`.
 The other two clj-kondo findings are inside `with-redefs` and other
 calls outside the supported expressions.
+
+With `reduce-without-init`, Parenox matched two of clj-kondo's five
+findings, at `lib/src/clojure_lsp/classpath.clj:159:10–28` and
+`lib/src/clojure_lsp/feature/completion_lib.clj:153:8–22`.
+Other findings occur in expressions the rule does not follow.
 
 ## What clj-kondo does
 
