@@ -125,7 +125,9 @@ fn externs_cannot_override_modeled_functions_or_macros() {
             (defn thread {:t/sig '[:-> number?]} [] (-> 1 inc))
             (defn checked-name {:t/sig '[:-> #{\"abc\"}]} [] (name :demo/abc))
             (defn checked-namespace {:t/sig '[:-> #{\"demo\"}]} [] (namespace :demo/abc))
-            (defn unmodeled {:t/sig '[:-> symbol?]} [] (gensym \"label-\"))",
+            (defn checked-gensym {:t/sig '[:-> symbol?]} [] (gensym \"label-\"))
+            (defn unmodeled {:t/sig '[:-> integer?]} [] (rand-int 6))
+            (defn unmodeled-bad-argument {:t/sig '[:-> integer?]} [] (rand-int \"bad\"))",
     };
     let externs = Source {
         path: "externs.edn",
@@ -135,20 +137,34 @@ fn externs_cannot_override_modeled_functions_or_macros() {
                   clojure.string/upper-case [number? :-> number?]
                   clojure.core/name [keyword? :-> string?]
                   clojure.core/namespace [number? :-> number?]
-                  clojure.core/gensym [string? :-> symbol?]}",
+                  clojure.core/gensym [number? :-> number?]
+                  clojure.core/rand-int [number? :-> integer?]}",
     };
     let report = Session::default().check_project(&[app], Some(externs));
-    assert_eq!(report.files[0].diagnostics.len(), 1, "{report:#?}");
-    assert_eq!(report.files[0].diagnostics[0].code, "PNX2322");
-    assert_eq!(report.files[1].diagnostics.len(), 6, "{report:#?}");
-    for (diagnostic, name) in report.files[1].diagnostics.iter().zip([
+    let [inc, rand_int] = report.files[0].diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(inc.code, "PNX2322");
+    assert_eq!(rand_int.code, "PNX2322");
+    assert_eq!(
+        to_value(&rand_int.contract).unwrap(),
+        json!({"name":"clojure.core/rand-int", "kind":"extern", "path":"externs.edn"})
+    );
+    let rejected = [
         "clojure.core/inc",
         "clojure.core/get",
         "clojure.core/->",
         "clojure.string/upper-case",
         "clojure.core/name",
         "clojure.core/namespace",
-    ]) {
+        "clojure.core/gensym",
+    ];
+    assert_eq!(
+        report.files[1].diagnostics.len(),
+        rejected.len(),
+        "{report:#?}"
+    );
+    for (diagnostic, name) in report.files[1].diagnostics.iter().zip(rejected) {
         assert_eq!(diagnostic.code, "PNX2790");
         assert_eq!(
             &externs.source[diagnostic.span.start.offset..diagnostic.span.end.offset],

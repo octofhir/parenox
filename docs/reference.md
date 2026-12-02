@@ -325,6 +325,10 @@ unknown macro arguments and names that might shadow core. It suggests
 the simpler call but does not apply a rewrite. In standard `clojure.test`
 forms, it also checks the bodies of `deftest` and `testing`, and the
 expression in `(is (nil? expr))`. It does not expand user assertions.
+In stock JVM `->`, it checks a written path in a final supported
+step or before a suffix of valid stock `assoc` steps. It also walks
+the two arguments of stock `with-meta`. An unknown following step
+can treat the threaded form as data, so it blocks this check.
 Enable `reduce-without-init` to flag recognized JVM `reduce` calls that
 omit the initial value, including a final `reduce` step of `->` or `->>`.
 It suggests choosing an initial value and does not rewrite the call.

@@ -295,3 +295,119 @@ fn checks_stock_case_results_but_not_labels_or_opaque_forms() {
 "#;
     assert_eq!(paths(source), ["[:known]", "[:default]"]);
 }
+
+#[test]
+fn finds_written_paths_in_stock_thread_first_and_with_meta() {
+    let source = r#"(ns example)
+(defn shift [m path]
+  (with-meta [(peek path) (-> path
+                             (update-in [:prior] pop)
+                             (assoc :changed? true)
+                             (clojure.core/assoc :seen? true))]
+    (meta m)))
+(defn update [m]
+  (let [changed (-> m (update-in [:final] inc))]
+    [(-> changed (get-in [:read]))
+     (-> changed (get-in [:read-with-default] 0))
+     (clojure.core/-> changed (clojure.core/assoc-in [:write] 1))]))
+"#;
+    assert_eq!(
+        paths(source),
+        [
+            "[:prior]",
+            "[:final]",
+            "[:read]",
+            "[:read-with-default]",
+            "[:write]"
+        ],
+    );
+}
+
+#[test]
+fn leaves_unknown_thread_steps_and_non_expression_contexts_opaque() {
+    let source = r#"(ns example (:require [fixture.dsl :as dsl]))
+(defn sites [m f]
+  (-> m (update-in [:unknown-following-step] f) (dsl/wrap))
+  (-> m (update-in [:modeled-following-step] f) (dsl/function))
+  (-> m (update-in [:unknown-before-assoc] f) (dsl/wrap) (assoc :x true))
+  (-> m (update-in [:malformed-assoc] f) (assoc :missing-value))
+  (-> m (update-in [:malformed-update]))
+  (-> m (assoc-in [:malformed-write]))
+  (-> m (get-in [:malformed-read] nil :extra))
+  (-> m (update-in [] f))
+  (-> m (update-in [:multiple :keys] f))
+  (-> m (update-in '[:quoted-path] f))
+  (->> f (update-in m [:thread-last]))
+  (dsl/wrap (-> m (update-in [:unknown-outer-macro] f)))
+  (with-meta (-> m (update-in [:malformed-meta] f)) nil :extra)
+  '(-> m (update-in [:quoted-thread] f))
+  #_(-> m (update-in [:discarded-thread] f)))
+"#;
+    let config = Config::from_edn(
+        "{:rules {:single-key-in :warning} :function-calls #{fixture.dsl/function}}",
+    )
+    .unwrap();
+    let findings = lint_with_config(source, Language::Clojure, &config);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn threaded_calls_require_stock_operators_and_a_stock_with_meta() {
+    for (name, bare_form) in [
+        ("->", "(-> {} (clojure.core/update-in [:opaque] inc))"),
+        (
+            "assoc",
+            "(clojure.core/-> {} (clojure.core/update-in [:opaque] inc) (assoc :x 1))",
+        ),
+        (
+            "update-in",
+            "(clojure.core/-> {} (update-in [:opaque] inc))",
+        ),
+        (
+            "with-meta",
+            "(with-meta (clojure.core/-> {} (clojure.core/update-in [:opaque] inc)) nil)",
+        ),
+    ] {
+        let fully_qualified = "(clojure.core/with-meta (clojure.core/-> {} (clojure.core/update-in [:trusted] inc) (clojure.core/assoc :x 1)) nil)";
+        for source in [
+            format!("(ns example) (let [{name} identity] {bare_form} {fully_qualified})"),
+            format!(
+                "(ns example (:require [fixture.dsl :refer [{name}]])) {bare_form} {fully_qualified}"
+            ),
+        ] {
+            assert_eq!(paths(&source), ["[:trusted]"], "{source}");
+        }
+        let source = format!(
+            "(ns example) (with-redefs [clojure.core/{name} identity] {bare_form}) {fully_qualified}"
+        );
+        assert!(paths(&source).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn threaded_paths_still_inspect_only_the_jvm_branch() {
+    let source = r#"(ns example)
+#?(:clj (with-meta (-> {} (update-in [:jvm] inc) (assoc :x 1)) nil)
+   :cljs (with-meta (-> {} (update-in [:js] inc) (assoc :x 1)) nil))
+"#;
+    for branch in [":clj", ":both", ":cljs"] {
+        let config = Config::from_edn(&format!(
+            "{{:rules {{:single-key-in :warning}} :cljc-branches {branch}}}"
+        ))
+        .unwrap();
+        let findings = lint_with_config(source, Language::Cljc, &config);
+        let sites = findings
+            .iter()
+            .map(|finding| {
+                let span = finding.span;
+                &source[span.start.offset..span.end.offset]
+            })
+            .collect::<Vec<_>>();
+        let expected = if branch == ":cljs" {
+            &[][..]
+        } else {
+            &["[:jvm]"]
+        };
+        assert_eq!(sites, expected, "{branch}");
+    }
+}

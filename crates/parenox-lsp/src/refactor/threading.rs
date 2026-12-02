@@ -16,6 +16,12 @@ pub(super) enum Direction {
     Last,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallContext {
+    Ordinary,
+    Unquoted,
+}
+
 impl Direction {
     pub(super) fn from_arrow(arrow: &str) -> Option<Self> {
         match raw_name(arrow) {
@@ -54,9 +60,7 @@ pub(super) fn thread(
         return None;
     }
     let call = token.parent()?;
-    if !active_call(&call) {
-        return None;
-    }
+    let context = call_context(&call, true)?;
     let (mut input, step) = extract(&call, source, direction, all)?;
     let mut steps = vec![step];
     if all {
@@ -71,11 +75,20 @@ pub(super) fn thread(
 
     let start_offset = usize::from(call.text_range().start());
     let arrow = direction.arrow();
-    let qualified = if session.core_completion_visible(path, arrow, start_offset)
+    let qualified = if context == CallContext::Ordinary
+        && session.core_completion_visible(path, arrow, start_offset)
         && symbol_mentions(&call, arrow).next().is_none()
     {
         arrow.to_owned()
     } else {
+        // The checker may not see lexical bindings or refer-all inside the
+        // unquote. Use the qualified arrow only when core is not redirected
+        // or supplied as project source.
+        if session.completion_archive_namespace(path, "clojure.core", start_offset)
+            != Some("clojure.core")
+        {
+            return None;
+        }
         format!("clojure.core/{arrow}")
     };
     let newline = if source.contains("\r\n") {
@@ -194,13 +207,19 @@ pub(super) fn end(form: &SyntaxElement) -> usize {
 }
 
 pub(super) fn active_call(call: &SyntaxNode) -> bool {
+    call_context(call, false).is_some()
+}
+
+fn call_context(call: &SyntaxNode, follow_unquotes: bool) -> Option<CallContext> {
     use SyntaxKind::*;
-    call.kind() == List
-        && !call.parent().is_some_and(|node| node.kind() == Conditional)
-        && !call.ancestors().skip(1).any(inactive_context)
-        && !call
-            .descendants_with_tokens()
-            .any(|part| matches!(part.kind(), Error | ErrorToken))
+    if call.kind() != List || call.parent().is_some_and(|node| node.kind() == Conditional) {
+        return None;
+    }
+    let context = active_ancestors(call, follow_unquotes)?;
+    (!call
+        .descendants_with_tokens()
+        .any(|part| matches!(part.kind(), Error | ErrorToken)))
+    .then_some(context)
 }
 
 fn raw_name(name: &str) -> &str {
@@ -255,18 +274,32 @@ fn inert_or_threading_head(name: &str) -> bool {
     )
 }
 
-fn inactive_context(node: SyntaxNode) -> bool {
+fn active_ancestors(call: &SyntaxNode, follow_unquotes: bool) -> Option<CallContext> {
     use SyntaxKind::*;
-    match node.kind() {
-        Quote | SyntaxQuote | VarQuote | Discard | Metadata | Tagged | Error => true,
-        List => node
+    let mut unquotes = 0;
+    let mut context = CallContext::Ordinary;
+    let active = call.ancestors().skip(1).all(|node| match node.kind() {
+        Unquote | UnquoteSplicing if follow_unquotes => {
+            unquotes += 1;
+            true
+        }
+        // An unquote restores evaluation only outside its own template. It
+        // must not make an enclosing template's literal forms executable.
+        SyntaxQuote if unquotes > 0 => {
+            unquotes -= 1;
+            context = CallContext::Unquoted;
+            true
+        }
+        Quote | SyntaxQuote | VarQuote | Discard | Metadata | Tagged | Error => false,
+        List => !node
             .children_with_tokens()
             .skip(1)
             .find(|part| !part.kind().is_trivia() && part.kind() != Discard)
             .and_then(SyntaxElement::into_token)
             .is_some_and(|head| inert_or_threading_head(head.text())),
-        _ => false,
-    }
+        _ => true,
+    });
+    (active && unquotes == 0).then_some(context)
 }
 
 pub(super) fn symbol_mentions<'a>(

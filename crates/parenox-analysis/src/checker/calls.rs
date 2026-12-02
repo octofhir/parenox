@@ -70,6 +70,7 @@ const CORE_VECTOR: &str = "clojure.core/vector";
 const CORE_SET: &str = "clojure.core/set";
 const CORE_KEYWORD: &str = "clojure.core/keyword";
 const CORE_SYMBOL: &str = "clojure.core/symbol";
+const CORE_GENSYM: &str = "clojure.core/gensym";
 pub(super) const CORE_FORMAT: &str = "clojure.core/format";
 
 fn inferred_function_result(
@@ -1571,6 +1572,7 @@ impl<'model> Checker<'model> {
                     | CORE_ASSOC
                     | CORE_KEYWORD
                     | CORE_SYMBOL
+                    | CORE_GENSYM
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
@@ -2102,6 +2104,7 @@ impl<'model> Checker<'model> {
             }
             "clojure.string/split" => self.split_string(args),
             "clojure.core/str" => self.str_result(args),
+            CORE_GENSYM => Type::Symbol,
             "clojure.core/map?" if self.globals.project_namespaces.contains("clojure.core") => {
                 self.may_throw();
                 return self.unsupported(span, "map? requires the standard clojure.core predicate");
@@ -2245,7 +2248,9 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.string/last-index-of"
         | "clojure.string/split" => &[Arity::Fixed(2), Arity::Fixed(3)],
         "clojure.string/replace" | "clojure.core/prefer-method" => &[Arity::Fixed(3)],
-        "clojure.core/dedupe" | "clojure.core/distinct" => &[Arity::Fixed(0), Arity::Fixed(1)],
+        "clojure.core/dedupe" | "clojure.core/distinct" | CORE_GENSYM => {
+            &[Arity::Fixed(0), Arity::Fixed(1)]
+        }
         "clojure.core/aget" => &[Arity::Variadic(2)],
         "clojure.core/aset" => &[Arity::Variadic(3)],
         name if primitive_array_setter(name).is_some() => &[Arity::Variadic(3)],
@@ -2465,6 +2470,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/namespace"
             | CORE_KEYWORD
             | CORE_SYMBOL
+            | CORE_GENSYM
             | "clojure.core/map?"
             | "clojure.core/vector?"
             | "clojure.core/identity"

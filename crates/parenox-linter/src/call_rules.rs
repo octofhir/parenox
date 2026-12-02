@@ -248,7 +248,14 @@ impl Walk<'_, '_> {
             (Some("assoc-in"), [_, path, _]) => self.path(path, "assoc"),
             (Some("update-in"), [_, path, _, ..]) => self.path(path, "update"),
             (Some("reduce"), [_, _]) => return self.report_reduce(span),
-            (Some("->" | "->>"), [_, .., last]) => return self.final_reduce_step(last),
+            (Some("->"), [_, steps @ ..]) => {
+                if let Some(last) = steps.last() {
+                    self.final_reduce_step(last);
+                }
+                self.threaded_single_key_path(steps);
+                return;
+            }
+            (Some("->>"), [_, .., last]) => return self.final_reduce_step(last),
             (Some("case"), _) => {
                 for expression in case_expressions(args) {
                     self.visit(expression);
@@ -285,6 +292,7 @@ impl Walk<'_, '_> {
                 return self.visit_fn(strip_first(tail, |form| form.map().is_some()));
             }
             (Some("apply"), [_, _, ..])
+            | (Some("with-meta"), [_, _])
             | (Some("when" | "when-not"), [_, ..])
             | (Some("if-not"), [_, _] | [_, _, _])
             | (Some("and" | "or"), _) => {}
@@ -344,6 +352,33 @@ impl Walk<'_, '_> {
 
     fn visit_fn(&mut self, forms: &[Form]) {
         function_bodies(forms, |body| self.visit_all(body));
+    }
+
+    fn threaded_single_key_path(&mut self, steps: &[Form]) {
+        if self.single_key_in.is_none() {
+            return;
+        }
+        for step in steps.iter().rev() {
+            let Kind::List(items) = &step.without_metadata().kind else {
+                return;
+            };
+            let Some((head, args)) = items.split_first() else {
+                return;
+            };
+            match (
+                head.symbol().and_then(|name| self.names.core_name(name)),
+                args,
+            ) {
+                // Thread-first injects the previous result as the first operand.
+                // A proven stock assoc evaluates that operand; a macro might not.
+                (Some("assoc"), [_, _]) => continue,
+                (Some("get-in"), [path] | [path, _]) => self.path(path, "get"),
+                (Some("assoc-in"), [path, _]) => self.path(path, "assoc"),
+                (Some("update-in"), [path, _, ..]) => self.path(path, "update"),
+                _ => {}
+            }
+            return;
+        }
     }
 
     fn final_reduce_step(&mut self, form: &Form) {
