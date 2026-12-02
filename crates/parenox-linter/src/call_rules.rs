@@ -1,5 +1,6 @@
 //! Built-in call rules in known JVM expression positions. No macro expansion.
 
+mod local_functions;
 mod macro_imports;
 mod test_imports;
 
@@ -10,6 +11,7 @@ use parenox_frontend::reader::{Form, Kind, Span};
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Config, Finding, Level, case_expressions, function_bodies, strip_first};
+use local_functions::LocalFunctions;
 use macro_imports::CallImports;
 use test_imports::{TestForm, TestImports};
 
@@ -43,6 +45,9 @@ pub(super) fn check(
         core_exclusions,
         ..WrittenNames::default()
     };
+    if single_key_in.is_some() && names.bare_is_visible && inert_namespace_prelude(&forms[0]) {
+        names.local_functions = LocalFunctions::candidates(body);
+    }
     if !body.iter().all(|form| names.collect(form)) {
         return;
     }
@@ -63,6 +68,15 @@ pub(super) fn check(
     if !names.collect_namespace(&forms[0]) {
         return;
     }
+    if !names.local_functions.is_empty()
+        && (!names.bare_is_visible
+            || names.possibly_bound.contains("clojure.core")
+            || !body
+                .iter()
+                .all(|form| local_functions::stock_top_level(form, &names)))
+    {
+        names.local_functions.clear();
+    }
     let before = findings.len();
     Walk {
         names,
@@ -71,6 +85,7 @@ pub(super) fn check(
         config,
         single_key_in,
         reduce_without_init,
+        allow_local_threading: true,
         findings,
     }
     .visit_all(body);
@@ -243,6 +258,7 @@ struct WrittenNames<'a> {
     core_exclusions: Option<CoreExclusions<'a>>,
     mutates_namespaces: bool,
     possibly_bound: BTreeSet<&'a str>,
+    local_functions: LocalFunctions<'a>,
 }
 
 impl<'a> WrittenNames<'a> {
@@ -265,9 +281,14 @@ impl<'a> WrittenNames<'a> {
     fn observe_metadata(&mut self, mut form: &'a Form) -> &'a Form {
         while let Kind::Metadata(meta, target) = &form.kind {
             // Metadata on a definition can run code that changes referrals.
-            if self.core_exclusions.is_some() && self.bare_is_visible && !inert_body_metadata(meta)
+            if (self.core_exclusions.is_some() && self.bare_is_visible
+                || !self.local_functions.is_empty())
+                && !inert_body_metadata(meta)
             {
-                self.bare_is_visible = false;
+                self.local_functions.clear();
+                if self.core_exclusions.is_some() {
+                    self.bare_is_visible = false;
+                }
             }
             form = target;
         }
@@ -282,17 +303,20 @@ impl<'a> WrittenNames<'a> {
         let form = self.observe_metadata(form);
         match &form.kind {
             Kind::Symbol(name) | Kind::Keyword(name) => {
-                if self.core_exclusions.is_some()
-                    && self.bare_is_visible
+                if (self.core_exclusions.is_some() && self.bare_is_visible
+                    || !self.local_functions.is_empty())
                     && matches!(form.kind, Kind::Symbol(_))
                     && namespace_sensitive_value(name)
                 {
                     // A Var passed as a value can be invoked indirectly (e.g. apply).
-                    self.bare_is_visible = false;
+                    self.local_functions.clear();
+                    if self.core_exclusions.is_some() {
+                        self.bare_is_visible = false;
+                    }
                 }
-                self.possibly_bound.insert(name);
+                self.record_name(name, form.span.start.offset);
                 if let Some(last) = name.trim_start_matches(':').rsplit(['/', '.']).next() {
-                    self.possibly_bound.insert(last);
+                    self.record_name(last, form.span.start.offset);
                 }
                 true
             }
@@ -309,6 +333,11 @@ impl<'a> WrittenNames<'a> {
             Kind::Tagged(tag, value) => self.collect(tag) && self.collect(value),
             _ => true,
         }
+    }
+
+    fn record_name(&mut self, name: &'a str, offset: usize) {
+        self.possibly_bound.insert(name);
+        self.local_functions.written(name, offset);
     }
 
     fn collect_map(&mut self, items: &'a [Form]) -> bool {
@@ -339,14 +368,19 @@ impl<'a> WrittenNames<'a> {
             match head.rsplit('/').next().unwrap_or(head) {
                 name if referral_mutator(name) => return false,
                 "create-ns" | "remove-ns" => self.mutates_namespaces = true,
+                // letfn writes local names in list heads, not ordinary binder positions.
+                "letfn" | "letfn*" => self.local_functions.clear(),
                 _ => {}
             }
             // In particular, single_namespace cannot recognize a renamed qualifier.
-            if self.core_exclusions.is_some()
-                && self.bare_is_visible
+            if (self.core_exclusions.is_some() && self.bare_is_visible
+                || !self.local_functions.is_empty())
                 && namespace_sensitive_value(head)
             {
-                self.bare_is_visible = false;
+                self.local_functions.clear();
+                if self.core_exclusions.is_some() {
+                    self.bare_is_visible = false;
+                }
             }
         } else if !self.collect(head) {
             return false;
@@ -380,6 +414,7 @@ struct Walk<'a, 'report> {
     config: &'report Config,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
+    allow_local_threading: bool,
     findings: &'report mut Vec<Finding>,
 }
 
@@ -388,6 +423,12 @@ impl Walk<'_, '_> {
         for form in forms {
             self.visit(form);
         }
+    }
+
+    fn visit_without_local_call_proof(&mut self, forms: &[Form]) {
+        let local = std::mem::replace(&mut self.allow_local_threading, false);
+        self.visit_all(forms);
+        self.allow_local_threading = local;
     }
 
     fn visit(&mut self, form: &Form) {
@@ -451,7 +492,23 @@ impl Walk<'_, '_> {
                 self.threaded_single_key_path(steps);
                 return;
             }
-            (Some("->>"), [_, .., last]) => return self.final_reduce_step(last),
+            (Some("->>"), [_, .., last]) => {
+                self.final_reduce_step(last);
+                if self.allow_local_threading
+                    && let [seed, step] = args
+                    && let Some(explicit_args) = self
+                        .names
+                        .local_functions
+                        .threaded_args(step, span.start.offset)
+                {
+                    // This proof is deliberately only for single-key-in.
+                    let reduce = self.reduce_without_init.take();
+                    self.visit_all(explicit_args);
+                    self.visit(seed);
+                    self.reduce_without_init = reduce;
+                }
+                return;
+            }
             (Some("case"), _) => {
                 for expression in case_expressions(args) {
                     self.visit(expression);
@@ -464,7 +521,7 @@ impl Walk<'_, '_> {
                     && let Some(bindings) = bindings.vector()
                     && self.imports.external_redefs(bindings, self.config)
                 {
-                    self.visit_all(body);
+                    self.visit_without_local_call_proof(body);
                 }
                 return;
             }
@@ -498,7 +555,8 @@ impl Walk<'_, '_> {
                     .body_after(spelling, self.config)
                     .and_then(|offset| args.get(offset..))
                 {
-                    self.visit_all(body);
+                    // A modeled external macro does not prove local lexical bindings.
+                    self.visit_without_local_call_proof(body);
                 }
                 return;
             }

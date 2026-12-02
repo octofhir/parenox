@@ -50,9 +50,9 @@ clj-kondo's UTF-16 columns and Parenox's Unicode-scalar columns.
 
 | File type / branch | Files | Exact matches | Parenox only | clj-kondo only |
 | --- | ---: | ---: | ---: | ---: |
-| `.cljc` / JVM | 109 | 16 | 4 | 19 |
+| `.cljc` / JVM | 109 | 17 | 4 | 18 |
 | `.cljc` / ClojureScript | 109 | 12 | 0 | 22 |
-| `.cljc` / both | 109 | 19 | 1 | 20 |
+| `.cljc` / both | 109 | 20 | 1 | 19 |
 | `.cljs` | 10 | 0 | 0 | 0 |
 
 All eight docstring findings match in each `.cljc` mode. Neither tool
@@ -65,10 +65,11 @@ as `:bb`. The two false warnings for JS module values in Malli's
 establish bugs: Parenox keeps the two call rules JVM-only and leaves
 unknown expression positions opaque. These are findings, not timings.
 
-Four of the eight previously missed JVM `single-key-in` findings in
+Five of the eight previously missed JVM `single-key-in` findings in
 rewrite-clj now match without a project model:
 `custom_zipper/utils.cljc:81:36–40`, `101:37–41`,
-`paredit.cljc:144:34–45`, and `zip/editz.cljc:85:26–34`.
+`paredit.cljc:144:34–45`, and `zip/editz.cljc:85:26–34` and
+`98:43–46`.
 The first three are stock `->` steps at the end of the chain or
 followed only by stock `assoc`; the two in `utils.cljc` also pass
 through stock `with-meta`.
@@ -77,8 +78,12 @@ The fourth match comes from keeping unrelated core names visible
 after `:refer-clojure :exclude [replace]`. The same change matches
 two `reduce-without-init` findings: URI `uri.cljc:127:3–32` after
 `:exclude [uri?]`, and Malli `impl/regex.cljc:236:3–240:14` after
-`:exclude [+ * repeat cat]`. No other findings changed in this comparison.
-The four remaining rewrite-clj gaps still cross external or local calls.
+`:exclude [+ * repeat cat]`.
+
+The fifth match uses the earlier, unambiguous `defn-` in the same
+file to prove that the final `->>` step evaluates its arguments.
+It is the only finding added by that change; ClojureScript reports
+are unchanged. The three remaining gaps cross external calls.
 
 ## Shared namespace
 

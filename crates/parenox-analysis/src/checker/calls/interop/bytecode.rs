@@ -262,10 +262,12 @@ impl Checker<'_> {
         if let Some((receiver, receiver_span)) = receiver
             && explicitly_nullable(&receiver.known)
         {
+            // The lookup class may be a type hint, not the class that
+            // declares the selected method. This check is only about nil.
             let mut diagnostic = Diagnostic::type_mismatch(
                 receiver_span,
                 &origin.name,
-                format!("Non-nil {class}"),
+                "Non-nil JVM receiver".into(),
                 receiver.ty.to_string(),
             );
             diagnostic.contract = Some(origin.clone());

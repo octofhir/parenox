@@ -339,6 +339,11 @@ A single, static `(:refer-clojure :exclude [name ...])` hides only
 the listed unqualified names. It does not hide qualified
 `clojure.core` calls. Other referral shapes and ambiguous names
 remain conservative.
+For a single-step JVM `->>`, `single-key-in` also checks the
+arguments of a proven earlier private function in the same file.
+The function must have a fixed matching arity and no ambiguous
+binding or metadata. Unknown calls, macros and longer pipelines
+do not gain this check.
 
 To let those two rules check the body of a project macro, opt in with a
 data-only contract in the same lint file:
@@ -1834,9 +1839,10 @@ project, a buffer has no project context.
   `deftype`, `extend-type`, `extend-protocol` and `reify` in recognized
   expression bodies.
 - **Document links** open a local source file from a simple namespace name
-  in the first `ns` form's `:require` in `.clj` and `.cljc`. Unknown
-  or ambiguous namespaces, JAR sources, prefix groups, and reader
-  conditional branches are not linked.
+  in the first `ns` form's `:require` in `.clj` and `.cljc`.
+  In `.cljc`, this includes simple libspecs in a selected JVM reader
+  branch. Inactive branches, unknown or ambiguous namespaces, JAR
+  sources, and prefix groups are not linked.
 - **Go to Definition** also follows a quoted library name, alias or
   `:refer` name in a completed top-level `(require ...)` form. Later
   uses follow bindings introduced by calls above them. A lexical binding

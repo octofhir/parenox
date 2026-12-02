@@ -493,6 +493,97 @@ fn clj_kondo_pilot_single_key_in_matches_with_function_contracts() {
     assert_eq!(kondo_pilot_findings(&theirs), reference);
 }
 
+#[test]
+#[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
+fn rewrite_editz_single_key_matches_clj_kondo_in_jvm_modes() {
+    let source = PathBuf::from(
+        std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),
+    )
+    .with_file_name("zip/editz.cljc");
+    let source = fs::read_to_string(source).unwrap();
+    for token in [
+        ":hooks",
+        ":clj-kondo/config",
+        ":dangerously-allow-string-hooks",
+    ] {
+        assert!(
+            !source.contains(token),
+            "unexpected inline configuration: {token}"
+        );
+    }
+    let project = TestDir::new("rewrite-clj editz");
+    let path = "editz.cljc";
+    fs::write(project.0.join(path), source).unwrap();
+    fs::create_dir(project.0.join("kondo")).unwrap();
+    let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
+        .canonicalize()
+        .unwrap();
+    let expected = [
+        (path, "single-key-in", "warning", 85, 26, 85, 34),
+        (path, "single-key-in", "warning", 98, 43, 98, 46),
+    ];
+    for (branch, features) in [
+        ("clj", "[:clj]"),
+        ("cljs", "[:cljs]"),
+        ("both", "[:clj :cljs]"),
+    ] {
+        fs::write(
+            project.0.join("lint.edn"),
+            format!(
+                "{{:cljc-branches :{branch}
+                   :rules {{:empty-do :off :identical-if-literals :off :single-key-in :warning}}}}"
+            ),
+        )
+        .unwrap();
+        let ours = project.lint(&[
+            "--config",
+            "lint.edn",
+            "--format",
+            "json",
+            "--fail-level",
+            "error",
+            path,
+        ]);
+        assert!(ours.status.success() && ours.stderr.is_empty(), "{ours:?}");
+        let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
+        let ours = parenox_pilot_findings(&ours);
+
+        let config = format!(
+            "{{:cljc {{:features {features}}} :output {{:format :json}}
+               :linters ^:replace {{:single-key-in {{:level :warning}}}}}}"
+        );
+        let theirs = Command::new(&kondo)
+            .current_dir(&project.0)
+            .args([
+                "--repro",
+                "--config-dir",
+                "kondo",
+                "--cache",
+                "false",
+                "--fail-level",
+                "error",
+                "--config",
+                &config,
+                "--lint",
+                path,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            theirs.status.success() && theirs.stderr.is_empty(),
+            "{theirs:?}"
+        );
+        let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
+        assert_eq!(theirs["summary"]["files"], 1);
+        assert_eq!(kondo_pilot_findings(&theirs), expected, "{branch}");
+        if branch == "cljs" {
+            assert!(ours.is_empty(), "{ours:?}");
+        } else {
+            assert_eq!(ours, expected, "{branch}");
+        }
+    }
+}
+
 fn pilot_lint_reports<const N: usize>(
     name: &str,
     configs: [&str; N],

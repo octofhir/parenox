@@ -674,13 +674,17 @@ impl Workspace {
 
     pub fn document_links(&self, params: DocumentParams) -> Option<Vec<Value>> {
         let path = self.document_key(&params.text_document.uri)?;
-        if !matches!(Path::new(&path).extension()?.to_str(), Some("clj" | "cljc")) {
-            return None;
-        }
+        let portable = match Path::new(&path).extension()?.to_str()? {
+            "clj" => false,
+            "cljc" => true,
+            _ => return None,
+        };
         let document = self.documents.get(&path)?;
         let session = self.session_for(&path)?;
         Some(document_links::namespace_requires(
             &document.source,
+            &document.syntax(Language::Clojure),
+            portable,
             |name, offset| {
                 let target = session.definition(&path, offset)?;
                 let declaration = self.documents.get(&target.path)?;

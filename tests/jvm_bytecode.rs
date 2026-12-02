@@ -138,6 +138,64 @@ fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str>
 }
 
 #[test]
+fn nullable_inherited_method_does_not_require_the_lookup_class() {
+    let classes = Classpath::new("jvm-nullable-inherited-method");
+    classes.write(
+        "fixtures/Connection",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0001, "setTimeout", "(I)V")],
+    );
+    classes.write(
+        "fixtures/SecureConnection",
+        Some("fixtures/Connection"),
+        &[],
+        &[],
+    );
+    classes.write(
+        "fixtures/Connections",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "open", "()Lfixtures/Connection;")],
+    );
+    let source = r#"(ns demo (:import [fixtures SecureConnection Connections]))
+(defn nullable []
+  (let [^SecureConnection conn (Connections/open)]
+    (.setTimeout conn 10)))
+(defn guarded []
+  (when-some [^SecureConnection conn (Connections/open)]
+    (.setTimeout conn 10)))
+(defn bad-argument []
+  (when-some [^SecureConnection conn (Connections/open)]
+    (.setTimeout conn "bad")))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["conn", "\"bad\""],
+        "{report:#?}"
+    );
+    let mut errors = report
+        .diagnostics
+        .iter()
+        .filter(|item| item.code == "PNX2322");
+    let receiver = errors.next().unwrap();
+    assert_eq!(receiver.expected.as_deref(), Some("Non-nil JVM receiver"));
+    assert_eq!(
+        receiver.actual.as_deref(),
+        Some("Nil | fixtures.Connection")
+    );
+    assert_eq!(
+        receiver
+            .contract
+            .as_ref()
+            .map(|origin| origin.name.as_str()),
+        Some("fixtures.SecureConnection/.setTimeout")
+    );
+    assert_eq!(errors.next().unwrap().expected.as_deref(), Some("Number"));
+    assert_eq!(report.stats.checked_functions, 3);
+}
+
+#[test]
 fn direct_methods_use_inherited_descriptors_and_keep_reflective_dispatch_open() {
     let classes = Classpath::new("methods");
     classes.write(
