@@ -176,11 +176,13 @@ fn ignores_referred_case_and_shadowed_reducers() {
 }
 
 #[test]
-fn case_dispatch_remains_jvm_only_in_portable_sources() {
+fn dispatch_and_conditional_bindings_remain_jvm_only_in_portable_sources() {
     let source = r#"(ns checks)
 (defn fold [kind xs]
-  #?(:clj (case kind :hit (reduce jvm xs))
-     :cljs (case kind :hit (reduce js xs))))
+  #?(:clj (do (case kind :hit (reduce jvm-case xs))
+              (when-let [items xs] (reduce jvm-when-let items)))
+     :cljs (do (case kind :hit (reduce js-case xs))
+               (when-let [items xs] (reduce js-when-let items)))))
 "#;
     for branch in [":clj", ":both", ":cljs"] {
         let config = Config::from_edn(&format!(
@@ -195,8 +197,68 @@ fn case_dispatch_remains_jvm_only_in_portable_sources() {
         let expected = if branch == ":cljs" {
             &[][..]
         } else {
-            &["(reduce jvm xs)"]
+            &["(reduce jvm-case xs)", "(reduce jvm-when-let items)"]
         };
         assert_eq!(sites, expected, "{branch}");
     }
+}
+
+#[test]
+fn visits_stock_when_let_tests_and_bodies_but_not_binding_patterns() {
+    let source = r#"(ns checks)
+(defn fold [xs settings]
+  (when-let [items (reduce initial xs)]
+    (clojure.core/when-let [{:keys [rule] :or {rule (reduce binding-default xs)}} settings]
+      (when-let [[first-item] items]
+        (reduce implicit items))
+      (reduce explicit nil items)
+      '(reduce quoted items)
+      #_(reduce discarded items)
+      (opaque-macro (reduce data items))))
+  (when-let (value (reduce not-vector xs)) (reduce bad-list xs))
+  (when-let [missing] (reduce too-few xs))
+  (when-let [value (reduce bad-arity xs) :extra] (reduce too-many xs))
+  (when-let [42 (reduce not-binding xs)] (reduce invalid-body xs))
+  (opaque-macro (when-let [value xs] (reduce opaque-body value))))
+"#;
+    assert_eq!(
+        sites(source),
+        ["(reduce initial xs)", "(reduce implicit items)"]
+    );
+}
+
+#[test]
+fn does_not_enter_referred_shadowed_or_redefined_when_let() {
+    for (declaration, setup) in [
+        ("(:require [other :refer [when-let]])", ""),
+        (
+            "(:require [other :refer [binding] :rename {binding when-let}])",
+            "",
+        ),
+        ("", "(defmacro when-let [& _] nil)"),
+    ] {
+        let source = format!(
+            "(ns checks {declaration})\n{setup}\n\
+             (when-let [x (reduce opaque xs)] (reduce untouched x))\n\
+             (clojure.core/when-let [x xs] (reduce qualified x))"
+        );
+        assert_eq!(sites(&source), ["(reduce qualified x)"], "{source}");
+    }
+
+    let source = r#"(ns checks)
+(defn fold [xs]
+  (let [when-let identity]
+    (when-let [x xs] (reduce opaque x))
+    (clojure.core/when-let [reduce xs]
+      (reduce shadowed xs)
+      (clojure.core/reduce qualified xs))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce qualified xs)"]);
+
+    let source = r#"(ns checks)
+(with-redefs [clojure.core/when-let user-macro]
+  (clojure.core/when-let [x xs] (reduce scoped x)))
+(clojure.core/when-let [x xs] (reduce ambiguous x))
+"#;
+    assert!(sites(source).is_empty());
 }

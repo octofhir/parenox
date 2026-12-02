@@ -283,92 +283,17 @@ fn portable_lint_shows_configured_findings_from_both_platforms() {
 
 #[test]
 #[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
-fn shared_lint_rules_match_clj_kondo_on_the_pinned_clojure_lsp_sources() {
-    let project = TestDir::new("shared lint pilot");
-    let pilot = PathBuf::from(std::env::var_os("PARENOX_LINT_PILOT").expect("PARENOX_LINT_PILOT"));
-    let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
-        .canonicalize()
-        .unwrap();
-    let config = project.0.join("lint.edn");
-    let kondo_config = project.0.join("kondo");
-    fs::create_dir(&kondo_config).unwrap();
-    fs::write(
-        &config,
+fn clj_kondo_pilot_shared_lint_rules_match() {
+    let (ours, theirs) = pilot_lint_reports(
+        "shared lint pilot",
         "{:rules {:empty-do :off :identical-if-literals :off
                   :unused-alias :warning :docstring-leading-trailing-whitespace :warning}}",
-    )
-    .unwrap();
-    let roots = ["lib/src", "lib/test", "cli/src", "cli/test"];
-
-    let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .current_dir(&pilot)
-        .args([
-            "lint",
-            "--format",
-            "json",
-            "--fail-level",
-            "error",
-            "--config",
-        ])
-        .arg(&config)
-        .args(roots)
-        .output()
-        .unwrap();
-    assert_eq!(ours.status.code(), Some(0), "{ours:?}");
-    let theirs = Command::new(kondo)
-        .current_dir(&pilot)
-        .args(["--repro", "--config-dir"])
-        .arg(&kondo_config)
-        .args([
-            "--cache",
-            "false",
-            "--config",
-            "{:output {:format :json}
-              :linters ^:replace {:unused-alias {:level :warning}
-                                  :docstring-leading-trailing-whitespace {:level :warning}}}",
-            "--lint",
-        ])
-        .args(roots)
-        .output()
-        .unwrap();
-    assert_eq!(theirs.status.code(), Some(2), "{theirs:?}");
-    let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
-    let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
-    let mut ours: Vec<_> = ours["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|finding| {
-            (
-                finding["path"].as_str().unwrap(),
-                finding["code"].as_str().unwrap(),
-                finding["level"].as_str().unwrap(),
-                finding["span"]["start"]["line"].as_u64().unwrap(),
-                finding["span"]["start"]["column"].as_u64().unwrap(),
-                finding["span"]["end"]["line"].as_u64().unwrap(),
-                finding["span"]["end"]["column"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    let mut theirs: Vec<_> = theirs["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|finding| {
-            (
-                finding["filename"].as_str().unwrap(),
-                finding["type"].as_str().unwrap(),
-                finding["level"].as_str().unwrap(),
-                finding["row"].as_u64().unwrap(),
-                finding["col"].as_u64().unwrap(),
-                finding["end-row"].as_u64().unwrap(),
-                finding["end-col"].as_u64().unwrap(),
-            )
-        })
-        .collect();
-    ours.sort_unstable();
-    theirs.sort_unstable();
-    assert_eq!(ours, theirs);
+        "{:output {:format :json}
+          :linters ^:replace {:unused-alias {:level :warning}
+                              :docstring-leading-trailing-whitespace {:level :warning}}}",
+    );
+    let ours = parenox_pilot_findings(&ours);
+    assert_eq!(ours, kondo_pilot_findings(&theirs));
     assert_eq!(
         ours,
         [
@@ -392,6 +317,151 @@ fn shared_lint_rules_match_clj_kondo_on_the_pinned_clojure_lsp_sources() {
             ),
         ]
     );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
+fn clj_kondo_pilot_reduce_without_init_matches_known_expression_positions() {
+    let (ours, theirs) = pilot_lint_reports(
+        "reduce lint pilot",
+        "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}}",
+        "{:output {:format :json}
+          :linters ^:replace {:reduce-without-init {:level :warning}}}",
+    );
+    let finding = |path, line, start, end| {
+        (
+            path,
+            "reduce-without-init",
+            "warning",
+            line,
+            start,
+            line,
+            end,
+        )
+    };
+    let matching = [
+        finding("lib/src/clojure_lsp/classpath.clj", 159, 10, 28),
+        finding("lib/src/clojure_lsp/config.clj", 153, 9, 57),
+        finding("lib/src/clojure_lsp/feature/completion_lib.clj", 153, 8, 22),
+        finding("lib/src/clojure_lsp/kondo.clj", 580, 12, 40),
+    ];
+    assert_eq!(parenox_pilot_findings(&ours), matching);
+    let mut reference = matching.to_vec();
+    // This call is inside the project's logging-task macro. Do not assume
+    // that an external macro evaluates its arguments.
+    reference.push(finding("lib/src/clojure_lsp/classpath.clj", 52, 10, 22));
+    reference.sort_unstable();
+    assert_eq!(kondo_pilot_findings(&theirs), reference);
+}
+
+fn pilot_lint_reports(name: &str, parenox_config: &str, kondo_rules: &str) -> (Value, Value) {
+    let project = TestDir::new(name);
+    let pilot = PathBuf::from(std::env::var_os("PARENOX_LINT_PILOT").expect("PARENOX_LINT_PILOT"));
+    let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
+        .canonicalize()
+        .unwrap();
+    let config = project.0.join("lint.edn");
+    let kondo_config = project.0.join("kondo");
+    fs::create_dir(&kondo_config).unwrap();
+    fs::write(&config, parenox_config).unwrap();
+
+    let revision = Command::new("git")
+        .current_dir(&pilot)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(revision.status.success(), "{revision:?}");
+    assert_eq!(
+        std::str::from_utf8(&revision.stdout).unwrap().trim(),
+        "1e93ac58bede574786c5cc75b0fd3a51bc224f7a"
+    );
+    let tracked = Command::new("git")
+        .current_dir(&pilot)
+        .args([
+            "ls-files", "-z", "--", "lib/src", "lib/test", "cli/src", "cli/test",
+        ])
+        .output()
+        .unwrap();
+    assert!(tracked.status.success(), "{tracked:?}");
+    let files = std::str::from_utf8(&tracked.stdout)
+        .unwrap()
+        .split('\0')
+        .filter(|path| path.ends_with(".clj"))
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 127);
+
+    let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&pilot)
+        .args([
+            "lint",
+            "--format",
+            "json",
+            "--fail-level",
+            "error",
+            "--config",
+        ])
+        .arg(&config)
+        .args(&files)
+        .output()
+        .unwrap();
+    assert_eq!(ours.status.code(), Some(0), "{ours:?}");
+    let theirs = Command::new(kondo)
+        .current_dir(&pilot)
+        .args(["--repro", "--config-dir"])
+        .arg(&kondo_config)
+        .args(["--cache", "false", "--config", kondo_rules, "--lint"])
+        .args(&files)
+        .output()
+        .unwrap();
+    assert_eq!(theirs.status.code(), Some(2), "{theirs:?}");
+    let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
+    let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
+    assert_eq!(theirs["summary"]["files"], files.len());
+    (ours, theirs)
+}
+
+type PilotFinding<'a> = (&'a str, &'a str, &'a str, u64, u64, u64, u64);
+
+fn parenox_pilot_findings(report: &Value) -> Vec<PilotFinding<'_>> {
+    let mut results: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["path"].as_str().unwrap(),
+                finding["code"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
+                finding["span"]["start"]["line"].as_u64().unwrap(),
+                finding["span"]["start"]["column"].as_u64().unwrap(),
+                finding["span"]["end"]["line"].as_u64().unwrap(),
+                finding["span"]["end"]["column"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    results.sort_unstable();
+    results
+}
+
+fn kondo_pilot_findings(report: &Value) -> Vec<PilotFinding<'_>> {
+    let mut results: Vec<_> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["filename"].as_str().unwrap(),
+                finding["type"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
+                finding["row"].as_u64().unwrap(),
+                finding["col"].as_u64().unwrap(),
+                finding["end-row"].as_u64().unwrap(),
+                finding["end-col"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    results.sort_unstable();
+    results
 }
 
 #[test]

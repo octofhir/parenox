@@ -306,11 +306,16 @@ impl Checker<'_> {
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
             ..Value::new(
                 if instance
-                    && class == "java.net.URI"
-                    && method.name == "toString"
                     && method.descriptor.as_ref() == "()Ljava/lang/String;"
+                    && match (class, method.name.as_str()) {
+                        ("java.net.URI", "toString") => true,
+                        // Reflective dispatch on a subclass is not tied to this descriptor.
+                        ("java.nio.charset.Charset", "name") => site.compiler_class || exact_class,
+                        _ => false,
+                    }
                 {
-                    // URI is final and its text is never null on a normal return.
+                    // URI is final, and Charset.name is final even on custom providers.
+                    // Both methods return non-nil text on a normal return.
                     Type::String
                 } else {
                     method_result_type(class, method, result, !instance && exact_class)

@@ -245,6 +245,20 @@ impl Walk<'_, '_> {
                 return;
             }
             (Some("let" | "loop"), _) => return self.visit_bindings(args),
+            (Some("when-let"), [bindings, body @ ..]) => {
+                if let Some([binding, init]) = bindings.vector()
+                    && (binding
+                        .symbol()
+                        .is_some_and(|name| name != "&" && (name == "/" || !name.contains('/')))
+                        || binding.vector().is_some()
+                        || binding.map().is_some())
+                {
+                    // Visit only the test and conditional body, not the binding pattern.
+                    self.visit(init);
+                    self.visit_all(body);
+                }
+                return;
+            }
             (Some("fn"), _) => return self.visit_fn(args),
             (Some("defn" | "defn-"), [name, tail @ ..]) if name.symbol().is_some() => {
                 let tail = strip_first(tail, Form::is_string);

@@ -22,6 +22,17 @@ fn paths(source: &str) -> Vec<&str> {
 }
 
 #[test]
+fn finds_single_key_paths_in_stock_when_let_expression_positions() {
+    let source = r#"(ns example)
+(defn extract [m]
+  (when-let [{:keys [x] :or {x (get-in m [:binding-default])}} (get-in m [:test])]
+    (get-in m [:body])
+    (opaque-macro (get-in m [:data]))))
+"#;
+    assert_eq!(paths(source), ["[:test]", "[:body]"]);
+}
+
+#[test]
 fn reports_the_written_path_in_known_expression_positions() {
     let source = r#"(ns example (:require [example.options :refer [fast=]]))
 (defn ^:private cli-println [options & msg]

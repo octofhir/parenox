@@ -1337,6 +1337,47 @@ fn uri_string_matches_the_pinned_clojure_jvm() {
 }
 
 #[test]
+fn charset_name_is_non_nil_but_display_name_and_receivers_can_be_nil() {
+    let classes = Classpath::new("jvm-charset-name");
+    classes.write(
+        "java/nio/charset/Charset",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0011, "name", "()Ljava/lang/String;"),
+            (0x0001, "displayName", "()Ljava/lang/String;"),
+        ],
+    );
+    classes.write_members(
+        "java/nio/charset/StandardCharsets",
+        Some("java/lang/Object"),
+        &[(0x0019, "UTF_8", "Ljava/nio/charset/Charset;")],
+        &[],
+    );
+    classes.write(
+        "fixtures/CharsetProvider",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "load", "()Ljava/nio/charset/Charset;")],
+    );
+    let source = r#"(ns demo (:import [java.nio.charset Charset StandardCharsets]))
+(defn name-text [] (subs (.name StandardCharsets/UTF_8) 0))
+(defn display-text [^Charset charset] (subs (.displayName charset) 0))
+(defn null-receiver []
+  (let [^Charset charset (identity nil)] (.name charset)))
+(defn reflective []
+  (when-some [charset (identity (fixtures.CharsetProvider/load))]
+    (subs (.name charset) 0)))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["(.displayName charset)", "charset", "(.name charset)"],
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 4);
+}
+
+#[test]
 fn regexes_accept_jdk_text_buffers_without_treating_nil_or_numbers_as_text() {
     let classes = Classpath::new("jvm-regex-text");
     for class in ["java/lang/StringBuilder", "java/lang/StringBuffer"] {

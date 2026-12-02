@@ -54,10 +54,11 @@ pilot-format-smoke project="playground/clojure-lsp":
 # Verify project search and references on the local pilot, including unopened source and test files.
 pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot -- --ignored
 
-# Compare exact warnings for two shared rules with a supplied clj-kondo.
+# Compare exact shared warnings and the known reduce coverage gap with clj-kondo.
 pilot-lint-smoke kondo project="playground/clojure-lsp":
-    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli shared_lint_rules_match_clj_kondo -- --ignored
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli clj_kondo_pilot_ -- --ignored
 
 # Report advertised Clojure LSP capabilities and commands missing in Parenox.
 lsp-parity reference="clojure-lsp" mode="report":

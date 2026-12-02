@@ -91,8 +91,22 @@ fn enclosing_ranges(root: &SyntaxNode, offset: usize) -> Vec<Bytes<usize>> {
     let Ok(offset) = u32::try_from(offset) else {
         return ranges;
     };
-    if let Some(token) = root.token_at_offset(offset.into()).right_biased() {
-        if !matches!(token.kind(), SyntaxKind::Whitespace | SyntaxKind::Comma) {
+    use SyntaxKind::*;
+
+    let tokens = root.token_at_offset(offset.into());
+    if let Some(mut token) = tokens.clone().right_biased() {
+        if matches!(token.kind(), Whitespace | Comma)
+            && let Some(left) = tokens.left_biased()
+            && matches!(
+                left.kind(),
+                Symbol | Keyword | String | Character | Number | Boolean | Nil | Regex
+            )
+        {
+            // At the end of an atom, expand that atom before its enclosing form.
+            // Inside whitespace or at a delimiter, keep the existing behavior.
+            token = left;
+        }
+        if !matches!(token.kind(), Whitespace | Comma) {
             let span = token.text_range();
             include(usize::from(span.start())..usize::from(span.end()));
         }

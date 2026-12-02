@@ -326,7 +326,8 @@ Enable `reduce-without-init` to flag recognized JVM `reduce` calls that
 omit the initial value, including a final `reduce` step of `->` or `->>`.
 It suggests choosing an initial value and does not rewrite the call.
 Both rules check the input, results and default of a recognized JVM
-`case`, not its literal dispatch labels.
+`case`, not its literal dispatch labels. In a recognized JVM `when-let`,
+they check the test expression and body, not the binding pattern.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
