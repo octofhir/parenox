@@ -148,7 +148,7 @@ impl Checker<'_> {
         let ret = if constructor {
             constructed_type(class)
         } else {
-            result_type(result)
+            method_result_type(class, method, result, receiver.is_none())
         };
         Value {
             contract: Some(Arc::new(origin)),
@@ -304,7 +304,12 @@ impl Checker<'_> {
                     .split_once(')')
                     .is_some_and(|(_, suffix)| suffix == result))
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
-            ..Value::new(result_type(result))
+            ..Value::new(method_result_type(
+                class,
+                method,
+                result,
+                !instance && exact_class,
+            ))
         }
     }
 
@@ -376,9 +381,27 @@ impl Checker<'_> {
             }
         }
         self.may_throw();
+        let ty = if receiver.is_none()
+            && exact_class
+            && class == "java.nio.charset.StandardCharsets"
+            && descriptor.as_ref() == "Ljava/nio/charset/Charset;"
+            && matches!(
+                name,
+                "US_ASCII" | "ISO_8859_1" | "UTF_8" | "UTF_16" | "UTF_16BE" | "UTF_16LE"
+            ) {
+            // The platform guarantees these constants. The bytecode field
+            // descriptor alone cannot establish that an arbitrary reference
+            // (including a static final field) is non-nil.
+            Type::JvmObject {
+                class: "java.nio.charset.Charset".into(),
+                exact: false,
+            }
+        } else {
+            result_type(descriptor)
+        };
         Value {
             jvm_result: compiler_class.then(|| JvmResult::new(descriptor.clone(), expression)),
-            ..Value::new(result_type(descriptor))
+            ..Value::new(ty)
         }
     }
 
@@ -720,6 +743,30 @@ fn parameter_domain(descriptor: &str) -> Option<Type> {
 
 fn reference_array(descriptor: &str) -> bool {
     descriptor.starts_with("[L") || descriptor.starts_with("[[")
+}
+
+fn method_result_type(class: &str, method: &JavaMember, result: &str, exact_static: bool) -> Type {
+    if exact_static
+        && class == "java.security.MessageDigest"
+        && method.name == "getInstance"
+        && result == "Ljava/security/MessageDigest;"
+        && matches!(
+            method.descriptor.split_once(')').map(|(params, _)| params),
+            Some(
+                "(Ljava/lang/String;"
+                    | "(Ljava/lang/String;Ljava/lang/String;"
+                    | "(Ljava/lang/String;Ljava/security/Provider;"
+            )
+        )
+    {
+        // The Java SE factory returns a digest for every successful lookup.
+        // The regular JVM call path still accounts for throws.
+        return Type::JvmObject {
+            class: class.into(),
+            exact: false,
+        };
+    }
+    result_type(result)
 }
 
 pub(in crate::checker::calls) fn result_type(descriptor: &str) -> Type {

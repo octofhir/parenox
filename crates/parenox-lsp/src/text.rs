@@ -149,7 +149,7 @@ impl<'a> Lines<'a> {
             && !self.source.ends_with(['\r', '\n']);
         if starts.len() != new_starts.len() && !extra_final_line {
             return self
-                .formatting_edit(0..self.source.len(), formatted)
+                .text_edit(0..self.source.len(), formatted)
                 .into_iter()
                 .collect();
         }
@@ -173,7 +173,7 @@ impl<'a> Lines<'a> {
             let checkpoint = edits.len();
             if whitespace_edits(before, layout, line, &mut edits) {
                 if !eof_newline.is_empty() {
-                    edits.extend(self.formatting_edit(end..end, eof_newline));
+                    edits.extend(self.text_edit(end..end, eof_newline));
                 }
                 continue;
             }
@@ -183,7 +183,7 @@ impl<'a> Lines<'a> {
                 before[prefix..].chars().rev(),
                 after[prefix..].chars().rev(),
             );
-            edits.extend(self.formatting_edit(
+            edits.extend(self.text_edit(
                 start + prefix..end - suffix,
                 &after[prefix..after.len() - suffix],
             ));
@@ -191,7 +191,7 @@ impl<'a> Lines<'a> {
         edits
     }
 
-    fn formatting_edit<'b>(
+    pub fn text_edit<'b>(
         &self,
         bytes: ops::Range<usize>,
         new_text: &'b str,

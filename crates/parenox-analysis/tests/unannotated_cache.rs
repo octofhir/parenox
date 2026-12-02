@@ -1,0 +1,205 @@
+use std::collections::BTreeSet;
+
+use parenox_analysis::{ProjectReport, Session, Source};
+
+const PROVIDER: Source<'static> = Source {
+    path: "provider.clj",
+    source: "(ns provider) (def setting 7)",
+};
+const CONSUMER: Source<'static> = Source {
+    path: "consumer.clj",
+    source: "(ns consumer (:require [provider :as p]))\n(defn read-setting [] (inc p/setting))",
+};
+const SIDE: Source<'static> = Source {
+    path: "side.clj",
+    source: "(ns side) (defn pinned [] (inc nil))",
+};
+
+fn session() -> Session {
+    Session::default().with_unannotated_bodies(true)
+}
+
+fn findings(report: &ProjectReport) -> serde_json::Value {
+    serde_json::to_value(
+        report
+            .files
+            .iter()
+            .map(|file| &file.diagnostics)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap()
+}
+
+fn has_error(report: &ProjectReport, path: &str) -> bool {
+    report
+        .files
+        .iter()
+        .find(|file| file.path == path)
+        .is_some_and(|file| {
+            file.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == "error")
+        })
+}
+
+#[test]
+fn unchanged_bodies_reuse_findings_and_edited_file_is_rechecked() {
+    let input = [PROVIDER, CONSUMER, SIDE];
+    let mut incremental = session();
+    let cold = incremental.check_project(&input, None);
+    assert_eq!(cold.stats.checked_functions, 2);
+    assert!(!has_error(&cold, CONSUMER.path));
+    assert!(has_error(&cold, SIDE.path));
+
+    let warm = incremental.check_project(&input, None);
+    assert_eq!(warm.stats.checked_functions, 0);
+    assert_eq!(warm.stats.reused_functions, 2);
+    assert_eq!(findings(&cold), findings(&warm));
+
+    let moved = Source {
+        source: "(ns side)\n\n(defn pinned [] (inc nil))",
+        ..SIDE
+    };
+    let changed = [PROVIDER, CONSUMER, moved];
+    let edit = incremental.check_project(&changed, None);
+    assert_eq!(edit.stats.checked_functions, 1);
+    assert_eq!(edit.stats.reused_functions, 1);
+    assert_ne!(findings(&edit), findings(&cold));
+    assert_eq!(
+        findings(&edit),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
+fn a_changed_provider_invalidates_even_a_consumer_not_checked_in_that_snapshot() {
+    let mut incremental = session();
+    let cold = incremental.check_project(&[PROVIDER, CONSUMER, SIDE], None);
+    assert!(!has_error(&cold, CONSUMER.path));
+
+    let changed = [
+        Source {
+            source: r#"(ns provider) (def setting "wrong")"#,
+            ..PROVIDER
+        },
+        CONSUMER,
+        SIDE,
+    ];
+    incremental.check_project_documents(&changed, &[], &BTreeSet::from([PROVIDER.path]));
+    let after = incremental.check_project(&changed, None);
+    assert_eq!(after.stats.checked_functions, 1);
+    assert_eq!(after.stats.reused_functions, 1);
+    assert!(has_error(&after, CONSUMER.path));
+    assert_eq!(
+        findings(&after),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
+fn an_edited_source_contract_rechecks_consumers_of_a_republished_alias() {
+    let provider = Source {
+        source: "(ns provider) (defn setting {:t/sig '[:-> int?]} [] 7)",
+        ..PROVIDER
+    };
+    let bridge = Source {
+        path: "bridge.clj",
+        source: "(ns bridge (:require [provider :as p])) (def read-setting p/setting)",
+    };
+    let consumer = Source {
+        source: "(ns consumer (:require [bridge :as b])) (defn run [] (inc (b/read-setting)))",
+        ..CONSUMER
+    };
+    let mut incremental = session();
+    let cold = incremental.check_project(&[provider, bridge, consumer, SIDE], None);
+    assert!(!has_error(&cold, consumer.path), "{cold:?}");
+    let provider = Source {
+        source: r#"(ns provider) (defn setting {:t/sig '[:-> string?]} [] "wrong")"#,
+        ..provider
+    };
+    let changed = [provider, bridge, consumer, SIDE];
+    let after = incremental.check_project(&changed, None);
+    assert!(has_error(&after, consumer.path), "{after:?}");
+    assert_eq!(after.stats.checked_functions, 2);
+    assert_eq!(after.stats.reused_functions, 1);
+    assert_eq!(
+        findings(&after),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
+fn a_missing_var_is_rechecked_when_its_namespace_publishes_it() {
+    let missing = Source {
+        source: "(ns provider) (def other 7)",
+        ..PROVIDER
+    };
+    let mut incremental = session();
+    let cold = incremental.check_project(&[missing, CONSUMER, SIDE], None);
+    assert!(!has_error(&cold, CONSUMER.path), "{cold:?}");
+    let created = Source {
+        source: r#"(ns provider) (def other 7) (def setting "wrong")"#,
+        ..PROVIDER
+    };
+    let changed = [created, CONSUMER, SIDE];
+    let after = incremental.check_project(&changed, None);
+    assert!(has_error(&after, CONSUMER.path), "{after:?}");
+    assert_eq!(after.stats.checked_functions, 1);
+    assert_eq!(after.stats.reused_functions, 1);
+    assert_eq!(
+        findings(&after),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
+fn replacing_an_extern_changes_findings_for_unchanged_bodies() {
+    let client = Source {
+        path: "client.clj",
+        source: "(ns client (:require [library.api :as api])) (defn use-api [] (api/id 7))",
+    };
+    let externs = Source {
+        path: "library.edn",
+        source: "{library.api/id [int? :-> int?]}",
+    };
+    let mut incremental = session();
+    let cold = incremental.check_project(&[client], Some(externs));
+    assert!(!has_error(&cold, client.path));
+    let externs = Source {
+        source: "{library.api/id [string? :-> string?]}",
+        ..externs
+    };
+    let changed = incremental.check_project(&[client], Some(externs));
+    assert!(has_error(&changed, client.path));
+    assert_eq!(changed.stats.checked_functions, 1);
+    assert_eq!(
+        findings(&changed),
+        findings(&session().check_project(&[client], Some(externs)))
+    );
+}
+
+#[test]
+fn enabling_full_checks_again_uses_the_current_environment() {
+    let mut incremental = session();
+    assert!(!has_error(
+        &incremental.check_project(&[PROVIDER, CONSUMER], None),
+        CONSUMER.path
+    ));
+    let mut incremental = incremental.with_unannotated_bodies(false);
+    let changed = [
+        Source {
+            source: r#"(ns provider) (def setting "wrong")"#,
+            ..PROVIDER
+        },
+        CONSUMER,
+    ];
+    incremental.check_project(&changed, None);
+    let resumed = incremental
+        .with_unannotated_bodies(true)
+        .check_project(&changed, None);
+    assert!(has_error(&resumed, CONSUMER.path));
+    assert_eq!(
+        findings(&resumed),
+        findings(&session().check_project(&changed, None))
+    );
+}

@@ -2,6 +2,7 @@
 mod clojuredocs;
 mod contract_locations;
 mod extern_buffers;
+mod lint;
 mod projects;
 mod workspace;
 
@@ -9,7 +10,9 @@ use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::rc::Rc;
 
+use parenox_linter::Config as LintConfig;
 use parenox_lsp::{completion, project_tree, protocol, refactor, semantic, symbols, text};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,12 +24,14 @@ use self::text::file_path;
 use self::workspace::file_rename::RenameFiles;
 use self::workspace::inspection;
 use crate::cli::{LspOptions, ProjectOptions};
+use crate::lint_cli::read_config;
 
 const WATCH_REQUEST_ID: &str = "parenox/file-watch";
 
 struct ServerOptions {
     project: ProjectOptions,
     clojuredocs: Docs,
+    lint: Option<Rc<LintConfig>>,
 }
 
 #[derive(Default)]
@@ -139,9 +144,14 @@ impl Initialize {
 }
 
 pub(super) fn run(options: LspOptions) -> Result<u8, String> {
+    let lint = match options.lint_config.as_deref() {
+        Some(path) => Some(Rc::new(read_config(path)?)),
+        None => options.lint.then(|| Rc::new(LintConfig::default())),
+    };
     let options = ServerOptions {
         project: options.project,
         clojuredocs: Docs::open(options.clojuredocs.as_deref(), options.clojuredocs_offline)?,
+        lint,
     };
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -337,6 +347,7 @@ fn request(
                 test_tree,
                 related_information,
             },
+            options.lint.clone(),
         ));
         let rename_files = json!({"filters":[{
             "scheme":"file", "pattern":{"glob":"**/*.{clj,cljc}", "matches":"file"}
@@ -353,6 +364,7 @@ fn request(
             "definitionProvider":true, "declarationProvider":true, "implementationProvider":true,
             "hoverProvider":true, "inlayHintProvider":true, "documentFormattingProvider":true,
             "documentRangeFormattingProvider":true,
+            "documentOnTypeFormattingProvider":{"firstTriggerCharacter":"\n"},
             "foldingRangeProvider":true, "selectionRangeProvider":true,
             "renameProvider":{"prepareProvider":true},"linkedEditingRangeProvider":true,
             "callHierarchyProvider":true,"semanticTokensProvider":semantic::capability(),
@@ -640,6 +652,12 @@ fn request(
         },
         "textDocument/rangeFormatting" => match serde_json::from_value(params) {
             Ok(params) => workspace.format_range(params).unwrap_or_else(|| json!([])),
+            Err(error) => return send_error(output, id, -32602, &error.to_string()),
+        },
+        "textDocument/onTypeFormatting" => match serde_json::from_value(params) {
+            Ok(params) => workspace
+                .indent_after_enter(params)
+                .unwrap_or_else(|| json!([])),
             Err(error) => return send_error(output, id, -32602, &error.to_string()),
         },
         _ => return send_error(output, id, -32601, "Method not found"),

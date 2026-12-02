@@ -10,9 +10,10 @@ use crate::checker::calls::is_builtin;
 use crate::reader::{Form, Kind, Span};
 
 /// Ordinary namespace load edges from the current, fully read project sources.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct RuntimeLoads(Option<Arc<RuntimeLoadGraph>>);
 
+#[derive(PartialEq, Eq)]
 struct RuntimeLoadGraph {
     requires: BTreeMap<String, BTreeSet<String>>,
     unavailable: BTreeSet<String>,

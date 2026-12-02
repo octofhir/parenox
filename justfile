@@ -54,11 +54,15 @@ pilot-format-smoke project="playground/clojure-lsp":
 pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
 
+# Compare the opt-in unused-alias rule against a supplied clj-kondo.
+pilot-lint-smoke kondo project="playground/clojure-lsp":
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli unused_alias_matches_clj_kondo -- --ignored
+
 # Report advertised Clojure LSP capabilities and commands missing in Parenox.
 lsp-parity reference="clojure-lsp" mode="report":
     PARENOX_REFERENCE_LSP={{quote(reference)}} PARENOX_LSP_PARITY={{quote(mode)}} cargo test --locked --release --test lsp compares_advertised_lsp_capabilities -- --ignored --nocapture
 
-# Check a file or directory: just check path [pretty|plain|json] [auto|always|never].
+# Check a file or directory: just check path [pretty|plain|json|sarif] [auto|always|never].
 check path="examples/good.clj" format="pretty" color="auto": build
     @./target/release/parenox check {{quote(path)}} --format {{quote(format)}} --color {{quote(color)}}
 
@@ -193,7 +197,89 @@ native-run-smoke native:
 
 # Compare the built-in file runner with the pinned JVM Clojure reference.
 own-run-smoke:
-    cargo test --locked --test own_run -- --include-ignored
+    cargo test --locked --test own_run --test own_stdin -- --include-ignored
+
+# Compare generated portable expressions before and after formatting using a local JVM cache.
+native-differential-smoke cache:
+    PARENOX_DIFFERENTIAL_MAVEN_CACHE={{quote(cache)}} cargo test --locked --test native_differential -- --ignored --nocapture
+
+# Explain where native loading stops in the published dynaload 0.3.5 JAR.
+native-archive-smoke jar:
+    PARENOX_DYNALOAD_JAR={{quote(jar)}} cargo test --locked --test native_archive published_dynaload_archive -- --ignored
+
+# Compare the same published Pliers JAR on native Parenox and pinned JVM Clojure.
+native-pliers-smoke jar:
+    PARENOX_PLIERS_JAR={{quote(jar)}} cargo test --locked --test native_archive published_pliers_archive -- --ignored
+
+# Compare ordinary Pliers Maven coordinates using only an already populated cache.
+native-pliers-maven-smoke cache:
+    PARENOX_PLIERS_MAVEN_CACHE={{quote(cache)}} cargo test --locked --test native_archive published_cached_pliers_maven -- --ignored
+
+# Compare a runnable Pliers alias on native Parenox and JVM using an already populated cache.
+native-pliers-alias-smoke cache:
+    PARENOX_PLIERS_MAVEN_CACHE={{quote(cache)}} cargo test --locked --test native_archive published_pliers_main_alias -- --ignored
+
+# Fetch published Pliers by command and by native alias into a disposable cache.
+native-pliers-fetch-smoke reference_cache: build
+    #!/bin/sh
+    set -eu
+    reference=$(CDPATH= cd -- {{quote(reference_cache)}} && pwd -P)
+    fixture=$(mktemp -d)
+    trap 'rm -rf "$fixture"' EXIT
+    cache="$fixture/repository"
+    for entry in clojure/1.13.0-alpha11 spec.alpha/0.6.249 core.specs.alpha/0.6.148-alpha12 pom.contrib/1.4.0 pom.contrib/1.4.5; do
+        lib=${entry%/*}
+        version=${entry#*/}
+        from="$reference/org/clojure/$entry"
+        to="$cache/org/clojure/$entry"
+        mkdir -p "$to"
+        cp "$from/$lib-$version.pom" "$to/"
+        if [ "$lib" != pom.contrib ]; then
+            cp "$from/$lib-$version.jar" "$to/"
+        fi
+    done
+    mkdir -p "$fixture/src/demo" "$fixture/empty" "$fixture/clj-config"
+    cp tests/fixtures/native-pliers-alias.clj "$fixture/src/demo/published_pliers_alias.clj"
+    write_manifest() {
+        printf '%s\n' '{:mvn/local-repo "repository"' "$@" \
+            ' :paths ["src"]' \
+            ' :aliases {:app {:main-opts ["-m" "demo.published-pliers-alias" "two words" "λ🙂"]}}' \
+            ' :deps {org.clojure/clojure {:mvn/version "1.13.0-alpha11"}' \
+            '        dev.chrisodonnell/pliers {:mvn/version "0.1.0"}}}'
+    }
+    write_cache_only_manifest() {
+        write_manifest ' :mvn/repos {"central" {:url "https://cache-only.invalid/"}' \
+            '             "clojars" {:url "https://cache-only.invalid/"}}' > "$fixture/deps.edn"
+    }
+    expect_fetches() {
+        result=$(target/release/parenox deps fetch --project "$fixture")
+        printf '%s\n' "$result"
+        test "$result" = "Fetched $1 Maven artifact(s)"
+    }
+    run_pliers_alias() {
+        env -i "PATH=$fixture/empty" target/release/parenox run --backend parenox \
+            --project "$fixture" --alias app -- '' '--dash'
+    }
+    write_manifest > "$fixture/deps.edn"
+    expect_fetches 1
+    artifact="$cache/dev/chrisodonnell/pliers/0.1.0/pliers-0.1.0"
+    test -s "$artifact.jar"
+    test -s "$artifact.pom"
+    # A cache hit must not depend on either remote repository being reachable.
+    write_cache_only_manifest
+    expect_fetches 0
+    CLJ_CONFIG="$fixture/clj-config" just native-pliers-maven-smoke "$cache"
+
+    # Start with Pliers absent again to test the run path, not the explicit fetch.
+    rm -rf "$cache/dev/chrisodonnell/pliers"
+    write_manifest > "$fixture/deps.edn"
+    run_pliers_alias > "$fixture/cold.out"
+    test -s "$artifact.jar"
+    test -s "$artifact.pom"
+    write_cache_only_manifest
+    run_pliers_alias > "$fixture/warm.out"
+    cmp "$fixture/cold.out" "$fixture/warm.out"
+    CLJ_CONFIG="$fixture/clj-config" just native-pliers-alias-smoke "$cache"
 
 # Compare Java overload selection through local aliases with pinned Clojure/JVM.
 java-local-smoke:
@@ -211,7 +297,15 @@ java-branch-smoke:
 java-array-smoke:
     cargo test --locked --test jvm_bytecode jvm_array_read_descriptors_match_pinned_clojure -- --ignored
 
-# Compare whole-process script execution with a supplied Babashka executable.
+# Compare standard charset and nullable field behavior with pinned Clojure/JVM.
+java-charset-smoke:
+    cargo test --locked --test jvm_standard_charsets -- --ignored
+
+# Check MessageDigest factories and a nullable Java return on pinned Clojure/JVM.
+java-digest-smoke:
+    cargo test --locked --test jvm_message_digest -- --ignored
+
+# Compare script startup and execution with a supplied Babashka executable.
 bench-own-run babashka iterations="50" bindings="512" loop_iterations="10000": build
     cargo run --locked --release --example script_bench -- --babashka {{quote(babashka)}} --iterations {{quote(iterations)}} --bindings {{quote(bindings)}} --loop-iterations {{quote(loop_iterations)}}
 

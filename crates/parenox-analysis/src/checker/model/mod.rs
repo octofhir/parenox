@@ -11,6 +11,7 @@ mod multimethods;
 mod partial;
 mod references;
 mod require;
+mod source_exports;
 mod spec_navigation;
 mod specs;
 mod test_bodies;
@@ -34,8 +35,11 @@ pub(crate) use interfaces::InterfaceKey;
 use interfaces::{
     Exports, LocalInterface, VarInventory, proves_missing_var, source_macro_value, visible_value,
 };
+pub(crate) use multimethods::CheckedMethodBodies;
 pub(crate) use references::{DocumentReferences, ProjectCall, ScopedReference};
 pub(crate) use require::RuntimeLoads;
+use source_exports::SourceExports;
+pub(crate) use source_exports::{BodyInputChanges, SourceReads};
 pub(crate) use specs::{
     GuardedMapProjection, MapFieldConversion, SpecCache, SpecConversion, SpecFingerprint,
     SpecProvider, SpecSource, StructuredConversion,
@@ -146,12 +150,57 @@ pub(crate) struct Globals {
     spec_providers: Arc<BTreeMap<String, Arc<SpecProvider>>>,
     pub(super) project_namespaces: BTreeSet<String>,
     pub(crate) runtime_loads: RuntimeLoads,
-    exports: BTreeMap<String, Arc<Exports>>,
+    exports: SourceExports,
     root_writes: BTreeMap<String, BTreeSet<String>>,
     externs: Option<Arc<Externs>>,
 }
 
 impl Globals {
+    /// Full body checks track reads of source exports. Other changes still
+    /// invalidate all unannotated bodies.
+    pub(crate) fn body_input_changes(&self, before: &Self) -> BodyInputChanges {
+        let Self {
+            java,
+            specs,
+            spec_conversions,
+            spec_unchecked_inputs,
+            spec_providers,
+            project_namespaces,
+            runtime_loads,
+            exports,
+            root_writes,
+            externs,
+        } = self;
+        let same_classpath = match (java, &before.java) {
+            (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+            (None, None) => true,
+            _ => false,
+        };
+        let same_untracked_inputs = same_classpath
+            && *specs == before.specs
+            && *spec_conversions == before.spec_conversions
+            && *spec_unchecked_inputs == before.spec_unchecked_inputs
+            && *spec_providers == before.spec_providers
+            && *project_namespaces == before.project_namespaces
+            && *runtime_loads == before.runtime_loads
+            && *root_writes == before.root_writes
+            && *externs == before.externs;
+        if same_untracked_inputs {
+            BodyInputChanges::SourceExports(exports.changes(&before.exports))
+        } else {
+            BodyInputChanges::All
+        }
+    }
+
+    pub(crate) fn record_source_reads<T>(
+        &mut self,
+        check: impl FnOnce(&Self) -> T,
+    ) -> (T, SourceReads) {
+        self.exports.begin_recording();
+        let result = check(self);
+        (result, self.exports.end_recording())
+    }
+
     pub(crate) fn load_specs(&mut self, cache: &SpecCache, runtime_loads: RuntimeLoads) {
         self.specs = cache.types.clone();
         self.spec_conversions = cache.conversions.clone();
@@ -175,6 +224,12 @@ impl Globals {
         self.root_writes
             .get(namespace)
             .is_some_and(|writes| writes.contains(name))
+    }
+
+    fn has_core_root_writes(&self) -> bool {
+        self.root_writes
+            .get("clojure.core")
+            .is_some_and(|writes| !writes.is_empty())
     }
 
     pub(in crate::checker) fn has_modeled_root_write(&self, qualified: &str) -> bool {
@@ -276,11 +331,16 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "keys"
                 | "keyword"
                 | "symbol"
+                | "format"
+                | "or"
+                | "when"
+                | "when-not"
                 | "nil?"
                 | "some?"
                 | "map"
                 | "vector"
-        ) | ("clojure.pprint", "simple-dispatch" | "code-dispatch")
+        ) | ("clojure.string", "split")
+            | ("clojure.pprint", "simple-dispatch" | "code-dispatch")
             | ("clojure.spec.alpha", "check-asserts")
     )
 }
@@ -299,6 +359,7 @@ pub(crate) struct Model {
     record_classes: BTreeMap<String, usize>,
     record_macro_root_written: Option<bool>,
     initializer_macros: BTreeMap<String, bool>,
+    pattern_map_core_writes: Option<bool>,
     initializer_class_names: BTreeMap<String, bool>,
     data_core_writes: BTreeMap<&'static str, bool>,
     literal_function_externs: BTreeMap<String, bool>,
@@ -540,7 +601,17 @@ impl Model {
             opaque_initializer = opaque_initializer
                 || initializer.is_some_and(|form| {
                     super::has_evaluated_metadata(form)
-                        || (captured.is_none() && !literal_initializer && !proven_read)
+                        || (captured.is_none()
+                            && !literal_initializer
+                            && !proven_read
+                            && !initializer_scope.proves_inert_pattern_map(
+                                declarations,
+                                forms,
+                                globals,
+                                index,
+                                form,
+                                &mut model,
+                            ))
                 });
             if let Some(captured) = captured {
                 model.captured_initializers.insert(index, captured);
@@ -548,6 +619,7 @@ impl Model {
         }
         model.withhold_literals_before_last_tag(declarations, forms);
         model.initializer_macros = initializer_scope.macro_inputs;
+        model.pattern_map_core_writes = initializer_scope.pattern_map_core_writes;
         model.initializer_class_names = initializer_scope.class_inputs;
         model.data_core_writes = initializer_scope.core_root_inputs;
         model
@@ -781,6 +853,9 @@ impl Model {
             && self.initializer_macros.iter().all(|(qualified, previous)| {
                 globals.may_expand_initializer_macro(qualified) == *previous
             })
+            && self
+                .pattern_map_core_writes
+                .is_none_or(|written| written == globals.has_core_root_writes())
             && self
                 .initializer_class_names
                 .iter()

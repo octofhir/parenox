@@ -138,6 +138,16 @@ Use [lambdaisland/uri at `e439c2ca`](https://github.com/lambdaisland/uri/tree/e4
 
 The first editor trial used Neovim 0.12.5 with its built-in LSP client. The call in `src/lambdaisland/uri.cljc` at line 134 resolves to `src/lambdaisland/uri/normalize.cljc` at line 82. Hover identifies the qualified var, and an unfinished form appended in the editor produces a reader diagnostic while the earlier reference still resolves. The project has no checked contract for this var, so the hover reports unavailable type information.
 
+The provider also defines a table of regular expressions. Parenox can
+prove that this narrow initializer shape cannot add Vars: stock `let`
+binds strings, and stock `str` and `re-pattern` build a fixed keyword
+map. It does not evaluate the initializer. Lexical shadows, modified
+core operators or unknown expressions still block the proof.
+`just uri-editor-smoke /path/to/uri` now catches exactly one `PNX2304`
+on the `normalize/percent-decoe` typo at line 134 and clears it on undo.
+The pinned JVM rejects the same edit with `No such var`. Diagnostics and
+function counts are unchanged on the original URI and Clojure LSP code.
+
 ### Portable runtime trial
 
 The [portable test namespace](../../tests/fixtures/jvm-project/test/demo/portable_test.cljc)
@@ -292,9 +302,9 @@ and pass a second argument to compare a separately built binary.
 ### Dependency source and PostgreSQL corpus
 
 The pinned Clojure LSP pilot (`1e93ac58bede574786c5cc75b0fd3a51bc224f7a`)
-uses Maven artifact `com.github.clojure-lsp/lsp4clj 2.0.1`. The root
-`--deps` run follows local source roots, not Maven artifacts, and cannot take
-extra positional roots. The actual
+uses Maven artifact `com.github.clojure-lsp/lsp4clj 2.0.1`. A check with
+`--deps` discovers local source roots; it does not analyze Clojure source in
+cached Maven JARs. It cannot take extra positional roots. The actual
 [`:lsp4clj.coercer/range` declaration](https://github.com/clojure-lsp/lsp4clj/blob/1ff6c687f4e2af214d30df0d50749ea4a15b42c8/src/lsp4clj/coercer.clj#L31-L37)
 is in `coercer.clj`. In a separate `parenox.edn`, set
 `:dependency-sources` to that file from a v2.0.1 checkout and run
@@ -941,3 +951,142 @@ single-index `aget` on a reference array selects an `Object`-returning
 helper even when the element's runtime class is known. Keep that
 erasure for overload resolution and retain nullable component facts
 for runtime flow checks.
+
+[Java's six standard charset constants](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/charset/StandardCharsets.html)
+are non-nil on a successful field read. Apply this only after
+resolving the static field on `java.nio.charset.StandardCharsets`
+with the `Charset` descriptor. Keep the compiler descriptor, the
+possible effect of class initialization and the usual nullable result
+for other reference fields. The
+[pinned JVM fixture](../../tests/fixtures/jvm-standard-charsets.clj)
+decodes a percent-escaped UTF-8 string like Clojure LSP's
+`shared/unescape-uri` and also dereferences a genuinely nullable field.
+On the pinned Clojure LSP checkout (`1e93ac5`), a full body check
+removed precisely three false errors at `shared.clj:202`: the direct
+finding and the two copies with caller notes. Both builds checked
+1,486 functions across 129 files and reported 957 warnings with
+`--allow-incomplete`. Errors fell from 45 to 42, and all other
+diagnostic records were identical.
+
+The three exact static overloads of
+[`MessageDigest.getInstance`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/security/MessageDigest.html#getInstance(java.lang.String))
+return a non-nil digest when they succeed. Keep the normal argument,
+exception and descriptor checks. Don't assume the algorithm or
+provider is available, and don't apply this to unrelated methods
+with the same name or return type. The
+[pinned JVM fixture](../../tests/fixtures/jvm-message-digest.clj)
+checks the digest from Clojure LSP's `shared/md5` pattern, the two
+provider overloads, and a parameter-tagged method value. An absent
+provider can still yield nil from `Security.getProvider`.
+On Clojure LSP `1e93ac5`, the full body check removed only the false
+nullable-receiver error at `shared.clj:691`. Both builds checked
+1,486 functions across 129 files and reported 957 warnings with
+`--allow-incomplete`. Errors fell from 42 to 41.
+
+## Conditional local choices
+
+A binding such as `(when-not referred (or alias namespace))` returns
+`alias` when `referred` is falsey and `alias` is truthy. Keep this
+relationship for a single-body stock `when` or `when-not` with a
+two-operand stock `or`. Refine the saved value only when a branch
+proves both tests on the original locals. A shadowing binding does
+not inherit that proof, and a non-nil test alone does not exclude
+`false`. A modeled write to either core operator invalidates the
+cached check.
+
+The [pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/guarded_or.clj)
+checks both paths and a missing guard that throws. On Clojure LSP
+`1e93ac5`, the full body check removed only the nil error for
+`chosen-alias-or-ns` at `add_missing_libspec.clj:675`. A truthy
+value of unknown type still has an unchecked `symbol` conversion.
+The exact diagnostic comparison went from 41 to 40 errors with 957
+warnings in both builds. Both covered the same 1,486 functions across
+129 files.
+
+## String split limits
+
+`clojure.string/split` passes its optional limit to JVM
+`Pattern.split` as a signed 32-bit integer. Reject a proved
+out-of-range fixed integer or `BigInt` at that argument and do not
+infer a successful vector from the call. A `BigInt` beyond signed
+64-bit range fails during the preceding conversion to long. Keep
+the normal numeric argument check: the pinned JVM also accepts
+in-range fractional values by truncation, including ratios and
+decimals. The overflow rule does not apply to a replaced
+`clojure.string/split`.
+
+The [pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/split_limit.clj)
+checks the limit `2` from Clojure LSP's `ident-split`, the limit
+`-1` from its line splitter, both signed 32-bit boundaries, and
+definite overflow. An input of unknown type still has an unchecked
+number obligation rather than a definite range error.
+
+On Clojure LSP `1e93ac5`, the unmodified snapshot kept identical
+diagnostics: 40 errors and 957 warnings. In a separate copy, replacing
+only the limit `2` at `rename.clj:15` with `2147483648` adds exactly one
+`PNX2801` on that argument and changes no other diagnostic. Each check
+covered 1,486 functions across 129 files.
+
+## Constant format templates
+
+For stock `clojure.core/format`, check sequential `%s`, `%d`, `%x`
+and `%X`, plain width, zero-padded integer width, and non-consuming
+`%%` and `%n`. The template must be constant; it may come from a
+folded `str`. Extra arguments are allowed. The
+[integer conversions](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Formatter.html)
+accept fixed-width JVM integers, `java.math.BigInteger`, and nil, but
+not Clojure `BigInt`. Report a mismatch only if no known alternative
+is valid.
+If any specifier is outside this subset, leave the whole template
+unchecked instead of guessing its argument order.
+
+The [pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/format_templates.clj)
+covers the `%03d` form from Clojure LSP's library completion and the
+`%02X` form from lambdaisland/uri. It verifies the accepted inputs
+and exception classes for both decimal and hexadecimal conversions.
+The first decimal-only check of Clojure LSP `1e93ac5` retained all prior
+findings and added two coverage warnings, for `%.0f` and `%032x` in
+`shared.clj`.
+In a separate copy, adding a second `%s` without an argument at
+`completion_snippet.clj:87` raised `MissingFormatArgumentException`
+on the pinned JVM. The full check added exactly one `PNX2554` there
+in addition to the two coverage warnings. Every check covered the
+same 1,486 functions across 129 files. The callback wrapping the real
+`%03d` call is still unchecked; the fixture isolates formatting
+from callback analysis.
+
+Adding hexadecimal conversions removed just the `%032x` warning
+from Clojure LSP: 40 errors and 958 warnings, still covering 1,486
+functions in 129 files. On lambdaisland/uri `e439c2c`, the warning at
+`platform.clj:15` now points at the unproven `byte` argument, not the
+template. The numeric range precondition does not rule out a ratio.
+In a separate copy, replacing that argument with a string produced
+one `PNX2322` instead of the warning, matching the pinned JVM's
+`IllegalFormatConversionException`. All URI checks covered the same
+39 functions in five files.
+
+## Repeated checks of unannotated bodies
+
+`parenox serve --check-unannotated` reuses body findings when the file
+and the project inputs it sees are unchanged. The cache keeps findings
+before suppression, so report policy does not change those results or
+force a recheck. The
+[Clojure LSP and 512-file measurements](../../benchmarks/README.md#full-body-checks-on-clojure-lsp-and-512-files)
+show a faster repeat check and body-only edit with identical diagnostics
+and coverage. An EDN extern, spec, runtime load graph, modeled root
+write, or classpath change still invalidates all cached unannotated
+bodies. For changes to published source interfaces alone, the body
+pass records which namespace tables it read, including misses. An
+edit only invalidates a file if its lookups could change. If a
+query reads all the tables, it still uses the full fallback.
+Rebuilt models publish their new interfaces before this comparison,
+so a re-exported alias invalidates consumers of the alias as well.
+
+Run `cargo run --locked --release --example unannotated_bench -- --contract-edit`
+to check an edit that changes one 512-file project's source signature
+from `int?` to `string?`. Only one consumer uses the contract. The
+checker keeps all 16,354 bodies in scope, with identical diagnostics
+to the earlier cache and to a fresh check. The edit rechecks 34
+bodies instead of 16,354 and still reports the new argument error
+at the consumer. Reuse is per file and namespace, not per function
+or Var.

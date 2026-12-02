@@ -3,7 +3,7 @@ use std::io::Write;
 
 use super::{Value, equality, lookup, update};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
     Arithmetic(IntegerBinary),
     Less,
@@ -173,7 +173,7 @@ impl Builtin {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IntegerBinary {
     Add,
     Subtract,

@@ -1,17 +1,20 @@
 mod cli;
 mod config;
+mod deps_fetch;
 mod extern_diff_cli;
 mod format_cli;
 mod lint_cli;
 mod lsp;
 mod nrepl;
 mod runtime;
+mod sarif;
 mod serve;
+mod stdin_buffer;
 mod workspace;
 
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -38,6 +41,7 @@ fn run() -> Result<u8, String> {
     match Cli::parse().command {
         Some(Command::Check {
             options,
+            stdin_filename,
             allow_incomplete,
             check_unannotated,
         }) => check(
@@ -48,14 +52,16 @@ fn run() -> Result<u8, String> {
                 CheckMode::Strict
             },
             check_unannotated,
+            stdin_filename.as_deref(),
         ),
         Some(Command::Eval(options)) => runtime::eval(options),
         Some(Command::Run(options)) => runtime::run(options),
+        Some(Command::Deps { command }) => deps_fetch::run(command),
         Some(Command::Test(options)) => runtime::run_tests(options),
         Some(Command::Nrepl(options)) => nrepl::run(options),
         Some(Command::Definition(options)) => definition(options),
         Some(Command::ValidateExterns(options)) => {
-            check(options, CheckMode::ValidateExterns, false)
+            check(options, CheckMode::ValidateExterns, false, None)
         }
         Some(Command::ExportExterns(options)) => export_externs(options),
         Some(Command::ProposeContracts {
@@ -66,7 +72,7 @@ fn run() -> Result<u8, String> {
         Some(Command::Fmt(options)) => format_cli::run(options),
         Some(Command::Lint(options)) => lint_cli::run(options),
         Some(Command::DiffExterns(options)) => extern_diff_cli::run(options),
-        Some(Command::Serve) => serve::run(),
+        Some(Command::Serve { check_unannotated }) => serve::run(check_unannotated),
         Some(Command::Lsp(options)) => lsp::run(options),
         Some(Command::Syntax { path }) => syntax(&path),
         Some(Command::Bench { path, iterations }) => bench(&path, iterations as usize),
@@ -145,15 +151,45 @@ impl CheckMode {
     }
 }
 
-fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Result<u8, String> {
+fn check(
+    options: CheckOptions,
+    mode: CheckMode,
+    check_unannotated: bool,
+    stdin_filename: Option<&Path>,
+) -> Result<u8, String> {
     let validate_externs = mode == CheckMode::ValidateExterns;
-    let mut config = options.resolved_config()?;
+    let stdin = check_stdin_input(&options.project.paths, stdin_filename, validate_externs)?;
+    let label = stdin.map(Path::new);
+    if let Some(label) = label
+        && let Some(config) = &options.project.config
+        && stdin_buffer::same_location(label, Path::new(config))
+    {
+        return Err(format!(
+            "{}: stdin filename conflicts with --config",
+            label.display()
+        ));
+    }
+    let mut config = options.project.load_for_check()?;
+    options.apply_extern_overrides(&mut config);
     if validate_externs && config.externs.is_empty() {
         return Err("validate-externs requires at least one --externs file".into());
     }
     let suppressions = std::mem::take(&mut config.suppressions);
     let classpath = config.classpath.take().unwrap_or_default();
-    let project = DiskProject::read(config)?;
+    if stdin.is_some() {
+        config.paths.clear();
+    }
+    let mut project = DiskProject::read_with_source_label(config, label)?;
+    if let Some(path) = stdin {
+        if project.files.contains_key(path) {
+            return Err(format!(
+                "{path}: stdin filename conflicts with a dependency source"
+            ));
+        }
+        project
+            .files
+            .insert(path.into(), stdin_buffer::read(Path::new(path))?);
+    }
     project.require_source_files()?;
     let DiskProject {
         files,
@@ -179,6 +215,14 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
             ),
             Format::Pretty => eprint!("{}", output::pretty(&report, source, color)),
             Format::Plain => print!("{}", output::plain(&report)),
+            Format::Sarif => {
+                write_check_sarif(
+                    &mut io::stdout().lock(),
+                    std::slice::from_ref(&report),
+                    report.complete,
+                    stdin,
+                )?;
+            }
         }
         return Ok(u8::from(!report.ok));
     }
@@ -216,7 +260,14 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
         }
         result.ok = result.files.iter().all(|report| report.ok);
     }
-    if format == Format::Json {
+    if format == Format::Sarif {
+        write_check_sarif(
+            &mut io::stdout().lock(),
+            &result.files,
+            result.complete,
+            stdin,
+        )?;
+    } else if format == Format::Json {
         println!(
             "{}",
             serde_json::to_string(&result).map_err(|e| e.to_string())?
@@ -232,7 +283,7 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
                     eprint!("{}", output::file_diagnostics(report, source.source, color))
                 }
                 Format::Plain => print!("{}", output::plain(report)),
-                Format::Json => unreachable!(),
+                Format::Json | Format::Sarif => unreachable!(),
             }
         }
         if format == Format::Pretty {
@@ -257,19 +308,72 @@ fn check(options: CheckOptions, mode: CheckMode, check_unannotated: bool) -> Res
     ))
 }
 
+fn check_stdin_input<'a>(
+    paths: &[String],
+    filename: Option<&'a Path>,
+    validate_externs: bool,
+) -> Result<Option<&'a str>, String> {
+    if validate_externs && paths.iter().any(|path| path == "-") {
+        return Err("Only check supports input from stdin".into());
+    }
+    let Some(path) = stdin_buffer::filename(paths, filename, "check")? else {
+        return Ok(None);
+    };
+    if !crate::workspace::is_clojure_source(path) {
+        return Err(format!(
+            "{}: --stdin-filename needs a .clj or .cljc extension",
+            path.display()
+        ));
+    }
+    path.to_str()
+        .ok_or_else(|| "--stdin-filename must be UTF-8".into())
+        .map(Some)
+}
+
+fn write_check_sarif(
+    output: &mut impl Write,
+    files: &[Report],
+    complete: bool,
+    stdin: Option<&str>,
+) -> Result<(), String> {
+    let mut report = sarif::Report::new()?;
+    for file in files {
+        let path = Path::new(&file.path);
+        let artifact = if stdin == Some(file.path.as_str()) {
+            sarif::ArtifactPath::Label(path)
+        } else {
+            sarif::ArtifactPath::File(path)
+        };
+        for finding in &file.diagnostics {
+            report.record(
+                artifact,
+                &finding.code,
+                finding.severity,
+                &finding.message,
+                finding.span,
+            )?;
+        }
+    }
+    report.write(output, "Parenox Type Checker", Some(complete))
+}
+
 fn export_externs(options: CheckOptions) -> Result<u8, String> {
-    let project = DiskProject::read(options.resolved_config()?)?;
+    let mut config = options.resolved_config()?;
+    let classpath = config.classpath.take().unwrap_or_default();
+    let project = DiskProject::read(config)?;
     project.require_source_files()?;
     let sources = project.sources();
     let externs = project.all_externs();
-    let export = Session::default().export_externs(&sources, &externs);
+    let mut session = Session::default();
+    session.set_java_classpath(classpath);
+    let export = session.export_externs(&sources, &externs);
     if let Some(edn) = export.edn {
         print!("{edn}");
         return Ok(0);
     }
 
     print_export_diagnostics(&options, &export.report, &sources, &externs)?;
-    if options.format() != Format::Json {
+    if !matches!(options.format(), Format::Json | Format::Sarif) {
         eprintln!("No externs exported: the check did not pass completely.");
     }
     Ok(1)
@@ -311,6 +415,14 @@ fn print_export_diagnostics(
             "{}",
             serde_json::to_string(&report).map_err(|err| err.to_string())?
         ),
+        Format::Sarif => {
+            write_check_sarif(
+                &mut io::stderr().lock(),
+                &report.files,
+                report.complete,
+                None,
+            )?;
+        }
         Format::Plain | Format::Pretty => {
             for (file, source) in report.files.iter().zip(sources.iter().chain(externs)) {
                 match format {
@@ -318,7 +430,7 @@ fn print_export_diagnostics(
                         eprint!("{}", output::file_diagnostics(file, source.source, color))
                     }
                     Format::Plain => eprint!("{}", output::plain(file)),
-                    Format::Json => unreachable!(),
+                    Format::Json | Format::Sarif => unreachable!(),
                 }
             }
         }
@@ -345,6 +457,11 @@ impl Color {
 impl CheckOptions {
     fn resolved_config(&self) -> Result<ProjectConfig, String> {
         let mut config = self.project.load()?;
+        self.apply_extern_overrides(&mut config);
+        Ok(config)
+    }
+
+    fn apply_extern_overrides(&self, config: &mut ProjectConfig) {
         if !self.externs.is_empty() {
             config.externs.clone_from(&self.externs);
         }
@@ -353,7 +470,6 @@ impl CheckOptions {
                 .dependency_externs
                 .clone_from(&self.dependency_externs);
         }
-        Ok(config)
     }
 }
 

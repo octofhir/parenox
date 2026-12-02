@@ -1,0 +1,181 @@
+use super::{
+    FormatOptions, FormatSnapshot, Language, SequenceIndent, SyntaxKind, SyntaxNode,
+    is_top_level_comment, matching_close, reader,
+};
+use std::ops::Range;
+
+/// Return an edit to the current line's indentation after Enter. The cursor
+/// is a UTF-8 byte offset within that indentation. Only missing collection
+/// delimiters at EOF are tolerated; ambiguous reader input is left alone.
+pub fn indent_after_enter(
+    source: &str,
+    language: Language,
+    options: &FormatOptions,
+    cursor: usize,
+) -> Option<(Range<usize>, String)> {
+    FormatSnapshot::new(source, language).indent_after_enter(options, cursor)
+}
+
+impl FormatSnapshot<'_> {
+    pub fn indent_after_enter(
+        &self,
+        options: &FormatOptions,
+        cursor: usize,
+    ) -> Option<(Range<usize>, String)> {
+        indent(self, options, cursor)
+    }
+}
+
+fn indent(
+    source: &FormatSnapshot<'_>,
+    options: &FormatOptions,
+    cursor: usize,
+) -> Option<(Range<usize>, String)> {
+    let start = source.get(..cursor)?.rfind(['\r', '\n'])? + 1;
+    let tail = &source[start..];
+    let end = start + tail.len() - tail.trim_start_matches([' ', '\t']).len();
+    if cursor > end
+        || source[end..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() && !matches!(ch, '\r' | '\n'))
+    {
+        return None;
+    }
+
+    let syntax = source.syntax();
+    if !*source.enter_safe.get_or_init(|| {
+        let errors = &source.parsed().errors;
+        errors.is_empty() || only_missing_closers(&syntax, errors, source.len())
+    }) {
+        return None;
+    }
+
+    let indent = Location {
+        source,
+        options,
+        start,
+        end,
+    }
+    .inside(&syntax, source.language == Language::Edn)?;
+
+    // Whitespace between a lone CR and a lone LF is their only separator.
+    // Never delete it, or insert indentation into an existing CRLF.
+    if source.as_bytes()[start - 1] == b'\r'
+        && (source.as_bytes().get(start) == Some(&b'\n')
+            || indent == 0 && source.as_bytes().get(end) == Some(&b'\n'))
+    {
+        return None;
+    }
+    let old = &source[start..end];
+    if old.len() == indent && old.bytes().all(|byte| byte == b' ') {
+        return None;
+    }
+    Some((start..end, " ".repeat(indent)))
+}
+
+fn only_missing_closers(syntax: &SyntaxNode, errors: &[reader::ReadError], eof: usize) -> bool {
+    use SyntaxKind::*;
+
+    let [error] = errors else {
+        return false;
+    };
+    if error.span.end.offset != eof {
+        return false;
+    }
+    let mut origin = false;
+    for element in syntax.descendants_with_tokens() {
+        match element.kind() {
+            ErrorToken => return false,
+            Error => {
+                let Some(node) = element.as_node() else {
+                    return false;
+                };
+                let Some(expected) = node
+                    .first_child_or_token()
+                    .and_then(|e| matching_close(e.kind()))
+                else {
+                    return false;
+                };
+                if usize::from(node.text_range().end()) != eof
+                    || node
+                        .last_child_or_token()
+                        .is_some_and(|e| e.kind() == expected)
+                {
+                    return false;
+                }
+                origin |= usize::from(node.text_range().start()) == error.span.start.offset;
+            }
+            _ => {}
+        }
+    }
+    origin
+}
+
+struct Location<'a> {
+    source: &'a str,
+    options: &'a FormatOptions,
+    start: usize,
+    end: usize,
+}
+
+impl Location<'_> {
+    fn inside(&self, node: &SyntaxNode, data: bool) -> Option<usize> {
+        use SyntaxKind::*;
+
+        if node.kind() == Discard
+            || self.options.preserve_comment_forms && !data && is_top_level_comment(node)
+        {
+            return None;
+        }
+
+        let data = data || matches!(node.kind(), Quote | SyntaxQuote);
+        let opener = node.first_child_or_token().map(|e| e.kind());
+        if node.kind() != Root && opener.and_then(matching_close).is_none() {
+            // Whitespace that belongs to a reader prefix is not a gap between
+            // collection forms. Only visit a nested form already in progress.
+            let child = node.children().find(|child| {
+                usize::from(child.text_range().start()) < self.start
+                    && usize::from(child.text_range().end()) > self.start
+            })?;
+            return self.inside(&child, data);
+        }
+
+        let opening_column = self.position(usize::from(node.text_range().start())).1;
+        let call = !data && matches!(opener, Some(OpenParen | OpenAnonymousFunction));
+        let mut indent = SequenceIndent::new(self.options, opening_column, call);
+        for element in node.children_with_tokens() {
+            let range = element.text_range();
+            let start = usize::from(range.start());
+            let end = usize::from(range.end());
+            let kind = element.kind();
+            if start >= self.end {
+                return Some(if start == self.end {
+                    indent.before(kind)
+                } else {
+                    indent.current
+                });
+            }
+            // An unclosed collection can end exactly at the cursor on the
+            // new blank line at EOF. That line still belongs to the collection.
+            if end > self.start || kind == Error && end == self.start {
+                if kind != Whitespace {
+                    return self.inside(element.as_node()?, data);
+                }
+                if end > self.end {
+                    return Some(indent.current);
+                }
+            }
+            if kind != Whitespace {
+                indent.observe(kind, &self.source[start..end], || self.position(start));
+            }
+        }
+        Some(indent.current)
+    }
+
+    fn position(&self, offset: usize) -> (usize, usize) {
+        let before = &self.source[..offset];
+        let line = before.rfind(['\r', '\n']).map_or(0, |end| end + 1);
+        (line, self.options.column(0, &before[line..]))
+    }
+}

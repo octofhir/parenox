@@ -17,6 +17,7 @@ pub use uniqueness::{check_resolved_collection, check_resolved_collection_with_n
 
 use crate::syntax::{Builder, SyntaxKind, SyntaxNode};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 #[doc(hidden)]
 pub const MAX_NESTING_DEPTH: usize = 128;
@@ -207,7 +208,7 @@ pub enum ReadErrorKind {
     Unchecked,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadError {
     pub kind: ReadErrorKind,
     pub span: Span,
@@ -377,14 +378,21 @@ pub fn read_for_check(
     conditionals: Conditionals<'_>,
     comment_marker: Option<&'static str>,
 ) -> (CheckRead, Option<ReadError>) {
-    read_for_check_inner(Reader::new(source, conditionals), comment_marker, false)
+    let (read, error, _) = read_for_check_inner(
+        Reader::new(source, conditionals),
+        comment_marker,
+        false,
+        None,
+    );
+    (read, error)
 }
 
 #[doc(hidden)]
 pub fn read_externs_for_check(source: &str) -> (CheckRead, Option<ReadError>) {
     let mut reader = Reader::new(source, Conditionals::Reject);
     reader.preserve_literal_newlines = true;
-    read_for_check_inner(reader, None, false)
+    let (read, error, _) = read_for_check_inner(reader, None, false, None);
+    (read, error)
 }
 
 /// Continue reading semantic forms for navigation when the project check encounters an error.
@@ -395,21 +403,77 @@ pub fn read_for_check_recovering(
     conditionals: Conditionals<'_>,
     comment_marker: Option<&'static str>,
 ) -> (CheckRead, Option<ReadError>) {
-    read_for_check_inner(Reader::new(source, conditionals), comment_marker, true)
+    let (read, error, _) = read_for_check_inner(
+        Reader::new(source, conditionals),
+        comment_marker,
+        true,
+        None,
+    );
+    (read, error)
+}
+
+/// Recover semantic forms and hand the same CST to the editor when its
+/// preserve-conditional parse would use the same syntax and errors.
+#[doc(hidden)]
+pub fn read_for_check_recovering_with_syntax(
+    source: &Arc<str>,
+    conditionals: Conditionals<'_>,
+    comment_marker: Option<&'static str>,
+) -> (CheckRead, Option<ReadError>, Option<EditorSyntax>) {
+    // Checking may reject or select reader conditionals, but editor
+    // formatting preserves them. Even a marker in trivia is conservatively
+    // left to the formatter's own lazy parse.
+    let capture = (!source.contains("#?")).then(|| Arc::clone(source));
+    read_for_check_inner(
+        Reader::new(source, conditionals),
+        comment_marker,
+        true,
+        capture,
+    )
 }
 
 fn read_for_check_inner(
     mut reader: Reader<'_>,
     comment_marker: Option<&'static str>,
     recover: bool,
-) -> (CheckRead, Option<ReadError>) {
+    capture: Option<Arc<str>>,
+) -> (CheckRead, Option<ReadError>, Option<EditorSyntax>) {
     reader.namespace_tokens = Some(Vec::new());
     reader.unchecked_dispatches = Some(UncheckedDispatches::default());
     reader.comment_capture = comment_marker.map(|marker| CommentCapture {
         marker,
         comments: Vec::new(),
     });
-    let (forms, error) = reader.read_with_first_error(recover);
+    let (forms, error, syntax) = if let Some(source) = capture {
+        let mut forms = Vec::new();
+        let mut first = None;
+        let mut multiple_errors = false;
+        reader.visit_forms(
+            recover,
+            |form| forms.push(form),
+            |error| {
+                if first.is_some() {
+                    multiple_errors = true;
+                } else {
+                    first = Some(error);
+                }
+            },
+        );
+        // Keep the checker bounded when editing heavily malformed input.
+        // If another reader error was seen, don't report an incomplete
+        // list of errors to range formatting. It can parse on demand.
+        let syntax = (!multiple_errors).then(|| EditorSyntax {
+            source,
+            parse: Parse {
+                green: reader.tree.build(),
+                errors: first.iter().cloned().collect(),
+            },
+        });
+        (forms, first, syntax)
+    } else {
+        let (forms, error) = reader.read_with_first_error(recover);
+        (forms, error, None)
+    };
     let mut read = CheckRead {
         forms,
         inactive_namespace_forms: reader.inactive_namespace_forms,
@@ -433,7 +497,19 @@ fn read_for_check_inner(
             .expect("read-for-check records active tags")
             .completed_before_last_tag = completed;
     }
-    (read, error)
+    (read, error, syntax)
+}
+
+/// An analysis CST that can also serve the Clojure editor reader mode.
+pub struct EditorSyntax {
+    source: Arc<str>,
+    parse: Parse,
+}
+
+impl EditorSyntax {
+    pub fn for_source(self, source: &str) -> Option<Parse> {
+        (self.source.as_ref() == source).then_some(self.parse)
+    }
 }
 
 #[derive(Debug)]

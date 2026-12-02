@@ -134,8 +134,15 @@ struct DiskState {
 }
 
 impl TrackedProject {
-    fn open(files: Vec<FileSnapshot>, externs: Vec<FileSnapshot>) -> Result<Self, String> {
-        let mut project = Self::default();
+    fn open(
+        files: Vec<FileSnapshot>,
+        externs: Vec<FileSnapshot>,
+        session: Session,
+    ) -> Result<Self, String> {
+        let mut project = Self {
+            session,
+            ..Self::default()
+        };
         project.update(files, Vec::new(), ExternsChange::Replace(externs))?;
         Ok(project)
     }
@@ -144,6 +151,7 @@ impl TrackedProject {
         root: &str,
         aliases: Vec<String>,
         classpath: Option<String>,
+        session: Session,
     ) -> Result<Self, String> {
         let path = Path::new(root)
             .canonicalize()
@@ -156,13 +164,14 @@ impl TrackedProject {
             classpath,
             ..ProjectOptions::default()
         };
-        let mut settings = options.load_at(&path)?;
+        let mut settings = options.load_for_check_at(&path)?;
         let suppressions = std::mem::take(&mut settings.suppressions);
         let classpath = settings.classpath.take().unwrap_or_default();
         let project = DiskProject::read(settings)?;
         project.require_source_files()?;
         let mut tracked = Self {
             files: project.files,
+            session,
             ..Self::default()
         };
         tracked.session.set_project_suppressions(suppressions);
@@ -187,7 +196,7 @@ impl TrackedProject {
             .disk
             .as_ref()
             .ok_or("Open a disk project before refreshing")?;
-        let mut settings = disk.options.load_at(&disk.root)?;
+        let mut settings = disk.options.load_for_check_at(&disk.root)?;
         let suppressions = std::mem::take(&mut settings.suppressions);
         let classpath = settings.classpath.take().unwrap_or_default();
         if disk.externs_overridden {
@@ -226,7 +235,11 @@ impl TrackedProject {
         }
         self.files = files;
         self.session.set_project_suppressions(suppressions);
-        self.session.set_java_classpath(classpath);
+        if disk.options.classpath.is_none() {
+            self.session.refresh_java_classpath(classpath);
+        } else {
+            self.session.set_java_classpath(classpath);
+        }
         if !disk.externs_overridden {
             self.externs = disk_externs;
         }
@@ -378,16 +391,23 @@ fn write_tracked(
     output: &mut impl Write,
     tracked: &mut Option<TrackedProject>,
     op: ProjectOperation,
+    check_unannotated: bool,
 ) -> serde_json::Result<()> {
+    let session = || Session::default().with_unannotated_bodies(check_unannotated);
     match op {
         ProjectOperation::Open(request) => {
-            match TrackedProject::open(request.files, request.externs) {
+            match TrackedProject::open(request.files, request.externs, session()) {
                 Ok(project) => write_check(output, request.id, tracked.insert(project).check()),
                 Err(message) => write_error(output, request.id, message),
             }
         }
         ProjectOperation::OpenProject(request) => {
-            match TrackedProject::open_project(&request.root, request.aliases, request.classpath) {
+            match TrackedProject::open_project(
+                &request.root,
+                request.aliases,
+                request.classpath,
+                session(),
+            ) {
                 Ok(project) => write_check(output, request.id, tracked.insert(project).check()),
                 Err(message) => write_error(output, request.id, message),
             }
@@ -450,8 +470,8 @@ fn write_tracked(
     }
 }
 
-pub(super) fn run() -> Result<u8, String> {
-    let mut snapshot_session = Session::default();
+pub(super) fn run(check_unannotated: bool) -> Result<u8, String> {
+    let mut snapshot_session = Session::default().with_unannotated_bodies(check_unannotated);
     let mut tracked = None;
     let mut input = io::stdin().lock();
     let stdout = io::stdout();
@@ -474,7 +494,9 @@ pub(super) fn run() -> Result<u8, String> {
                 let report = snapshot_session.check_project_with_externs(&sources, &externs);
                 write_check(&mut output, request.id, report)
             }
-            Ok(Request::Tracked(op)) => write_tracked(&mut output, &mut tracked, op),
+            Ok(Request::Tracked(op)) => {
+                write_tracked(&mut output, &mut tracked, op, check_unannotated)
+            }
             Err(error) => write_error(&mut output, Value::Null, error.to_string()),
         }
         .map_err(|e| e.to_string())?;

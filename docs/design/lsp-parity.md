@@ -21,11 +21,92 @@ match. Seventeen of 62 reference commands are available, `server-info`,
 | Workflow | Covered | Work still open |
 |---|---|---|
 | Navigation | Source definitions and declarations, public vars and namespaces in selected JARs, public JDK class imports, qualifiers, evaluated names, constructor operands and symbolic type hints, multimethod and explicit protocol method implementations, references, signature help, source call hierarchy | Protocol-name usage search, generated implementations, Java member locations, string and array tags, opaque macro calls |
-| Editing | Full and range formatting, ordinary source var and lexical rename, namespace edits on safe source file moves, local linked editing, folding and selection, privacy toggling for basic definitions, selected keyword auto-resolution, nested lookup consolidation, first and last argument chains, single-step threading and full unwinding | Directory moves, general namespace, keyword and alias rename, collection and other structural refactorings |
-| Assistance | Namespace completion in `:require`, public vars in `:refer` and after aliases, source and JAR hover docstrings and arglists, cached ClojureDocs raw lookup and hover, Java import classes and static and qualified instance methods, semantic tokens, source var reference counts | Computed docstrings, nested Java class and unqualified instance-member completion, macro-generated completions, broader macro and CLJS token coverage, test-specific reference counts |
+| Editing | Full and range formatting, current-line indentation on Enter, ordinary source var and lexical rename, namespace edits on safe source file moves, local linked editing, folding and selection, privacy toggling for basic definitions, selected keyword auto-resolution, nested lookup consolidation, first and last argument chains, single-step threading and full unwinding | Directory moves, general namespace, keyword and alias rename, collection and other structural refactorings |
+| Assistance | Namespace completion in `:require`, public vars in `:refer` including blank entries and after aliases, source and JAR hover docstrings and arglists, cached ClojureDocs raw lookup and hover, Java import classes and static and qualified instance methods, semantic tokens, source var reference counts | Computed docstrings, nested Java class and unqualified instance-member completion, macro-generated completions, broader macro and CLJS token coverage, test-specific reference counts |
 | Inspection | Server settings and counts, cursor syntax and source analysis, two inspection commands | Dependency definitions, clj-kondo analysis metadata, matching log format |
 | Project views | Test trees for source, project tree for workspace and selected local JAR source, dependency contents for selected Clojure and JDK resources | Java class branches and stubs |
-| Project analysis | Tracked source and overlays, static contracts, spec diagnostics | Artifact analysis for checking and navigation, ClojureScript, kondo and project lints, custom analysis integrations |
+| Project analysis | Tracked source and overlays, static contracts, spec diagnostics, opt-in built-in lint diagnostics on open buffers | Artifact analysis for checking and navigation, ClojureScript type analysis, kondo and project-wide lints, custom analysis integrations |
+
+Use `parenox lsp --lint` to add built-in findings to diagnostics.
+`--lint-config FILE` also enables linting and sets rule levels from
+that explicit EDN file. The server does not read a project lint config
+implicitly. It checks open `.clj` and `.cljc` buffers alongside the
+type checker, and lints `.cljs` buffers without type analysis.
+The lint results use source `parenox-lint`, skip reader findings the
+checker already publishes, and are reused while the buffer is unchanged.
+Closing a document clears both sets of diagnostics.
+
+## Live lint on Clojure LSP source
+
+On Clojure LSP `1e93ac5`, the test opens `lib/src/clojure_lsp/feature/signature_help.clj`
+in the real `:dev` project. A fixed type mismatch is appended to the unsaved
+buffer to check that the linter does not replace checker diagnostics. By
+default each mode applies 120 identical UTF-16 range edits: 60 remove
+` :as shared` and 60 restore it. The `:refer` list stays intact, and nothing
+is written to the file.
+
+```sh
+cargo build --locked --release --bin parenox
+PARENOX_LSP_BINARY=target/release/parenox cargo test --locked --test lsp \
+    clojure_lsp_pilot_lint_latency -- --ignored --nocapture
+```
+
+`PARENOX_LSP_PILOT` can point to another copy of the pinned checkout. Set
+`PARENOX_LINT_EDITS=20000` on the test command for a longer run. The value
+must be even and between 2 and 100,000. Each server gets a 60-second
+deadline plus 5 ms for each edit beyond the first 120. The test stops a
+server that misses the deadline but does not assert edit timings.
+
+With Parenox 0.1.0, Rust 1.100.0 and macOS 26.7.1 arm64, three paired runs
+each started a fresh release server for each mode. The table shows medians
+of the three run percentiles in microseconds, from sending `didChange` to
+reading that version's `publishDiagnostics`. Startup and opening the
+buffer are excluded.
+
+| Mode | Edits | p50 / p95 | Checker diagnostics per version | Lint findings with / without alias |
+|---|---:|---:|---:|---:|
+| Lint off | 360 | 771 / 966 | 7 | 0 / 0 |
+| `--lint-config`, `unused-alias` at warning | 360 | 921 / 1,207 | 7 | 1 / 0 |
+
+The seven checker diagnostics were identical on every version. The sole
+lint warning was on `shared` at line 7. The reported medians were 150 µs
+higher at p50 and 241 µs higher at p95 with lint enabled. These timings
+describe one file and edit pattern; the first pair was noisier than the
+other two.
+
+The final packaged release applied 50,000 edits per mode. All 100,000
+versions kept the same seven checker diagnostics. Lint off reported no
+findings; lint on alternated between one warning and none across 25,000
+removals and 25,000 restorations. The on-disk file stayed unchanged.
+This longer run checks consistency, not a change in speed.
+
+## Portable source edits on Malli
+
+On Malli `91d3c1bb81288d5b2e3d260fd9847da3b74c631c`, open
+`src/malli/transform.cljc` with `--alias test`. Enable lint with an
+explicit `--lint-config FILE` containing
+`{:rules {:constant-if-test :warning} :cljc-branches :both}`. In an
+unsaved edit at line 122, replace only the `:cljs` branch's `(uuid x)`
+with `(if nil (uuid x) x)`, then undo the edit. The three versions keep
+the same 45 checker diagnostics, including their ranges, with lint on
+and off. With lint on, the edit adds exactly one warning on `nil`; undo
+removes it. The CLI reports the same warning in `:both` mode on the
+edited text and none in `:clj` mode. The checkout stays unchanged.
+
+The existing release editor probe also passed 100 ranged edits each
+in `test/malli/destructure_test.cljc` and `src/malli/core.cljc`. Their
+diagnostic codes, severity and messages stayed unchanged: six findings
+per version in the test file and 213 in the library file.
+
+```sh
+PARENOX_MALLI_PILOT=/path/to/pinned/malli PARENOX_LSP_TRANSPORT=range \
+    PARENOX_LSP_BINARY=target/release/parenox cargo test --locked --test lsp \
+    malli_pilot_editor_benchmark -- --ignored --nocapture
+```
+
+Set `PARENOX_MALLI_DOCUMENT=core` for the library file.
+
+## Protocol comparisons
 
 For a cross-file var rename on the same fixture, applying either server's
 edits produced byte-identical source. Parenox prepares the editable part
@@ -145,6 +226,20 @@ names and `:as` and `:as-alias` bindings returned the same UTF-16 locations.
 Both tracked a change to the provider in an unsaved buffer at version 7.
 Parenox leaves the result empty when two workspace files declare the
 same namespace. Clojure LSP selected one of the files in the probe.
+Completion can now insert a public var into a blank entry in an
+explicit `:refer` list, including in an unclosed buffer. It omits names
+already in that list. When there is no token to replace, the edit is a
+zero-width UTF-16 range and does not change neighboring text. It
+does not insert into comments, reader discards or malformed lists.
+In the pinned pilot's `refactor/transform.clj:10`, selecting
+`assoc-some` after `fast=` changes only `:refer [fast=]` to
+`:refer [fast= assoc-some]` in the open buffer. The test reads the
+provider from the same checkout and never writes to the pilot.
+
+```sh
+cargo test --locked -p parenox-lsp --test require_completion -- --include-ignored
+```
+
 For prefix groups, the same requests on a bare, vector or list child
 resolve the expanded namespace. The prefix token itself has no target.
 Parenox's file move refactoring stops on references through a prefix

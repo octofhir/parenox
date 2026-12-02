@@ -15,17 +15,20 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use super::{Contract, Globals, Model, Names};
-use crate::checker::calls::{is_modeled_call, is_string_parser, is_string_search};
+use crate::checker::calls::{CORE_FORMAT, is_modeled_call, is_string_parser, is_string_search};
 use crate::reader::{Form, Kind, Span};
 use crate::types::Signature;
 use crate::{ContractKind, ContractOrigin, Diagnostic};
 
 fn reserves_extern_name(name: &str) -> bool {
-    // Explicit string contracts predate these built-in fallbacks.
-    is_modeled_call(name) && !is_string_search(name) && !is_string_parser(name)
+    // Explicit contracts take priority over these narrow built-in fallbacks.
+    is_modeled_call(name)
+        && name != CORE_FORMAT
+        && !is_string_search(name)
+        && !is_string_parser(name)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Externs {
     pub(super) namespaces: BTreeMap<String, Arc<ExternalDeclarations>>,
     has_specs: bool,

@@ -31,14 +31,16 @@ cargo build --locked --release
 
 Point the binary at your source, or run `parenox check` from a project with
 `deps.edn` or `parenox.edn`. Add `--alias test` to include the `:test` source
-paths from `deps.edn`. CI can use `--format json` for machine-readable diagnostics.
+paths from `deps.edn`. CI can use `--format json` or `--format sarif`
+for machine-readable diagnostics.
 [CLI and project configuration](docs/reference.md#a-project-sized-example)
 
 Format Clojure and EDN with `parenox fmt --write src` or **Reformat Code**
 in your editor. Both use the same [`parenox.edn` settings](docs/reference.md#formatting).
 
-Run `parenox lint src --format json` for source rules without executing the
-project. [Linter scope and rules](docs/reference.md#linting)
+Run `parenox lint --fail-level error --format sarif` in CI to lint the
+project's source paths, report warnings and fail only on lint errors.
+[Linter scope and rules](docs/reference.md#linting)
 
 `parenox check --allow-incomplete` accepts coverage warnings when adding
 contracts gradually. The report still shows which checks were incomplete.
@@ -47,7 +49,9 @@ Evaluate forms with `parenox eval --expr '(+ 1 2)'` and launch an application
 with `parenox run --main my-app.main -- arg`. [Runtime reference](docs/reference.md#jvm-evaluation)
 
 Try the built-in Rust evaluator with `parenox eval --backend parenox --expr '(+ 40 2)'`,
-or run a supported file with `parenox run --backend parenox script.clj -- arg`.
+or run a supported `:main-opts ["-m" ...]` alias from `deps.edn`:
+`parenox run --backend parenox --alias app -- arg`. Native execution can
+fetch supported Maven source JARs, or run with `--offline`.
 [Supported forms and script options](docs/reference.md#parenox-evaluation)
 
 Run project tests with `parenox test --alias test --discover` or name a test
@@ -76,6 +80,7 @@ Launch `parenox lsp` as a stdio language server. It publishes diagnostics for
 `.clj` and `.cljc`, resolves qualified vars across namespaces, and shows checked
 signatures and their origins on hover. Open `.edn` buffers get reader diagnostics.
 Unsaved edits participate in analysis. [Editor setup](docs/reference.md#editor-integration)
+Add `--lint` or `--lint-config FILE` to see lint findings beside checker diagnostics.
 
 For RustRover and other JetBrains IDEs, import the supplied LSP4IJ template.
 [RustRover setup](docs/reference.md#rustrover-and-jetbrains-ides)

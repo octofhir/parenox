@@ -189,7 +189,7 @@ fn own_eval_reports_overflow_duplicate_keys_and_unsupported_input() {
             r#"(inc 1 (println "arg before arity"))"#,
             "wrong number of args",
         ),
-        ("(fn [value] value)", "unsupported"),
+        ("(fn [&])", "requires exactly one rest parameter"),
         ("(require 'clojure.set)", "unsupported"),
     ] {
         let output = fixture.own(
@@ -205,12 +205,40 @@ fn own_eval_reports_overflow_duplicate_keys_and_unsupported_input() {
             assert!(log.starts_with(DUPLICATE_LOG), "{log}");
         }
         assert!(!log.lines().any(|line| line == "arg before arity"), "{log}");
-        if source == "(fn [value] value)" {
+        if source == "(fn [&])" {
             assert_eq!(error["path"], "<expr:1>");
             assert_eq!(error["line"], 1);
-            assert_eq!(error["column"], 2);
         }
     }
+}
+
+#[test]
+fn own_eval_binds_missing_variadic_arguments_to_nil() {
+    let fixture = Fixture::new("variadic eval");
+    let declaration = "(defn pack [x & xs] [x xs])";
+    success(
+        &fixture.own("json", &[declaration, "(pack 1)"]),
+        "[1 nil]",
+        "",
+    );
+    success(
+        &fixture.own("json", &[declaration, "(pack 1 2 3)"]),
+        "[1 (2 3)]",
+        "",
+    );
+}
+
+#[test]
+fn own_eval_keeps_compiled_functions_and_reports_definition_spans() {
+    let fixture = Fixture::new("function spans");
+    let source = "(defn calc [n]\n  (inc n))";
+    success(&fixture.own("json", &[source, "(calc 41)"]), "42", "");
+    let output = fixture.own("json", &[source, "\n\n\n(calc nil)"]);
+    let error = execution_error(&output);
+    assert_eq!(error["path"], "<expr:1>");
+    assert_eq!(error["line"], 2);
+    assert_eq!(error["column"], 3);
+    assert!(error["message"].as_str().unwrap().contains("Expected Long"));
 }
 
 #[test]

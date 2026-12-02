@@ -12,7 +12,10 @@ use parenox::reader::{self, Form, Kind, Span};
 use crate::cli::ProjectOptions;
 
 const DEFAULT_PATH: &str = "parenox.edn";
-pub(super) use deps::deps_paths;
+pub(super) use deps::{
+    NativeRunProject, deps_paths, fetch_native_deps, native_run_project,
+    validate_native_maven_dependencies,
+};
 
 #[derive(Default)]
 pub(super) struct ProjectConfig {
@@ -25,9 +28,24 @@ pub(super) struct ProjectConfig {
     pub suppressions: BTreeMap<String, ProjectSuppression>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadFor {
+    Discovery,
+    Format,
+    Check,
+}
+
 impl ProjectOptions {
     pub(super) fn load(&self) -> Result<ProjectConfig, String> {
-        let settings = self.load_at(Path::new(""))?;
+        self.load_required_paths(LoadFor::Discovery)
+    }
+
+    pub(super) fn load_for_check(&self) -> Result<ProjectConfig, String> {
+        self.load_required_paths(LoadFor::Check)
+    }
+
+    fn load_required_paths(&self, purpose: LoadFor) -> Result<ProjectConfig, String> {
+        let settings = self.load_context(Path::new(""), purpose)?;
         if settings.paths.is_empty() {
             return Err(
                 "No source paths. Specify paths or configure :paths in parenox.edn or deps.edn"
@@ -49,24 +67,20 @@ impl ProjectOptions {
         [config, deps]
     }
 
-    pub(super) fn load_at(&self, root: &Path) -> Result<ProjectConfig, String> {
-        self.load_context(root, false)
+    pub(super) fn load_for_check_at(&self, root: &Path) -> Result<ProjectConfig, String> {
+        self.load_context(root, LoadFor::Check)
     }
 
-    pub(super) fn dependency_jars(&self, root: &Path) -> Vec<PathBuf> {
+    pub(super) fn dependency_classpath(&self, root: &Path) -> Result<Vec<PathBuf>, String> {
         let [_, manifest] = self.manifests(root);
-        parenox_classpath::manifest_jars(&manifest, &self.aliases)
+        parenox_classpath::editor_manifest_classpath(&manifest, &self.aliases)
     }
 
     pub(super) fn load_for_format(&self, root: &Path) -> Result<ProjectConfig, String> {
-        self.load_context(root, true)
+        self.load_context(root, LoadFor::Format)
     }
 
-    fn load_context(
-        &self,
-        root: &Path,
-        read_default_config: bool,
-    ) -> Result<ProjectConfig, String> {
+    fn load_context(&self, root: &Path, purpose: LoadFor) -> Result<ProjectConfig, String> {
         let [config, manifest] = self.manifests(root);
         if self.classpath.is_some()
             && (!self.paths.is_empty() || self.deps.is_some() || !self.aliases.is_empty())
@@ -76,7 +90,7 @@ impl ProjectOptions {
             );
         }
         let mut settings = if self.config.is_some()
-            || ((read_default_config || self.paths.is_empty()) && file_exists(&config)?)
+            || ((purpose == LoadFor::Format || self.paths.is_empty()) && file_exists(&config)?)
         {
             ProjectConfig::read(&config)?
         } else {
@@ -102,7 +116,26 @@ impl ProjectOptions {
             || !self.aliases.is_empty()
             || (settings.paths.is_empty() && file_exists(&manifest)?)
         {
-            settings.paths = deps_paths(&manifest, &self.aliases)?;
+            let entries = read_map(&manifest)?;
+            settings.paths = deps::deps_paths_from(&manifest, &entries, &self.aliases)?;
+            if purpose == LoadFor::Check {
+                let dependencies = parenox_classpath::declared_manifest_classpath(
+                    &manifest,
+                    &entries,
+                    &self.aliases,
+                )?;
+                // Project directories precede dependency JARs on the JVM.
+                // A class under one of these roots can shadow a cached dependency.
+                settings.classpath = Some(
+                    settings
+                        .paths
+                        .iter()
+                        .map(PathBuf::from)
+                        .filter(|root| root.is_dir())
+                        .chain(dependencies)
+                        .collect(),
+                );
+            }
         }
         Ok(settings)
     }

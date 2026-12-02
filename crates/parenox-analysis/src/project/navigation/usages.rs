@@ -203,7 +203,7 @@ impl Session {
             |(provider_path, _, declarations, forms)| {
                 declarations
                     .source_function_call(forms, name, actual, provider_path != path)
-                    .with_source_proof(self.query_globals.as_ref(), namespace, name)
+                    .with_source_proof(self.query_globals.as_deref(), namespace, name)
             },
         )
     }

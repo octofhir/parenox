@@ -89,6 +89,13 @@ pub(super) enum ResultGuard {
         index: Selector,
         result: PresenceResult,
     },
+    /// The initializer returns its first `or` operand when the gate
+    /// selects that arm and the operand is truthy.
+    GuardedOr {
+        gate: SelectorRoot,
+        on_truth: bool,
+        first: SelectorRoot,
+    },
 }
 
 pub(super) enum PresenceResult {
@@ -290,6 +297,58 @@ impl Env {
 
     pub(super) fn set_result_guard(&mut self, name: &str, guard: Arc<ResultGuard>) {
         self.result_guards.insert(name.into(), guard);
+    }
+
+    pub(super) fn narrow_guarded_ors(&mut self, test: &str, truth: bool) {
+        if self.result_guards.is_empty() || !self.reachable() {
+            return;
+        }
+        let Some(tested) = self.bindings.get(test).map(|binding| binding.id) else {
+            return;
+        };
+        for (name, guard) in &self.result_guards {
+            let ResultGuard::GuardedOr {
+                gate: gate_root,
+                first: first_root,
+                on_truth,
+            } = guard.as_ref()
+            else {
+                continue;
+            };
+            if gate_root.id != tested && first_root.id != tested {
+                continue;
+            }
+            let (Some(gate), Some(first)) = (self.owner(gate_root), self.owner(first_root)) else {
+                continue;
+            };
+            let proven = |id, positive, ty: &Type| {
+                if id == tested {
+                    // Unknown stays Unknown on the truthy path, but the
+                    // test itself still establishes the chosen branch.
+                    positive == truth
+                } else {
+                    (if positive { ty.falsey() } else { ty.truthy() }) == Type::Never
+                }
+            };
+            if !proven(gate_root.id, *on_truth, &gate.known)
+                || !proven(first_root.id, true, &first.known)
+            {
+                continue;
+            }
+            let first = first.known.truthy();
+            let Some(binding) = self.bindings.get_mut(name) else {
+                continue;
+            };
+            let truthy = binding.value.known.truthy();
+            // Keep any narrower facts already attached to this result.
+            if truthy != Type::Never && first != Type::Never {
+                binding.value.narrow(if first.subtype_of(&truthy) {
+                    first
+                } else {
+                    truthy
+                });
+            }
+        }
     }
 
     pub(super) fn selector_for(&self, name: &str) -> Option<Selector> {

@@ -164,12 +164,15 @@ impl<T, const CAPACITY: usize> ClockCache<T, CAPACITY> {
 }
 
 impl JavaAnalysis {
-    pub(crate) fn refreshed(&self, paths: Vec<PathBuf>) -> Option<Self> {
+    pub(crate) fn refreshed(&self, paths: Vec<PathBuf>, refresh_directories: bool) -> Option<Self> {
         let stamps: Vec<_> = paths
             .iter()
             .map(|path| ClasspathStamp::read(path))
             .collect();
-        if self.paths == paths && self.stamps == stamps {
+        if self.paths == paths
+            && self.stamps == stamps
+            && (!refresh_directories || !stamps.contains(&ClasspathStamp::Directory))
+        {
             return None;
         }
         Some(Self {

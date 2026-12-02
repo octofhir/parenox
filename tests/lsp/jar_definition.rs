@@ -114,6 +114,78 @@ fn jar_definition_resolves_public_symbols_and_round_trips_escaped_uri() {
 }
 
 #[test]
+fn installed_core_jar_is_used_only_when_no_selected_core_entry_exists() {
+    let fixture = Fixture::new("installed core discovery");
+    let root = &fixture.0;
+    let install = root.join("clj");
+    let bin = install.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    // The editor discovers the install's deps.edn, without running a program.
+    fs::write(bin.join("clojure"), "not an executable").unwrap();
+    fs::write(
+        install.join("deps.edn"),
+        r#"{:deps {org.clojure/clojure {:mvn/version "1.13.0-alpha11"}}}"#,
+    )
+    .unwrap();
+    let home = root.join("home");
+    let jar =
+        home.join(".m2/repository/org/clojure/clojure/1.13.0-alpha11/clojure-1.13.0-alpha11.jar");
+    fs::create_dir_all(jar.parent().unwrap()).unwrap();
+    let resource = "clojure/zip.clj";
+    super::java_definition::write_archive(
+        &jar,
+        [(resource, "(ns clojure.zip) (defn fallback-only [x] x)")],
+    );
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"]
+            :aliases {:uncached {:extra-deps {org.clojure/clojure {:mvn/version "1.12.0"}}}
+                      :removed {:extra-deps {org.clojure/clojure {:mvn/version "1.13.0-alpha11"}}
+                                :classpath-overrides {org.clojure/clojure ""}}}}"#,
+    )
+    .unwrap();
+    let file = uri(&root.join("src/demo.clj"));
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(root)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure",
+            "text":"(ns demo (:require [clojure.zip :as z]))\n(z/fallback-only 42)"
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{
+            "textDocument":{"uri":file},"position":{"line":1,"character":5}
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let definition = |alias| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_parenox"));
+        command
+            .args(["lsp", "--clojuredocs-offline"])
+            .env("HOME", &home)
+            .env("PATH", &bin)
+            .env("XDG_CACHE_HOME", root.join("no-cache"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(alias) = alias {
+            command.args(["--alias", alias]);
+        }
+        transcript_with(command.spawn().unwrap(), &requests)
+            .into_iter()
+            .find(|msg| msg["id"] == 2)
+            .unwrap()["result"]
+            .clone()
+    };
+    assert_eq!(
+        definition(None)["uri"],
+        format!("jar:{}!/{resource}", uri(&jar.canonicalize().unwrap()))
+    );
+    for alias in ["uncached", "removed"] {
+        assert_eq!(definition(Some(alias)), Value::Null, "{alias}");
+    }
+}
+
+#[test]
 #[ignore = "requires Clojure CLI and a Clojure LSP executable"]
 fn jar_definition_matches_pinned_clojure_lsp() {
     let fixture = Fixture::new("jar definition parity");

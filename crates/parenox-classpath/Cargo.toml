@@ -8,4 +8,5 @@ description = "Read local Clojure classpath archives without loading code"
 
 [dependencies]
 parenox-frontend = { path = "../parenox-frontend" }
+roxmltree = { version = "=0.21.2", default-features = false, features = ["std"] }
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

@@ -1,0 +1,218 @@
+# Native functions in Parenox
+
+Parenox uses the shared reader and CST. The existing evaluator still runs
+script forms. A supported `fn`, `fn*` or top-level `defn` lowers its body
+to instructions once per definition. Calling the resulting closure runs
+those instructions in the same process, without invoking the JVM or clojurust.
+
+## What to reuse
+
+- Otter's `otter-bytecode/src/lib.rs` keeps code and source positions separate
+  from execution state. `otter-compiler/src/functions.rs` and
+  `otter-vm/src/closure.rs` separate a function's code from its environment.
+  Keep those boundaries. Unlike JavaScript upvalues, these Clojure locals
+  are immutable. Capture only the values the function actually references,
+  using slot indices instead of a chain of mutable contexts. Keep Clojure
+  truthiness and dispatch rules; don't carry over receivers, constructors,
+  or register wordcode.
+- Otter's `otter-vm/src/activation_stack.rs` and
+  `otter-vm/src/interp/trace_roots.rs` keep live call inputs and global values
+  visible to the collector. `otter-gc/tests/alloc_with_roots.rs` tests roots
+  in caller slots and in an object being allocated. `otter-gc/tests/cycles.rs`
+  exercises unreachable cycles. Borrow those test cases if we add a
+  tracing heap, not the collector or the JIT calling convention.
+- [Crabjure](https://github.com/ribelo/crabjure#macro-resolution) separates
+  binding recognition from evaluation. A description such as `let-like`
+  can tell the analyzer where a binding lives; it never tells the VM how to
+  execute a macro. Its JNI reflection is a Java member discovery boundary,
+  not a Clojure runtime. Keep Parenox's class-file reader and reserve Java
+  calls for an explicitly selected JVM backend.
+- [Ristretto's frame and call dispatch](https://raw.githubusercontent.com/theseus-rs/ristretto/main/ristretto_vm/src/frame.rs)
+  separate local slots and temporary operands from shared bytecode. Calls
+  hand control back to a dispatcher. Keep that split, but run Clojure
+  instructions on a Rust-owned call stack. Ristretto implements JVM class
+  loading and native methods for Java classes; recognizing a class-file
+  signature does not provide either capability.
+
+## Frame and object model
+
+The compiler emits private in-memory instructions, with the original
+source span on each instruction. A closure owns a shared code object and
+references to the values it captures. Nested functions forward captures
+that are needed by their own nested functions. Namespace Vars are names,
+not captured roots: each call reads their current values in the definition
+namespace. A named `fn` reads its own closure from the active frame.
+
+The VM holds the current closure, instruction index and locals per frame.
+It shares an operand stack across frames, with a base index per frame.
+Calls evaluate the target and arguments left to right before checking the
+callee's arity. A variadic call binds the remaining arguments in order in
+one rest slot, or binds `nil` if there are none. Tail `recur` in a fixed-arity
+function replaces the current frame's locals after evaluating all
+replacement arguments; it does not push a frame.
+
+New captures and immutable collections can point only to existing values.
+A named function can look itself up but does not store a reference to
+itself. There are no mutable references to close a cycle. Reference
+counting is sufficient for this graph; no GC dependency is needed. The
+existing value depth limit includes closure captures, so building a chain
+of captured closures in an outer loop cannot cause an unbounded recursive
+drop. Ordinary calls have a separate frame limit.
+
+Before adding a collector, first test a real cycle from a supported
+operation, such as an atom holding a closure that captures that same atom.
+A collector test should keep the cycle alive through a frame, a Var or
+a call argument, then prove it is reclaimed after the last root is gone.
+Also test allocation while the caller has live locals, captured values
+and staged arguments. No such cycles exist in this slice.
+
+## Verification and limits
+
+Run the [closure fixture](../../tests/fixtures/native-closures.clj) on both
+backends:
+
+```sh
+parenox run --backend parenox tests/fixtures/native-closures.clj
+clojure -M tests/fixtures/native-closures.clj
+just own-run-smoke
+```
+
+The JVM comparison uses Clojure 1.13.0-alpha11. The native test clears the
+environment and puts an empty directory on `PATH`. The two runs check the
+same stdout, stderr and status. They exercise escaping captures, shadowing,
+passed functions, recursive calls, late Var reads, and evaluation order.
+The error tests cover arity, non-tail `recur`, original source locations,
+unsupported Java calls and bounded recursion and capture depth.
+
+The compiler supports one clause with up to 20 required simple symbol
+parameters and an optional `& rest` parameter. A nonempty rest uses the
+native immutable sequence representation, not a JVM `ArraySeq`. The
+compiler rejects `recur` in variadic functions, multiple arities,
+destructuring, pre/post conditions, `#()`, arbitrary macro evaluation,
+and `loop` inside compiled bodies. These errors retain their source
+position. The script evaluator retains its separate `loop/recur` behavior.
+
+## Local projects
+
+The [multi-file fixture](../../tests/fixtures/native-project) is an
+entry script and two separate sources. Run it with an explicit source root:
+
+```sh
+parenox run --backend parenox --project tests/fixtures/native-project \
+  --src-path src main.clj
+just own-run-smoke
+```
+
+The same fixture also has a project manifest. Select its `:dev` alias to
+add a source path and a local dependency with its own local dependency:
+
+```sh
+parenox run --backend parenox --project tests/fixtures/native-project \
+  --alias dev deps-main.clj
+```
+
+The CLI automatically resolves those roots from the project's `deps.edn`
+and passes them to the engine. It does not evaluate the manifest or
+invoke tools.deps.
+
+In `ns`, each `:require` entry can be `namespace`, `[namespace]`, or
+`[namespace :as alias]`. The first two forms load the namespace without
+adding an alias; call its functions and macros by their full names. With
+`:as`, Parenox resolves aliases inside the declaring namespace, including
+in compiled functions and `::alias/keyword` literals. A compiled function
+keeps the resolved namespace name, not an alias from whichever file calls
+it. The [unaliased import fixture](../../crates/parenox-runtime/tests/fixtures/bare_require/run.clj)
+uses both forms and prints the dependency's load effect only once. An
+optional docstring immediately after the namespace name is accepted as
+inert text; Parenox does not expose it as metadata. Namespace attribute
+maps and extra or misplaced strings are not supported.
+
+A namespace can use `(:refer-clojure :exclude [name ...])` to omit core
+symbols from its unqualified lookup, including built-in macros. Qualified
+`clojure.core/name`, local definitions and lexical bindings still work.
+As on the pinned JVM, the clause does not remove existing references when
+revisiting a namespace. Special forms and the bootstrap `ns` name remain
+available; `:only` and `:rename` are not supported.
+
+Relative roots are relative to the project. Dots in a namespace name
+become directory separators and hyphens become underscores. Look for
+`.clj` in root order, then `.cljc` in the same order. A `.cljc` library
+uses the `:clj` reader branch. The loaded file must start with its matching
+`ns` declaration and may not switch namespaces during evaluation.
+
+Use source roots you trust. Paths that resolve outside a root are
+rejected, but running source code is not isolation. The loader runs
+each namespace once per run and reports missing resources and
+cycles at the relevant `:require`. Dependencies share the run's
+deadline. An error in a loaded function points to that function's file.
+Already executed effects are not rolled back. The pinned JVM fixture
+checks the same successful stdout, stderr and status, including a
+dependency reached through two paths that prints just once.
+
+Explicit `--src-path` roots replace the manifest and cannot be combined
+with `--alias`. Without a manifest or explicit roots, standalone scripts
+still run. The CLI can [fetch supported Maven source JARs](native-archives.md)
+before running. It never fetches Git dependencies or switches to the JVM.
+Other `ns` clauses, other libspec options and dynamic `require` are unsupported.
+
+## Local source JARs
+
+A source root can also be a local `.jar`, listed by `--src-path` or a
+`:local/root` dependency. The archive is a leaf: the runner does not
+resolve additional libraries from its POM or manifest.
+Directory and archive roots share the same order: look for `.clj` in
+every root before trying `.cljc`. Read only the matching source entry.
+The loader never extracts the archive or reads JVM class entries.
+
+The loader opens a JAR when a lookup first reaches it and reuses that
+handle for the run. Each source entry must be UTF-8 and at most 4 MiB
+after decompression. An absent entry continues the search; an unreadable
+archive or a corrupt, invalid or oversized source stops it. Errors in
+loaded code use `library.jar!/namespace/file.clj` and the original source
+position. Inside the namespace, `*file*` stays the resource name
+`namespace/file.clj`.
+
+With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0)
+as `:local/root`, the runner accepts the library's multiline namespace
+docstring and core exclusions. It then rejects the first multi-arity
+definition, `find-first`, at `medley/core.cljc:10:3`, with no stdout.
+Clojure/JVM `1.13.0-alpha11` loads the same archive and prints `2` from
+`(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.
+This verifies the declaration boundary, not execution of Medley.
+
+## Application entry point
+
+The same loader can start a namespace and call its `-main`:
+
+```sh
+parenox run --backend parenox --project tests/fixtures/native-project \
+  --alias dev --main demo.entry-point -- "two words" --flag
+```
+
+The [entry point](../../tests/fixtures/native-project/dev/demo/entry_point.cljc)
+lives under an alias path. Its dependency calls reach two local libraries
+through the same manifest as the script example. It receives arguments as
+positional UTF-8 strings. During loading and the call,
+`*command-line-args*` also contains the argument list, or `nil` for no
+arguments. A variadic `-main` can receive all arguments with `[& args]`:
+alias-provided arguments come before those from the command line.
+In a loaded namespace, `*file*` is its resource name; during
+the entry call it is `"NO_SOURCE_PATH"`. The return value does not set the
+exit code. Loading and calling share one deadline.
+
+The pinned JVM tests compare the same stdout and exit status, including
+wrong arity. Runtime errors in the native version use the loaded source
+file and position. `:gen-class`, Java interop and general macro expansion
+remain unsupported.
+
+At the source-JAR checkpoint, the pinned Clojure LSP checkout
+(`1e93ac5`) and its `:dev` alias failed at `cli/deps.edn:2:27`:
+`borkdude/dynaload` was a Maven coordinate. Cached direct artifacts
+now have a [limited path](native-archives.md#maven-coordinates),
+but this does not make the application runnable. Running
+`--main clojure-lsp.main -- --help` with only `--src-path cli/src` gets to
+the source. It now accepts `:refer-clojure :exclude [run!]` and the bare
+`borkdude.dynaload` libspec. Declaration validation stops at `:gen-class`
+in `cli/src/clojure_lsp/main.clj:14:4`, before loading dependencies.
+Bypassing the manifest isolates a source-level gap; it does not make the
+application runnable.

@@ -1,0 +1,2 @@
+{:paths ["src"]
+ :deps {demo/shared {:local/root "../shared"}}}

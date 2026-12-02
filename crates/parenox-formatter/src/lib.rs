@@ -7,6 +7,11 @@ use std::path::Path;
 use parenox_frontend::reader::{self, ReadError};
 use parenox_frontend::syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 
+mod on_enter;
+mod snapshot;
+pub use on_enter::indent_after_enter;
+pub use snapshot::FormatSnapshot;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndentRule {
     Block,
@@ -58,7 +63,7 @@ pub fn format(
     language: Language,
     options: &FormatOptions,
 ) -> Result<String, ReadError> {
-    format_layout(source, language, options, None)
+    FormatSnapshot::new(source, language).format(options)
 }
 
 /// Format only the physical lines in a byte range. The range must start and
@@ -71,14 +76,7 @@ pub fn format_lines(
     options: &FormatOptions,
     range: Range<usize>,
 ) -> Result<String, ReadError> {
-    if source.get(range.clone()).is_none()
-        || range.is_empty()
-        || !is_line_boundary(source, range.start)
-        || !is_line_boundary(source, range.end)
-    {
-        return Ok(source.to_owned());
-    }
-    format_layout(source, language, options, Some(range))
+    FormatSnapshot::new(source, language).format_lines(options, range)
 }
 
 fn is_line_boundary(source: &str, at: usize) -> bool {
@@ -92,22 +90,18 @@ fn is_line_boundary(source: &str, at: usize) -> bool {
 }
 
 fn format_layout(
-    source: &str,
-    language: Language,
+    source: &FormatSnapshot<'_>,
     options: &FormatOptions,
     selection: Option<Range<usize>>,
 ) -> Result<String, ReadError> {
-    let mut parsed = match language {
-        Language::Clojure => reader::parse(source),
-        Language::Edn => reader::parse_edn(source),
-    };
-    let syntax = parsed.syntax();
-    if !parsed.errors.is_empty()
+    let syntax = source.syntax();
+    let errors = &source.parsed().errors;
+    if let Some(error) = errors.first()
         && !selection
             .as_ref()
-            .is_some_and(|range| selection_survived_recovery(&syntax, &parsed.errors, range))
+            .is_some_and(|range| selection_survived_recovery(&syntax, errors, range))
     {
-        return Err(parsed.errors.remove(0));
+        return Err(error.clone());
     }
     let mut layout = Layout {
         source,
@@ -117,7 +111,7 @@ fn format_layout(
         column: 0,
         selection,
     };
-    layout.node(&syntax, language == Language::Edn);
+    layout.node(&syntax, source.language == Language::Edn);
     if layout.selection.is_none()
         && options.insert_final_newline
         && !layout.out.is_empty()
@@ -172,20 +166,17 @@ fn is_isolated_reader_error(form: &SyntaxElement) -> bool {
     let Some(first) = node.first_child_or_token() else {
         return false;
     };
-    let expected_close = match first.kind() {
-        OpenParen | OpenAnonymousFunction => CloseParen,
-        OpenBracket => CloseBracket,
-        OpenBrace | OpenSet => CloseBrace,
-        ErrorToken => {
-            // A stray closer at the root cannot be a prefix for the next form.
-            return first
-                .as_token()
-                .is_some_and(|token| matches!(token.text(), ")" | "]" | "}"))
-                && first.text_range() == node.text_range();
-        }
-        // A malformed prefix, literal, or unclassified error may own part of
-        // the recovered tail. Only resume after a proved outer delimiter.
-        _ => return false,
+    if first.kind() == ErrorToken {
+        // A stray closer at the root cannot be a prefix for the next form.
+        return first
+            .as_token()
+            .is_some_and(|token| matches!(token.text(), ")" | "]" | "}"))
+            && first.text_range() == node.text_range();
+    }
+    // A malformed prefix, literal, or unclassified error may own part of
+    // the recovered tail. Only resume after a proved outer delimiter.
+    let Some(expected_close) = matching_close(first.kind()) else {
+        return false;
     };
     node.last_child_or_token()
         .is_some_and(|last| last.kind() == expected_close)
@@ -266,58 +257,24 @@ impl<'a> Layout<'a> {
     fn sequence(&mut self, node: &SyntaxNode, call: bool, data: bool) {
         use SyntaxKind::*;
 
-        let opening_column = self.column;
-        let block_indent = opening_column + usize::from(self.options.indent_width.max(1));
-        let mut indent = 0;
+        let mut indent = SequenceIndent::new(self.options, self.column, call && !data);
         let mut previous = None;
         let mut whitespace = None;
-        let mut forms = 0;
-        let mut align = None;
-        let mut body_after = None;
         for element in node.children_with_tokens() {
             let kind = element.kind();
             if kind == Whitespace {
                 whitespace = Some(self.text(&element));
                 continue;
             }
-            let closing = matches!(kind, CloseParen | CloseBrace | CloseBracket);
             self.gap_at(
                 whitespace.take().unwrap_or_default(),
                 previous,
                 Some(kind),
-                if closing { opening_column } else { indent },
+                indent.before(kind),
                 usize::from(element.text_range().start()),
             );
-            if matches!(
-                kind,
-                OpenParen | OpenAnonymousFunction | OpenBrace | OpenBracket | OpenSet
-            ) {
-                self.element(element, data);
-                indent = self.column;
-            } else {
-                if !matches!(kind, Comment | Comma | Discard) && !closing {
-                    if call && !data && forms == 0 && kind == Symbol {
-                        indent = block_indent;
-                        match self.rule(self.text(&element)) {
-                            IndentRule::Block | IndentRule::BodyAfter(0) => {}
-                            IndentRule::Align => align = Some(self.line),
-                            IndentRule::BodyAfter(count) => {
-                                align = Some(self.line);
-                                body_after = Some(count);
-                            }
-                        }
-                    } else if forms == 1 && align == Some(self.line) {
-                        indent = self.column;
-                    }
-                    // `forms` counts the head, so its current value is the
-                    // one-based position of this argument, before incrementing.
-                    if body_after == Some(forms) {
-                        indent = block_indent;
-                    }
-                    forms += 1;
-                }
-                self.element(element, data);
-            }
+            indent.observe(kind, self.text(&element), || (self.line, self.column));
+            self.element(element, data);
             previous = Some(kind);
         }
         self.gap_at(
@@ -359,15 +316,6 @@ impl<'a> Layout<'a> {
         let middle = &whitespace[selected_start..selected_end];
         let suffix = &whitespace[selected_end..];
         self.push(prefix);
-        // Preserve the separator when a lone CR outside the selection is
-        // followed by a separate LF inside it.
-        if prefix.ends_with('\r')
-            && middle
-                .trim_start_matches(|ch: char| !matches!(ch, '\r' | '\n') && ch.is_whitespace())
-                .starts_with('\n')
-        {
-            self.spaces(1);
-        }
         if prefix.ends_with(['\r', '\n']) && !middle.contains(['\r', '\n']) {
             if next.is_some() {
                 self.spaces(indent);
@@ -393,9 +341,11 @@ impl<'a> Layout<'a> {
                 .enumerate()
                 .filter(|&(_, byte)| matches!(byte, b'\r' | b'\n'))
             {
-                // A lone CR and a lone LF separated by horizontal whitespace
-                // are two line breaks. Don't merge them into a single CRLF.
-                if byte == b'\n' && previous_cr.is_some_and(|cr| cr + 1 != offset) {
+                // A CR can come from an adjacent character literal, a
+                // preserved range prefix, or this gap itself. Preserve a
+                // separating space if dropping it would merge two breaks.
+                let originally_adjacent = previous_cr.map_or(offset == 0, |cr| cr + 1 == offset);
+                if byte == b'\n' && !originally_adjacent && self.out.ends_with('\r') {
                     self.out.push(' ');
                 }
                 self.out.push(char::from(byte));
@@ -437,18 +387,110 @@ impl<'a> Layout<'a> {
         } else {
             text
         };
-        let tab_width = usize::from(self.options.indent_width.max(1));
-        for ch in tail.chars() {
-            self.column += if ch == '\t' {
-                tab_width - self.column % tab_width
-            } else {
-                1
-            };
+        self.column = self.options.column(self.column, tail);
+    }
+}
+
+fn matching_close(kind: SyntaxKind) -> Option<SyntaxKind> {
+    use SyntaxKind::*;
+    Some(match kind {
+        OpenParen | OpenAnonymousFunction => CloseParen,
+        OpenBracket => CloseBracket,
+        OpenBrace | OpenSet => CloseBrace,
+        _ => return None,
+    })
+}
+
+struct SequenceIndent<'a> {
+    options: &'a FormatOptions,
+    opening_column: usize,
+    call: bool,
+    current: usize,
+    forms: usize,
+    align: Option<usize>,
+    body_after: Option<usize>,
+}
+
+impl<'a> SequenceIndent<'a> {
+    fn new(options: &'a FormatOptions, opening_column: usize, call: bool) -> Self {
+        Self {
+            options,
+            opening_column,
+            call,
+            current: 0,
+            forms: 0,
+            align: None,
+            body_after: None,
         }
     }
 
+    fn before(&self, kind: SyntaxKind) -> usize {
+        if matches!(
+            kind,
+            SyntaxKind::CloseParen | SyntaxKind::CloseBrace | SyntaxKind::CloseBracket
+        ) {
+            self.opening_column
+        } else {
+            self.current
+        }
+    }
+
+    fn observe(&mut self, kind: SyntaxKind, text: &str, position: impl FnOnce() -> (usize, usize)) {
+        use SyntaxKind::*;
+
+        if matching_close(kind).is_some() {
+            let (_, column) = position();
+            self.current = self.options.column(column, text);
+        } else if !matches!(
+            kind,
+            Comment | Comma | Discard | CloseParen | CloseBrace | CloseBracket
+        ) {
+            if self.call && self.forms == 0 && kind == Symbol {
+                self.current = self.opening_column + self.options.width();
+                match self.options.rule(text) {
+                    IndentRule::Block | IndentRule::BodyAfter(0) => {}
+                    IndentRule::Align => self.align = Some(position().0),
+                    IndentRule::BodyAfter(count) => {
+                        self.align = Some(position().0);
+                        self.body_after = Some(count);
+                    }
+                }
+            } else if self.forms == 1
+                && let Some(anchor) = self.align
+            {
+                let (line, column) = position();
+                if anchor == line {
+                    self.current = column;
+                }
+            }
+            // `forms` counts the head, so its current value is the
+            // one-based position of this argument, before incrementing.
+            if self.body_after == Some(self.forms) {
+                self.current = self.opening_column + self.options.width();
+            }
+            self.forms += 1;
+        }
+    }
+}
+
+impl FormatOptions {
+    fn width(&self) -> usize {
+        usize::from(self.indent_width.max(1))
+    }
+
+    fn column(&self, start: usize, text: &str) -> usize {
+        text.chars().fold(start, |column, ch| {
+            column
+                + if ch == '\t' {
+                    self.width() - column % self.width()
+                } else {
+                    1
+                }
+        })
+    }
+
     fn rule(&self, raw: &str) -> IndentRule {
-        if let Some(&rule) = self.options.indent_rules.get(raw) {
+        if let Some(&rule) = self.indent_rules.get(raw) {
             return rule;
         }
         let core = raw.strip_prefix("clojure.core/").unwrap_or(raw);

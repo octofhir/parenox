@@ -1,6 +1,6 @@
-//! Inference for bounded literal folds in def initializers.
+//! Bounded literal folds and effect proofs in def initializers.
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::super::calls::{
     concatenate_literal_strings, fold_fixed_integers, identifier_name,
@@ -24,6 +24,7 @@ pub(in crate::checker::model) struct LiteralInitializerScope<'a> {
     blocked: bool,
     shadows: BTreeMap<&'a str, Option<usize>>,
     pub(in crate::checker::model) macro_inputs: BTreeMap<String, bool>,
+    pub(in crate::checker::model) pattern_map_core_writes: Option<bool>,
     pub(in crate::checker::model) class_inputs: BTreeMap<String, bool>,
     pub(in crate::checker::model) set_namespace_in_project: Option<bool>,
     pub(in crate::checker::model) core_root_inputs: BTreeMap<&'static str, bool>,
@@ -59,16 +60,8 @@ impl<'a> LiteralInitializerScope<'a> {
         model: &Model,
     ) -> Option<CapturedInitializer> {
         let initializer = self.foldable(declarations, forms, globals, index, value, model)?;
-        let limit = *self
-            .stable_limit
-            .get_or_insert_with(|| declarations.initializer_scope_end(forms));
-        if self.blocked || value.span.start.offset >= limit {
-            return None;
-        }
-        if !self.stable_through(declarations, forms, globals, index + 1, model) {
-            self.blocked = true;
-            return None;
-        }
+        self.stable_initializer(declarations, forms, globals, index, value, model)
+            .then_some(())?;
         let kind = match initializer {
             Foldable::Str(text) => Kind::String(text),
             Foldable::Collection(form) => return Some(CapturedInitializer::from_form(form)),
@@ -89,6 +82,136 @@ impl<'a> LiteralInitializerScope<'a> {
             kind,
             span: value.span,
         }))
+    }
+
+    // The URI character-class table uses stock let/str/re-pattern with
+    // only strings and lexical locals. Prove the absence of new Vars,
+    // without evaluating a regex or inferring the contents of the map.
+    pub(in crate::checker::model) fn proves_inert_pattern_map(
+        &mut self,
+        declarations: &'a Declarations,
+        forms: &'a [Form],
+        globals: &Globals,
+        index: usize,
+        value: &'a Form,
+        model: &mut Model,
+    ) -> bool {
+        if !declarations.all_refers.is_empty()
+            || value.span.end.offset - value.span.start.offset > initializers::MAX_SUBSTITUTED_BYTES
+        {
+            return false;
+        }
+        let proven = (|| {
+            let Kind::List(items) = &value.kind else {
+                return None;
+            };
+            let [operator, bindings, result] = items.as_slice() else {
+                return None;
+            };
+            let (Kind::Vector(bindings), Kind::Map(entries)) = (&bindings.kind, &result.kind)
+            else {
+                return None;
+            };
+            let (bindings, []) = bindings.as_chunks::<2>() else {
+                return None;
+            };
+            let (entries, []) = entries.as_chunks::<2>() else {
+                return None;
+            };
+            if bindings.is_empty() || entries.is_empty() {
+                return None;
+            }
+            self.initializer_operator(declarations, forms, globals, operator, "let")?;
+            let mut locals = BTreeSet::new();
+            for [pattern, init] in bindings {
+                let Kind::Symbol(name) = &pattern.kind else {
+                    return None;
+                };
+                if name == "&" || name.contains(['/', '.']) {
+                    return None;
+                }
+                self.pattern_string(declarations, forms, globals, &locals, init)?;
+                locals.insert(name.as_str());
+            }
+            for [key, value] in entries {
+                if !matches!(&key.kind, Kind::Keyword(name) if !name.starts_with("::")) {
+                    return None;
+                }
+                let Kind::List(call) = &value.kind else {
+                    return None;
+                };
+                let [operator, text] = call.as_slice() else {
+                    return None;
+                };
+                if locals.contains(operator.symbol()?) {
+                    return None;
+                }
+                self.initializer_operator(declarations, forms, globals, operator, "re-pattern")?;
+                self.pattern_string(declarations, forms, globals, &locals, text)?;
+            }
+            Some(())
+        })()
+        .is_some();
+        if !proven {
+            return false;
+        }
+        // Even a write to a helper used by a core operation (e.g. let uses
+        // destructure) prevents this effect proof.
+        let writes = globals.has_core_root_writes();
+        self.pattern_map_core_writes = Some(writes);
+        !writes
+            && !model.check_project_core(globals)
+            && self.stable_initializer(declarations, forms, globals, index, value, model)
+    }
+
+    fn pattern_string(
+        &mut self,
+        declarations: &'a Declarations,
+        forms: &'a [Form],
+        globals: &Globals,
+        locals: &BTreeSet<&str>,
+        value: &'a Form,
+    ) -> Option<()> {
+        let leaf = |value: &Form| match &value.kind {
+            Kind::String(_) | Kind::Utf16String(_) => true,
+            Kind::Symbol(name) => locals.contains(name.as_str()),
+            _ => false,
+        };
+        if leaf(value) {
+            return Some(());
+        }
+        let Kind::List(items) = &value.kind else {
+            return None;
+        };
+        let [operator, args @ ..] = items.as_slice() else {
+            return None;
+        };
+        if locals.contains(operator.symbol()?) || !args.iter().all(leaf) {
+            return None;
+        }
+        self.initializer_operator(declarations, forms, globals, operator, "str")
+    }
+
+    fn stable_initializer(
+        &mut self,
+        declarations: &'a Declarations,
+        forms: &'a [Form],
+        globals: &Globals,
+        index: usize,
+        value: &'a Form,
+        model: &Model,
+    ) -> bool {
+        let limit = *self
+            .stable_limit
+            .get_or_insert_with(|| declarations.initializer_scope_end(forms));
+        if self.blocked || value.span.start.offset >= limit {
+            return false;
+        }
+        if !self.stable_through(declarations, forms, globals, index + 1, model) {
+            self.blocked = true;
+            return false;
+        }
+        true
     }
 
     fn foldable(

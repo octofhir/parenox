@@ -165,6 +165,117 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn explicit_native_source_paths_do_not_select_a_different_runtime() {
+    let fixture = Fixture::new("source path backend");
+    let output = fixture.eval(&["--backend", "parenox", "--src-path", "src", "--expr", "42"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["run_error"]["phase"], "selection");
+    assert!(
+        report["run_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--src-path with --backend parenox requires run"),
+        "{report}"
+    );
+
+    let output = fixture
+        .app()
+        .args(["--src-path", "src", "script.clj"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--src-path requires"));
+}
+
+#[test]
+fn parenox_run_alias_requires_the_project_manifest_mode() {
+    let fixture = Fixture::new("source path alias");
+    let output = fixture
+        .app()
+        .args([
+            "--backend",
+            "parenox",
+            "--alias",
+            "test",
+            "--src-path",
+            "src",
+            "script.clj",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--alias and --src-path cannot be combined"),
+        "{output:?}"
+    );
+
+    fs::remove_file(fixture.0.join("deps.edn")).unwrap();
+    let output = fixture
+        .app()
+        .args(["--backend", "parenox", "--alias", "test", "script.clj"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--alias requires a project deps.edn")
+    );
+}
+
+#[test]
+fn parenox_run_loads_clojure_source_from_a_local_jar_selected_by_alias() {
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let fixture = Fixture::new("alias source jar");
+    let mut archive = ZipWriter::new(fs::File::create(fixture.0.join("calc.jar")).unwrap());
+    archive
+        .start_file("demo/calc.cljc", SimpleFileOptions::default())
+        .unwrap();
+    archive
+        .write_all(b"(ns demo.calc)\n(defn answer [] #?(:clj 42 :cljs 0))\n")
+        .unwrap();
+    archive.finish().unwrap();
+    fs::write(
+        fixture.0.join("deps.edn"),
+        r#"{:paths ["src"]
+             :aliases {:dev {:extra-deps {test/calc {:local/root "calc.jar"}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("src/demo/archive_app.clj"),
+        "(ns demo.archive-app (:require [demo.calc :as calc]))\n(defn -main [] (prn (calc/answer)))",
+    )
+    .unwrap();
+
+    let missing = fixture
+        .app()
+        .args(["--backend", "parenox", "--main", "demo.archive-app"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty(), "{missing:?}");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Cannot find namespace demo.calc"));
+    let output = fixture
+        .app()
+        .args([
+            "--backend",
+            "parenox",
+            "--alias",
+            "dev",
+            "--main",
+            "demo.archive-app",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"42\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
 fn eval_reports_a_missing_clojure_executable() {
     let fixture = Fixture::new("eval missing executable");
     let executable = fixture.0.join("missing-clojure");
@@ -855,7 +966,7 @@ fn project_jvm_pass_failure_and_load_error() {
     assert_eq!(checked.status.code(), Some(0), "{checked:?}");
     let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
     assert_eq!(report["ok"], true);
-    assert_eq!(report["complete"], false);
+    assert_eq!(report["complete"], true, "{report}");
 
     let formatted = run_ci(&["fmt", "--check", "--alias", "test"]);
     assert!(formatted.status.success(), "{formatted:?}");

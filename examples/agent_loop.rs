@@ -10,6 +10,9 @@ use std::time::Instant;
 use clap::{Parser, ValueEnum};
 use serde_json::{Value, json};
 
+#[path = "support/java_arrays.rs"]
+mod java_arrays;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Agent {
@@ -562,7 +565,7 @@ fn java_project(
             | JavaWorkload::DescriptorBranches
             | JavaWorkload::DescriptorArrays
     ) {
-        512
+        java_arrays::FILE_COUNT
     } else {
         128
     };
@@ -580,21 +583,7 @@ fn java_project(
             }
             source.push_str(")\n");
             match workload {
-              JavaWorkload::DescriptorArrays => {
-                if index == 0 {
-                    source.push_str("(defn edit-call {:t/sig '[:-> int?]} [] (Math/abs (aget (int-array [-5]) 0)))\n");
-                }
-                for function in (index..functions).step_by(file_count) {
-                    let (domain, body) = match function % 5 {
-                        0 => ("int?", "(Math/abs (aget (int-array [-5]) 0))"),
-                        1 => ("int?", "(Math/abs (alength (int-array [5])))"),
-                        2 => ("t/any", "(String/valueOf (aget (char-array [\\a]) 0))"),
-                        3 => ("t/any", "(String/valueOf (aget (object-array [\"a\"]) 0))"),
-                        _ => ("int?", "(let [values (long-array [-20])] (Math/abs (aget values 0)))"),
-                    };
-                    writeln!(source, "(defn call-{function} {{:t/sig '[:-> {domain}]}} [] {body})")?;
-                }
-              }
+              JavaWorkload::DescriptorArrays => java_arrays::write_functions(&mut source, index, functions, true),
               JavaWorkload::DescriptorBranches => {
                 if index == 0 {
                     source.push_str("(defn edit-call {:t/sig '[boolean? :-> int?]} [flag] (Math/abs (if flag Integer/MAX_VALUE (Integer/parseInt \"17\"))))\n");

@@ -1,14 +1,18 @@
-//! Compare complete native script launches with a supplied Babashka binary.
+//! Compare native script startup and execution with a supplied Babashka binary.
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process::{self, Command, Stdio};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const READY: &[u8] = b":ready\n";
 
 #[derive(Parser)]
 struct Options {
@@ -22,6 +26,9 @@ struct Options {
     bindings: usize,
     #[arg(long, default_value_t = 10_000)]
     loop_iterations: i64,
+    /// Also exercise Parenox's cooperative deadline. A timeout invalidates the run.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    parenox_timeout_ms: Option<u64>,
 }
 
 struct Workspace(PathBuf);
@@ -48,7 +55,8 @@ fn launch(
     root: &Path,
     script: &str,
     expected: &[u8],
-) -> Result<u64> {
+    timeout_ms: Option<u64>,
+) -> Result<Launch> {
     let mut command = Command::new(executable);
     command
         .current_dir(root)
@@ -57,23 +65,64 @@ fn launch(
         .env_remove("JAVA_HOME");
     if parenox {
         command.args(["run", "--backend", "parenox"]);
+        if let Some(timeout) = timeout_ms {
+            command.arg("--timeout-ms").arg(timeout.to_string());
+        }
     }
     command.arg(script);
     if parenox {
         command.arg("--");
     }
-    command.args(["two words", "-n"]);
+    command
+        .args(["two words", "-n"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let start = Instant::now();
-    let output = command.output()?;
-    let elapsed = start.elapsed().as_micros() as u64;
-    if !output.status.success() || output.stdout != expected || !output.stderr.is_empty() {
+    let mut child = command.spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = child.stderr.take().unwrap();
+    let (ready, result, status, output, errors) = thread::scope(|scope| {
+        let stderr = scope.spawn(move || {
+            let mut errors = Vec::new();
+            stderr.read_to_end(&mut errors)?;
+            Ok::<_, std::io::Error>(errors)
+        });
+        let mut output = Vec::new();
+        stdout.read_until(b'\n', &mut output)?;
+        let ready = Instant::now();
+        stdout.read_until(b'\n', &mut output)?;
+        let result = Instant::now();
+        stdout.read_to_end(&mut output)?;
+        let status = child.wait()?;
+        Ok::<_, std::io::Error>((ready, result, status, output, stderr.join().unwrap()?))
+    })?;
+    let total = start.elapsed();
+    if !status.success() || output.strip_prefix(READY) != Some(expected) || !errors.is_empty() {
         return Err(format!(
-            "{} {script}: expected successful output {expected:?}; got {output:?}",
+            "{} {script}: expected :ready and {expected:?}; got {status}, stdout {output:?}, stderr {errors:?}",
             executable.display()
         )
         .into());
     }
-    Ok(elapsed)
+    Ok(Launch {
+        startup: (ready - start).as_micros() as u64,
+        work: (result - ready).as_micros() as u64,
+        total: total.as_micros() as u64,
+    })
+}
+
+struct Launch {
+    startup: u64,
+    work: u64,
+    total: u64,
+}
+
+fn phases(samples: &[Launch]) -> Value {
+    json!({
+        "startup_to_ready": timings(samples.iter().map(|sample| sample.startup).collect()),
+        "ready_to_result": timings(samples.iter().map(|sample| sample.work).collect()),
+        "total": timings(samples.iter().map(|sample| sample.total).collect()),
+    })
 }
 
 fn timings(mut samples: Vec<u64>) -> Value {
@@ -96,7 +145,9 @@ fn main() -> Result<()> {
         return Err("Iterations, loop iterations and bindings must be positive".into());
     }
     let loop_iterations = i128::from(options.loop_iterations);
-    let loop_total = i64::try_from(loop_iterations * (loop_iterations - 1) / 2)?;
+    let total = loop_iterations * (loop_iterations - 1) / 2;
+    let loop_total = i64::try_from(total)?;
+    let closure_total = i64::try_from(total + 3 * loop_iterations)?;
     let parenox = options.binary.canonicalize()?;
     let babashka = options.babashka.canonicalize()?;
     let version = Command::new(&babashka).arg("--version").output()?;
@@ -107,9 +158,12 @@ fn main() -> Result<()> {
     let root = &workspace.0;
     fs::write(
         root.join("hello.clj"),
-        include_str!("../benchmarks/own-run/hello.clj"),
+        concat!(
+            "(prn :ready)\n",
+            include_str!("../benchmarks/own-run/hello.clj")
+        ),
     )?;
-    let mut bindings = String::from("(let [total 0\n");
+    let mut bindings = String::from("(prn :ready)\n(let [total 0\n");
     for _ in 0..options.bindings {
         writeln!(bindings, "      total (inc total)")?;
     }
@@ -118,46 +172,81 @@ fn main() -> Result<()> {
     fs::write(
         root.join("loop.clj"),
         format!(
-            "(prn (loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total)))\n"
+            "(prn :ready)\n(prn (loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total)))\n"
+        ),
+    )?;
+    fs::write(
+        root.join("closures.clj"),
+        format!(
+            "(prn :ready)\n\
+             (let [make (fn [n] (fn [x] (+ n x)))\n\
+                   add (make 3)\n\
+                   sum (fn [i total]\n\
+                         (if (< i {loop_iterations}) (recur (inc i) (+ total (add i))) total))]\n\
+               (prn (sum 0 0)))\n"
         ),
     )?;
     let checksum = format!("[{} \"two words\"]\n", options.bindings);
     let loop_checksum = format!("{loop_total}\n");
+    let closure_checksum = format!("{closure_total}\n");
     let mut results = Vec::new();
     for (script, expected) in [
         ("hello.clj", b"[42 \"two words\" 2]\n".as_slice()),
         ("bindings.clj", checksum.as_bytes()),
         ("loop.clj", loop_checksum.as_bytes()),
+        ("closures.clj", closure_checksum.as_bytes()),
     ] {
-        launch(&parenox, true, root, script, expected)?;
-        launch(&babashka, false, root, script, expected)?;
+        launch(
+            &parenox,
+            true,
+            root,
+            script,
+            expected,
+            options.parenox_timeout_ms,
+        )?;
+        launch(&babashka, false, root, script, expected, None)?;
         let mut own = Vec::with_capacity(options.iterations);
         let mut bb = Vec::with_capacity(options.iterations);
         for round in 0..options.iterations {
             let runs = [(&parenox, true, &mut own), (&babashka, false, &mut bb)];
             if round.is_multiple_of(2) {
                 for (binary, builtin, samples) in runs {
-                    samples.push(launch(binary, builtin, root, script, expected)?);
+                    samples.push(launch(
+                        binary,
+                        builtin,
+                        root,
+                        script,
+                        expected,
+                        options.parenox_timeout_ms,
+                    )?);
                 }
             } else {
                 for (binary, builtin, samples) in runs.into_iter().rev() {
-                    samples.push(launch(binary, builtin, root, script, expected)?);
+                    samples.push(launch(
+                        binary,
+                        builtin,
+                        root,
+                        script,
+                        expected,
+                        options.parenox_timeout_ms,
+                    )?);
                 }
             }
         }
-        results.push(json!({"script": script, "parenox": timings(own), "babashka": timings(bb)}));
+        results.push(json!({"script": script, "parenox": phases(&own), "babashka": phases(&bb)}));
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
+    let mut report = json!({
             "babashka_version": String::from_utf8_lossy(&version.stdout).trim(),
             "platform": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
             "iterations": options.iterations,
             "bindings": options.bindings,
             "loop_iterations": options.loop_iterations,
-            "scope": "Fresh processes with warm filesystem caches; includes startup, reading, evaluation, output and exit. Each sample checks byte-identical stdout, empty stderr and exit 0.",
+            "scope": "Fresh processes with warm filesystem caches. Startup ends when the parent reads :ready; work ends when it reads the result line. Phases include any reading/compilation and pipe overhead within their boundaries. Each sample checks byte-identical stdout, empty stderr and exit 0.",
             "results": results,
-        }))?
-    );
+    });
+    if let Some(timeout) = options.parenox_timeout_ms {
+        report["parenox_timeout_ms"] = json!(timeout);
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

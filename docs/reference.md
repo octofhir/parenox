@@ -10,8 +10,9 @@ Build with `cargo build --locked --release`. If `parenox` is not on `PATH`,
 use `./target/release/parenox` from the checkout. Use `parenox --help` or
 `parenox COMMAND --help` for all flags.
 
-`check` prints pretty diagnostics to stderr; `--format plain` and
-`--format json` print to stdout. `--json` is short for `--format json`.
+`check` prints pretty diagnostics to stderr; `--format plain`,
+`--format json` and `--format sarif` print to stdout. `--json` is short
+for `--format json`.
 Pretty output displays repeated findings at one source span together with
 their distinct call contexts. JSON carries individual occurrences and IDs.
 Use `--color always|never` to override automatic color. Suggested edits
@@ -28,6 +29,21 @@ not that the program is correct at runtime. `--allow-incomplete` changes
 the exit status, not what the checker analyzes. It accepts coverage warnings
 but not findings reported as errors. JSON uses a direct report for a single
 file without externs; a project report groups per-file results under `files`.
+SARIF stores the same severity and source ranges as JSON. It reports
+coverage as `runs[0].properties.parenoxComplete`; the exit status is
+the same as in other formats.
+
+To check an editor buffer or a pipe without opening a file:
+
+```sh
+parenox check --stdin-filename src/app.cljc --format json - < edited.cljc
+```
+
+The name labels findings and selects `.clj` or `.cljc`; it need not exist.
+Stdin must be UTF-8 and is limited to 4 MiB. An explicit `--config`
+can supply externs, dependency sources or suppressions, but its own
+source paths are not checked in this mode. The buffer label cannot
+also name a configured disk input.
 
 Each diagnostic has a stable rule `code` and an opaque occurrence `id`. IDs
 can change when the source span or path changes. The optional `contract`
@@ -132,20 +148,41 @@ passing positional paths.
 Without configured source roots, Parenox falls back to `deps.edn`. Use
 `--deps FILE` to select a different manifest or repeat `--alias NAME` to
 include alias paths. Either option selects manifest paths instead of
-`:paths`. As an alternative, use `--classpath classpath.txt`, produced by
-`clojure -Spath -M:test > classpath.txt`. This uses only directories, not
-JARs, and cannot be combined with positional paths, `--deps`, or `--alias`.
+`:paths`. For `check` and disk-backed `serve`, when paths come from
+`deps.edn`, project source directories supply Java class metadata first,
+in manifest order. They are followed by direct declared JARs already on
+disk: local JARs and exact cached Maven coordinates from the manifest and
+selected aliases. Parenox does not download them or check their Clojure
+source files.
+Selected `:classpath-overrides` can replace metadata for direct libraries
+with a local JAR or a directory of classes. For an override of a
+transitive library, provide a resolved `--classpath` instead.
+An explicit `refresh_project` also reloads class metadata from the
+manifest-selected source and override directories after a rebuild.
+
+As an alternative, use `--classpath classpath.txt`, produced by
+`clojure -Spath -M:test > classpath.txt`. Its directories supply source
+files and its entries can supply Java class metadata. It cannot be
+combined with positional paths, `--deps`, or `--alias`.
 
 `:dependency-sources` adds explicit files or directories for analysis by
 `check`, `lsp`, and disk-backed `serve` sessions, including their named specs.
-Bulk formatting excludes dependency-only paths. Parenox does not fetch
-dependencies or load Maven artifacts. Supply a source checkout or use externs.
+Bulk formatting excludes dependency-only paths. For Clojure analysis of
+a dependency, supply a source checkout or use externs.
 
 ### Formatting
 
 `fmt` supports `.clj`, `.cljc`, `.cljs`, and `.edn`. The CLI and language
 server both use `:format` from `parenox.edn`. The formatter reads the default
 configuration even with explicit source paths.
+
+Use `parenox fmt --stdin-filename src/app.cljc -` to print a formatted
+stdin buffer. The name selects the dialect; it is not opened or written.
+Input must be UTF-8 and is limited to 4 MiB. `--check` reports whether
+formatting would change the buffer; `--write` is not available for stdin.
+When the label is the default `parenox.edn`, formatting uses the default
+rules instead of reading the saved copy. An explicit `--config` must
+name a different file.
 
 ```edn
 {:format {:indent-width 2
@@ -182,6 +219,17 @@ an unrelated reader error, or after a malformed form with a known end.
 It leaves the malformed text alone. Whole-file formatting still rejects
 reader errors.
 
+When the editor requests formatting on Enter, Parenox uses the same
+indentation rules to adjust only the current line's leading spaces and tabs.
+It can indent an unfinished collection with missing closing delimiters at
+the end of the buffer. It leaves ambiguous input alone, including
+unterminated strings and the contents of reader discards.
+Formatting and selection requests share the syntax tree for an open
+buffer until the next accepted edit. After a check, they can reuse
+the tree built by the checker instead of parsing again. EDN, text with
+`#?` and buffers with multiple reader errors still use the formatter's
+own parse.
+
 When only spacing changes, the language server sends edits for the
 changed whitespace instead of replacing unchanged identifiers or literals.
 Adding a missing final newline is a separate edit at the end of the file.
@@ -189,14 +237,29 @@ Adding a missing final newline is a separate edit at the end of the file.
 ### Linting
 
 ```sh
-parenox lint src test --format json
+parenox lint --alias test --fail-level error --format json
 ```
 
-`lint` scans explicit files and directories for `.clj`, `.cljs` and `.cljc`.
-It reports empty `do` forms, identical literal branches of `if`, and reader
-errors. It doesn't discover configuration, expand macros, or run project code.
-For `.cljc` it checks the `:clj` branch. Plain text is the default; JSON
+`lint` scans `.clj`, `.cljs` and `.cljc` sources. With no paths,
+it uses the project's source roots from `parenox.edn` or `deps.edn`.
+Use `--alias NAME` to select `deps.edn` paths as in `check`.
+It does not scan configured dependency sources or read extern files.
+Explicit files, directories and stdin bypass project discovery.
+
+It reports empty `do` forms, identical literal branches of `if`, and
+reader errors. It doesn't expand macros or run project code.
+For `.cljc` it checks the `:clj` branch by default. Plain text is the default; JSON
 includes a rule code and source span for each finding.
+
+For CI systems that consume [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/os/sarif-v2.1.0-os.html),
+run from the checkout root so that file URIs are relative to it:
+
+```sh
+parenox lint --alias test --fail-level error --format sarif > lint.sarif
+```
+
+The report includes rule IDs, levels, messages and source ranges. A
+warning is still in the report when it does not fail the build.
 
 For editor buffers and pipes, use:
 
@@ -212,6 +275,15 @@ that file. Stdin must be UTF-8. Use a single `-` and no other source paths.
 and reports literal `nil`, `false`, and `true` conditions. Reader errors
 cannot be disabled.
 
+Set `:cljc-branches :both` in the same file to lint both platforms,
+or `:cljc-branches :cljs` to lint only the ClojureScript branch. This
+does not change how `.clj` and `.cljs` files are read.
+
+Use `:namespace-rules {example.core {:unused-alias :off}}` to
+override individual levels for one exact namespace. If the file
+does not have one unambiguous `ns` declaration, the global levels apply.
+This option cannot suppress reader errors.
+
 The opt-in `unused-binding` rule currently checks only simple bindings
 of JVM `let*` in known expression positions. It skips groups where
 a macro or reader form could hide a use; it does not check ordinary `let`.
@@ -223,8 +295,17 @@ in the same JVM `let*` binding vector, excluding names starting with `_`.
 `discarded-pure-do-value` marks a string, number, or keyword used as an
 intermediate expression in a JVM `do`. It is off by default and does not
 flag the returned value or code already unreachable after a direct throw.
+Enable `unused-alias` to find an explicit namespace alias not used as
+a prefix in the file. The rule considers both platforms of a portable
+file and does not suggest removing the dependency itself.
+`duplicate-refer` marks a repeated name in one explicit `:refer` vector;
+it does not combine names across library specifications or branches.
 
-Exit codes: 0 for no findings, 1 for any finding, and 2 for usage,
+By default (`--fail-level warning`), lint exits with 1 on a warning or an
+error. With `--fail-level error`, only errors make lint exit with 1.
+Warnings still appear in plain text, JSON and SARIF, for both files and
+stdin.
+Lint exits with 0 if no finding meets the threshold, or 2 for usage,
 configuration, or I/O errors. Use `parenox check` separately for type checking.
 See the [linter design](design/linter.md) for rule coverage and the proposal
 for explicitly enabled Clojure rules.
@@ -640,6 +721,8 @@ definitions and unproven compatibility report `PNX9011`.
 function signatures, verified guards, and literal vars, with named specs
 inlined. It requires a complete source check and verifies that the generated
 EDN preserves those contracts before printing it.
+If the checks need Java metadata from a resolved classpath, pass the same
+`--classpath classpath.txt` file you would use with `check`.
 Snapshots above the export size or nesting limits report `PNX9012`.
 
 ### Proposing named spec contracts
@@ -1520,6 +1603,11 @@ project, a buffer has no project context.
 - `.clj` and `.cljc`: diagnostics, completion, definition, hover, find usages,
   highlights, document outline, and workspace symbols. Closed files contribute
   declarations and usages. Opaque macro expansions are not indexed.
+- **Lint diagnostics** are opt-in. Start `parenox lsp --lint` for the
+  built-in defaults, or use `--lint-config FILE` for the same rules as
+  `parenox lint --config FILE`. They appear beside checker diagnostics
+  in open `.clj` and `.cljc` buffers; open `.cljs` buffers get lint only.
+  The server does not read lint configuration from the workspace automatically.
 - **Diagnostic locations** link to the `:t/sig` annotation, `s/fdef`
   registration or EDN key that supplied a contract or callback type when the
   client supports related information. Source links follow unsaved edits.
@@ -1614,6 +1702,11 @@ project, a buffer has no project context.
 - **Dependency completion** suggests public Clojure vars when typing an
   alias such as `str/` from `[clojure.string :as str]`. It reads source in
   cached JARs for direct `deps.edn` dependencies and selected aliases.
+  The editor uses the same direct `:classpath-overrides` and dependency
+  order as `check`. If an override cannot be resolved, the server logs the
+  problem and keeps project source navigation without using inferred JARs.
+  If the project did not declare Clojure, the editor can also use the
+  cached core JAR for the installed Clojure CLI.
   Aliases from a literal top-level `(require '[clojure.string :as str])`
   are available after the call, including inside an unfinished form.
   For a resolved dependency graph, run `clojure -Spath > classpath.txt`
@@ -1821,8 +1914,8 @@ direct child.
 
 ```sh
 parenox eval --backend parenox --format json \
-  --expr '(ns demo.calc) (def total 40)' \
-  --expr '(let [step 2] (println "calculating") (+ total step))'
+  --expr '(defn adder [step] (fn [total] (+ total step)))' \
+  --expr '((adder 2) 40)'
 ```
 
 The built-in Rust evaluator uses the same result, log and exit-code
@@ -1838,6 +1931,25 @@ The last expression can contain a tail-position `recur`.
 Small loops over integer locals with pure arithmetic are lowered once, so
 they don't resolve local names or core calls on every iteration. Other
 loops use the same general evaluator as the rest of the script.
+
+`fn`, `fn*` and top-level `defn` compile one parameter list with up to
+20 required parameters and an optional `& rest` to native bytecode.
+Parameters must be simple symbols. Rest is a sequence of the extra
+arguments, or nil if there are none. Closures capture lexical values,
+can be stored and passed to other functions, and read Vars from the
+namespace where they were defined. Named `fn` supports recursion; tail
+`recur` in a fixed-arity function reuses the call frame. Function bodies support `let`, conditionals,
+literal collections and the core operations below. `loop` remains
+available outside compiled function bodies. Multi-arity functions,
+variadic `recur`, destructuring, and `#()` are not supported by this backend.
+
+`->` and `->>` thread source forms without running them during expansion.
+The native runner supports a restricted `defmacro` with one fixed arity
+whose body builds a form using `list`, raw parameters and simple quoted
+data. It does not run arbitrary macro bodies or support syntax quote in
+these templates. The [Pliers JAR comparison](design/native-archives.md#published-package-parity)
+exercises this subset.
+
 The initial core functions are `+`, `-`, `*`, `inc`, `<` (signed integers),
 `=`, `not=`, `not`, `str`, `keyword`, `count`, `first`, `get`, `get-in`, `contains?`,
 `assoc`, `dissoc`, `println` and `prn`. `first` supports nil, lists and
@@ -1858,37 +1970,133 @@ Arithmetic reports signed 64-bit overflow. Maps accept up to eight scalar
 keys, including after updates. Earlier complete forms retain their effects
 if a later form cannot be read.
 
-The engine runs in the Parenox process and checks `--timeout-ms` between
-forms. Unsupported evaluated forms report the source argument and
-location. User-defined functions, library loading, Java interop, and the
-`test` command are outside this backend slice.
+The engine runs in the Parenox process and checks `--timeout-ms` during
+execution. Unsupported forms report the source argument and location.
+Use `run` for local library loading. General macro expansion, Java interop
+and the `test` command are outside this backend slice.
 `just own-eval-smoke` compares it with the project's pinned JVM.
 
 ### Parenox file execution
 
 ```sh
-parenox run --backend parenox script.clj -- "two words" -n
+parenox run --backend parenox --alias dev script.clj -- "two words" -n
+parenox run --backend parenox --alias dev --main app.core -- "two words" -n
+parenox run --backend parenox --alias app -- "two words" -n
+# Or select roots explicitly without reading deps.edn:
+parenox run --backend parenox --src-path src script.clj
 ```
 
-The same built-in evaluator runs a `.clj` or `.cljc` file without loading
-dependencies, invoking an external runtime, or falling back to the JVM.
+The same built-in evaluator runs a `.clj` or `.cljc` file or calls a
+namespace's `-main` without invoking an external runtime or falling back to
+the JVM. Parenox loads a main namespace through the same source roots
+as libraries and passes each argument as a string. The entry function
+can have one fixed or variadic parameter list; its return value is ignored.
 A relative path is resolved from `--project` (the current directory by
-default). Shebangs are allowed; `.cljc` selects `:clj` reader
-conditionals. `*file*` is the absolute script path and
-`*command-line-args*` is a list of strings, or nil with no arguments.
+default). Parenox checks that an explicit script path exists and has
+a supported extension before resolving dependencies. Shebangs are
+allowed; `.cljc` selects `:clj` reader
+conditionals. `*file*` is the absolute script path in a script, a
+resource-relative path during namespace load, and `"NO_SOURCE_PATH"`
+inside `-main`. `*command-line-args*` is a list of strings, or nil
+with no arguments.
+
+Use `-` as the script path to read one UTF-8 script from stdin:
+
+```sh
+printf '%s\n' '(prn [*file* *command-line-args*])' |
+  parenox run --backend parenox - -- "two words"
+```
+
+In the native backend, stdin is read through EOF, up to 4 MiB, and uses
+the same reader mode as a `.clj` file. `*file*` is nil; errors are
+labeled `<stdin>`. This does not start a REPL. `--timeout-ms`
+cannot interrupt a blocking read.
+
+For `--alias app` without a script or `--main`, define the entry point
+in `deps.edn`:
+
+```edn
+{:aliases {:app {:main-opts ["-m" "app.core" "from alias"]}}}
+```
+
+Arguments after the namespace come before arguments after `--` on
+the command line. The last selected alias that supplies `:main-opts`
+wins; other aliases can still supply paths and dependencies. Native
+`:main-opts` accepts only this `-m` form and cannot be combined with an
+explicit script or `--main`.
+
+With source roots selected, `(ns app (:require [local.math :as math]))`
+loads Clojure source. A plain namespace symbol or `[local.math]` loads it
+without an alias; use the full namespace in qualified calls.
+One string immediately after the namespace name is accepted as documentation.
+The native runner does not expose namespace metadata or accept attribute maps.
+`(:refer-clojure :exclude [get])` omits an unqualified core reference
+without hiding `clojure.core/get`. Other `:refer-clojure` options are
+unsupported. For each namespace the runner looks for `.clj` in
+root order, then for `.cljc` with the `:clj` branch selected. Each namespace
+loads once per run. Cycles, missing namespaces and unsupported require
+clauses are errors.
+
+The runner reads `deps.edn` automatically from `--project` when it exists.
+Use `--alias NAME` to select project aliases. Parenox uses `:paths`,
+path aliases, alias path additions and replacements, and local dependencies
+declared with `:local/root` in `:deps`, `:extra-deps` or `:replace-deps`.
+Local dependencies can be directories with their own `deps.edn` or
+`.jar` files. Paths and local roots are relative to the declaring manifest.
+A JAR supplies only `.clj` and `.cljc` source: Parenox does not extract files,
+load `.class` entries, or resolve dependencies from its embedded POM.
+Declare any additional dependencies of a `:local/root` JAR in the project
+manifest.
+
+An ordinary Maven coordinate with a fixed `:mvn/version` uses its cached
+JAR and sibling POM. Native `run` downloads the pair if either is missing.
+Use `--offline` to require both files to already be cached, or prepare the
+cache separately with `deps fetch`:
+
+```sh
+parenox deps fetch --alias app
+parenox run --backend parenox --offline --alias app -- "two words" -n
+```
+
+`deps fetch` reads `deps.edn` in the current directory or `--project DIR`.
+Use the same `--alias NAME` selections as for `run`. It uses Maven Central
+and Clojars by default; top-level `:mvn/repos` values of the form
+`{"name" {:url "https://…/"}}` add or override repositories. Downloads
+use HTTPS without redirects. A cached pair is not downloaded again.
+The cache defaults to `~/.m2/repository`; `:mvn/local-repo` can override it.
+Neither command starts a JVM. Use repositories you trust: Parenox does
+not check remote checksums or signatures.
+
+The native runner supports source JARs with flat POMs and no runtime
+dependencies except the built-in Clojure core. Other transitive
+dependencies, parent POMs, profiles, snapshots and Git coordinates
+are rejected. The pinned `org.clojure/clojure` `1.13.0-alpha11`
+coordinate selects the reference version without downloading or
+loading a JVM library.
+
+Without a manifest, standalone scripts still run. To override the
+manifest, supply one or more `--src-path` roots without `--alias`.
+Roots can be directories or local JARs, relative to `--project` when
+not absolute. Use projects and roots you trust: loading source evaluates
+its top-level forms.
 
 Program output goes to stdout. Only forms that print produce output;
 the last value is not printed automatically. Errors include the file,
 line and column where available and go to stderr. Exit 1 means a
-load or execution failure, 2 means an invalid selection, and 124 means
-a cooperative timeout. `--timeout-ms` is checked between forms or loop
-iterations; it does not interrupt a blocking read or write. The JVM remains the
-default for `run`; namespace entry points and dependency options
-are not supported by the built-in backend.
+load or execution failure, 2 means an invalid selection or dependency
+resolution failure, and 124 means a cooperative timeout.
+`--timeout-ms` is checked between forms, loop iterations, and bounded
+batches of up to 128 bytecode instructions. The VM also checks before
+starting program output and before returning success. It does not interrupt
+a blocking read or write. Downloads have separate network timeouts. The JVM remains
+the default for `run`. Native execution of `:exec-fn` is unsupported.
 
-`just own-run-smoke` checks the same file against pinned JVM Clojure.
-`just bench-own-run /path/to/bb` compares fresh launches on scripts
-both runtimes implement.
+`just own-run-smoke` compares the built-in runner against pinned JVM
+Clojure, including the [local namespace fixture](../tests/fixtures/native-project).
+The [source archive probe](design/native-archives.md) shows where a real
+published library still stops.
+`just bench-own-run /path/to/bb` compares startup and execution on
+identical scripts and verifies output and exit status.
 
 ### Evaluation with clojurust
 
@@ -1916,6 +2124,7 @@ when available.
 parenox run --project my-app --main my-app.main -- argument
 parenox run --project my-app --alias dev -- argument
 parenox run --project my-app script.clj -- argument
+parenox run --project my-app - -- argument < script.clj
 ```
 
 The JVM backend is the default. It runs the Clojure CLI in the project
@@ -2084,6 +2293,11 @@ with `id` and `result`, or an error. Use full file contents, not patches.
 Results include `ok`, `complete`, diagnostics, and statistics for parsed
 and reused files and checked and reused functions. The in-memory session
 reuses unaffected results on edits; there is no on-disk cache.
+Start `parenox serve --check-unannotated` to check recognized unannotated
+bodies as in `parenox check --check-unannotated`. When only a source
+namespace's public declarations change, it can reuse body checks in
+files that did not look up that namespace. Changes to specs, EDN externs
+or the classpath still invalidate these cached checks across the project.
 
 ## Performance and development
 

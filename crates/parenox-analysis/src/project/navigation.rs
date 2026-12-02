@@ -496,7 +496,7 @@ impl Session {
             .map_or(ProjectCall::Unknown, |(_, _, declarations, forms)| {
                 declarations
                     .project_call(forms, local, actual)
-                    .with_source_proof(self.query_globals.as_ref(), namespace, local)
+                    .with_source_proof(self.query_globals.as_deref(), namespace, local)
             })
     }
 

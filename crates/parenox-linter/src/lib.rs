@@ -2,17 +2,20 @@
 
 mod config;
 mod jvm_forms;
+mod namespace_aliases;
+mod namespace_declaration;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
 pub use config::Config;
+use config::{CljcBranches, RuleLevels};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Language {
     #[default]
     Clojure,
     ClojureScript,
-    /// A portable source file, linted with the JVM branch selected.
+    /// A portable source file, linted with the configured branches.
     Cljc,
 }
 
@@ -40,11 +43,28 @@ pub enum Code {
     UnreachableDoTail,
     ShadowedLetBinding,
     DiscardedPureDoValue,
+    UnusedAlias,
+    DuplicateRefer,
     ReaderError,
     ReaderUnsupported,
 }
 
 impl Code {
+    /// Stable rule catalog, including diagnostics produced by the reader.
+    pub const ALL: &'static [Self] = &[
+        Self::EmptyDo,
+        Self::IdenticalIfLiterals,
+        Self::ConstantIfTest,
+        Self::UnusedBinding,
+        Self::UnreachableDoTail,
+        Self::ShadowedLetBinding,
+        Self::DiscardedPureDoValue,
+        Self::UnusedAlias,
+        Self::DuplicateRefer,
+        Self::ReaderError,
+        Self::ReaderUnsupported,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::EmptyDo => "empty-do",
@@ -54,6 +74,8 @@ impl Code {
             Self::UnreachableDoTail => "unreachable-do-tail",
             Self::ShadowedLetBinding => "shadowed-let-binding",
             Self::DiscardedPureDoValue => "discarded-pure-do-value",
+            Self::UnusedAlias => "unused-alias",
+            Self::DuplicateRefer => "duplicate-refer",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
         }
@@ -77,21 +99,89 @@ pub fn lint(source: &str, language: Language) -> Vec<Finding> {
 
 /// Apply configured rule levels. Reader failures always remain errors.
 pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Vec<Finding> {
-    let conditionals = match language {
-        Language::Clojure | Language::ClojureScript => Conditionals::Reject,
-        Language::Cljc => Conditionals::Select(":clj"),
+    let (clj, cljs) = match language {
+        Language::Clojure => (Some(Conditionals::Reject), None),
+        Language::ClojureScript => (None, Some(Conditionals::Reject)),
+        Language::Cljc => match config.cljc_branches {
+            CljcBranches::Clj => (Some(Conditionals::Select(":clj")), None),
+            CljcBranches::Cljs => (None, Some(Conditionals::Select(":cljs"))),
+            CljcBranches::Both if source.contains("#?") => (
+                Some(Conditionals::Select(":clj")),
+                Some(Conditionals::Select(":cljs")),
+            ),
+            // No reader conditional means the generic rules see the same forms.
+            CljcBranches::Both => (Some(Conditionals::Select(":clj")), None),
+        },
     };
-    let (forms, error) = reader::read_prefix(source, conditionals);
+    let clj = clj.map(|conditional| reader::read_prefix(source, conditional));
+    let cljs = cljs.map(|conditional| reader::read_prefix(source, conditional));
+    let branches = [&clj, &cljs];
+    let namespace = if config.has_namespace_rules() {
+        namespace_declaration::selected_namespace(
+            branches
+                .into_iter()
+                .flatten()
+                .map(|(forms, error)| error.is_none().then_some(forms.as_slice())),
+        )
+    } else {
+        None
+    };
+    let rules = config.levels(namespace);
     let mut lint = Linter {
         source,
-        config,
+        rules,
         findings: Vec::new(),
     };
-    lint.visit_all(&forms);
-    if !matches!(language, Language::ClojureScript) {
-        jvm_forms::check(&forms, config, &mut lint.findings);
+    if let Some(level) = rules.level(Code::DuplicateRefer) {
+        for (forms, _) in branches.into_iter().flatten() {
+            namespace_declaration::check_duplicate_refer(forms, level, &mut lint.findings);
+        }
     }
-    if let Some(error) = error {
+    if let Some((forms, _)) = &clj {
+        lint.visit_all(forms);
+        jvm_forms::check(forms, rules, &mut lint.findings);
+    }
+    if let Some((forms, _)) = &cljs {
+        lint.visit_all(forms);
+    }
+    let alias = rules.level(Code::UnusedAlias);
+    let base_alias = if namespace.is_some() {
+        config.levels(None).level(Code::UnusedAlias)
+    } else {
+        alias
+    };
+    if (alias.is_some() || base_alias.is_some())
+        && branches
+            .into_iter()
+            .flatten()
+            .all(|(_, error)| error.is_none())
+    {
+        namespace_aliases::check(
+            source,
+            language,
+            clj.as_ref().map(|(forms, _)| forms.as_slice()),
+            cljs.as_ref().map(|(forms, _)| forms.as_slice()),
+            |other| {
+                // This rule reads both dialects even if the others check just one.
+                if alias != base_alias
+                    && config.cljc_branches != CljcBranches::Both
+                    && other.is_some_and(|forms| {
+                        namespace_declaration::single_namespace(forms) != namespace
+                    })
+                {
+                    base_alias
+                } else {
+                    alias
+                }
+            },
+            &mut lint.findings,
+        );
+    }
+    for error in [clj, cljs]
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, error)| error)
+    {
         lint.findings.push(Finding {
             code: match error.kind {
                 ReadErrorKind::Invalid => Code::ReaderError,
@@ -102,18 +192,42 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
             message: error.message,
         });
     }
+    if matches!(language, Language::Cljc) && config.cljc_branches == CljcBranches::Both {
+        // Sort equal positions consistently so exact copies become adjacent.
+        lint.findings
+            .sort_unstable_by(|left, right| finding_order(left).cmp(&finding_order(right)));
+        lint.findings.dedup();
+    }
     lint.findings
+}
+
+fn finding_order(
+    finding: &Finding,
+) -> (usize, usize, usize, usize, usize, usize, &str, &str, &str) {
+    let start = finding.span.start;
+    let end = finding.span.end;
+    (
+        start.offset,
+        end.offset,
+        start.line,
+        start.column,
+        end.line,
+        end.column,
+        finding.code.name(),
+        finding.level.name(),
+        finding.message.as_str(),
+    )
 }
 
 struct Linter<'a> {
     source: &'a str,
-    config: &'a Config,
+    rules: RuleLevels<'a>,
     findings: Vec<Finding>,
 }
 
 impl Linter<'_> {
     fn report(&mut self, code: Code, form: &Form, message: &str) {
-        let Some(level) = self.config.level(code) else {
+        let Some(level) = self.rules.level(code) else {
             return;
         };
         self.findings.push(Finding {

@@ -53,6 +53,9 @@ impl JvmProject {
                     format!("Expected a Clojure namespace, got {name:?}"),
                 ));
             }
+            JvmMain::Script(path) if path.as_os_str() == "-" => {
+                command.arg("-");
+            }
             JvmMain::Script(path) => {
                 if !self.root.join(path).is_file() {
                     return Err(RunError::new(

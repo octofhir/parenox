@@ -1125,11 +1125,14 @@ impl Checker<'_> {
 
     pub(super) fn capture_result_guard(&self, form: &Form, env: &Env) -> Option<Arc<ResultGuard>> {
         if let Some(name) = form.symbol() {
-            return env.result_guard(name);
+            return env
+                .result_guard(name)
+                .filter(|guard| !matches!(guard.as_ref(), ResultGuard::GuardedOr { .. }));
         }
         if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
+            .or_else(|| self.capture_guarded_or(form, env))
         {
             return Some(Arc::new(guard));
         }
@@ -1138,6 +1141,45 @@ impl Checker<'_> {
             subject: self.selector(argument, env)?,
             ty: guard.ty.clone(),
         }))
+    }
+
+    fn capture_guarded_or(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.kind else {
+            return None;
+        };
+        let [head, gate, body] = items.as_slice() else {
+            return None;
+        };
+        let expected = match &head.kind {
+            Kind::Symbol(name) if matches!(name.as_str(), "when" | "clojure.core/when") => {
+                "clojure.core/when"
+            }
+            Kind::Symbol(name) if matches!(name.as_str(), "when-not" | "clojure.core/when-not") => {
+                "clojure.core/when-not"
+            }
+            _ => return None,
+        };
+        let Kind::List(operands) = &body.kind else {
+            return None;
+        };
+        let [or, first, _fallback] = operands.as_slice() else {
+            return None;
+        };
+        if !matches!(&or.kind, Kind::Symbol(name) if matches!(name.as_str(), "or" | "clojure.core/or"))
+            || !matches!(&gate.kind, Kind::Symbol(_))
+            || !matches!(&first.kind, Kind::Symbol(_))
+            || !self.allows_partial_call(head, env)
+            || !self.allows_partial_call(or, env)
+            || self.standard_core_name(head, env).as_deref() != Some(expected)
+            || self.standard_core_name(or, env).as_deref() != Some("clojure.core/or")
+        {
+            return None;
+        }
+        Some(ResultGuard::GuardedOr {
+            gate: env.direct_selector(raw_local_symbol(gate)?)?.root,
+            on_truth: expected == "clojure.core/when",
+            first: env.direct_selector(raw_local_symbol(first)?)?.root,
+        })
     }
 
     fn narrow_result(&self, form: &Form, test: ResultTest, env: &mut Env) {
@@ -1205,9 +1247,10 @@ impl Checker<'_> {
             return;
         }
         let truthy = |ty: &Type| if truth { ty.truthy() } else { ty.falsey() };
-        if test.symbol().is_some() {
+        if let Some(name) = test.symbol() {
             self.narrow_result(test, ResultTest::Truthy(truth), env);
             self.narrow_subject(test, env, truthy);
+            env.narrow_guarded_ors(name, truth);
             return;
         }
         let Kind::List(xs) = &test.without_metadata().kind else {

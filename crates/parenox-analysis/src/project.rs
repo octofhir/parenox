@@ -25,8 +25,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::checker::{
-    CheckedCall, Declarations, ExternCache, FunctionCheck, Globals, InterfaceKey, Model,
-    ProjectCall, RuntimeLoads, SpecCache, SpecFingerprint, SpecSource,
+    BodyInputChanges, CheckedCall, CheckedMethodBodies, Declarations, ExternCache, FunctionCheck,
+    Globals, InterfaceKey, Model, ProjectCall, RuntimeLoads, SourceReads, SpecCache,
+    SpecFingerprint, SpecSource,
 };
 use crate::reader::{self, Form, Position, Span};
 use crate::suppressions::{MARKER, Suppressions, apply_project};
@@ -124,6 +125,7 @@ struct FileCache {
     reader_table: bool,
     forms: Arc<[Form]>,
     parse_error: Option<Diagnostic>,
+    editor_syntax: Option<reader::EditorSyntax>,
     suppressions: Suppressions,
     declarations: Option<Declarations>,
     known_var_surface: OnceLock<bool>,
@@ -139,6 +141,7 @@ struct FileCache {
     checked_source: Arc<str>,
     functions: BTreeMap<String, CheckedFunction>,
     partial_diagnostics: Option<Vec<Diagnostic>>,
+    unannotated_bodies: Option<UnannotatedBodies>,
 }
 
 type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
@@ -146,6 +149,11 @@ type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
 struct CheckedFunction {
     ranges: Vec<Span>,
     result: FunctionCheck,
+}
+
+struct UnannotatedBodies {
+    result: CheckedMethodBodies,
+    published_sources: SourceReads,
 }
 
 struct NavigationFallback {
@@ -207,6 +215,7 @@ impl FileCache {
         }
         self.declarations = Some(declarations);
         self.model = None;
+        self.unannotated_bodies = None;
         self.known_var_surface.take();
     }
 
@@ -215,6 +224,10 @@ impl FileCache {
     }
 
     fn read(&mut self, source: &str, path: &str, kind: FileKind) {
+        self.read_with_syntax(source, path, kind, false);
+    }
+
+    fn read_with_syntax(&mut self, source: &str, path: &str, kind: FileKind, capture_syntax: bool) {
         self.source = Arc::from(source);
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
@@ -223,7 +236,9 @@ impl FileCache {
         self.kind = kind;
         self.model = None;
         self.partial_diagnostics = None;
+        self.unannotated_bodies = None;
         self.parse_error = None;
+        self.editor_syntax = None;
         self.suppressions = Suppressions::default();
         self.declarations = None;
         self.known_var_surface.take();
@@ -233,13 +248,21 @@ impl FileCache {
         } else {
             reader::Conditionals::Reject
         };
-        let (mut read, read_error) = match kind {
-            FileKind::Source => reader::read_for_check_recovering(
-                source,
-                conditionals,
-                source.contains(MARKER).then_some(MARKER),
-            ),
-            FileKind::Externs => reader::read_externs_for_check(source),
+        let marker = || source.contains(MARKER).then_some(MARKER);
+        let (mut read, read_error) = match (kind, capture_syntax) {
+            (FileKind::Source, true) => {
+                let (read, error, syntax) = reader::read_for_check_recovering_with_syntax(
+                    &self.source,
+                    conditionals,
+                    marker(),
+                );
+                self.editor_syntax = syntax;
+                (read, error)
+            }
+            (FileKind::Source, false) => {
+                reader::read_for_check_recovering(source, conditionals, marker())
+            }
+            (FileKind::Externs, _) => reader::read_externs_for_check(source),
         };
         self.reader_table =
             kind == FileKind::Source && data_readers::is_reader_table(path, &read.forms);
@@ -356,7 +379,11 @@ impl FileCache {
     }
 }
 
-fn read_changed_files(entries: &mut [(Source<'_>, FileCache)], count: usize) -> Vec<bool> {
+fn read_changed_files(
+    entries: &mut [(Source<'_>, FileCache)],
+    count: usize,
+    mode: SnapshotMode<'_>,
+) -> Vec<bool> {
     let mut parsed = vec![false; entries.len()];
     let mut changed = Vec::new();
     let mut bytes = 0usize;
@@ -366,10 +393,15 @@ fn read_changed_files(entries: &mut [(Source<'_>, FileCache)], count: usize) -> 
         } else {
             FileKind::Externs
         };
+        let capture_syntax = index < count
+            && matches!(mode, SnapshotMode::Check(Some(paths)) if paths.contains(source.path));
+        if !capture_syntax {
+            cache.editor_syntax = None;
+        }
         if cache.needs_read(source.source, kind) {
             *parsed = true;
             bytes = bytes.saturating_add(source.source.len());
-            changed.push((*source, cache, kind));
+            changed.push((*source, cache, kind, capture_syntax));
         }
     }
     // Keep small batches (especially editor edits) on the caller's thread.
@@ -382,20 +414,20 @@ fn read_changed_files(entries: &mut [(Source<'_>, FileCache)], count: usize) -> 
         1
     };
     if workers == 1 {
-        for (source, cache, kind) in changed {
-            cache.read(source.source, source.path, kind);
+        for (source, cache, kind, capture_syntax) in changed {
+            cache.read_with_syntax(source.source, source.path, kind, capture_syntax);
         }
     } else {
         // Start larger files first. Each job owns a disjoint mutable cache;
         // project resolution still consumes the original file order.
-        changed.sort_unstable_by_key(|(source, _, _)| source.source.len());
+        changed.sort_unstable_by_key(|(source, _, _, _)| source.source.len());
         let work = Mutex::new(changed);
         let read = || loop {
             let job = work.lock().unwrap().pop();
-            let Some((source, cache, kind)) = job else {
+            let Some((source, cache, kind, capture_syntax)) = job else {
                 break;
             };
-            cache.read(source.source, source.path, kind);
+            cache.read_with_syntax(source.source, source.path, kind, capture_syntax);
         };
         thread::scope(|scope| {
             for _ in 1..workers {
@@ -419,7 +451,7 @@ pub struct Session {
     files: BTreeMap<String, FileCache>,
     specs: SpecCache,
     externs: ExternCache,
-    query_globals: Option<Globals>,
+    query_globals: Option<Arc<Globals>>,
     snapshot: u64,
 }
 
@@ -429,7 +461,18 @@ impl Session {
     /// bytecode index also uses the local JDK.
     /// Changes inside directory entries are not tracked.
     pub fn set_java_classpath(&mut self, paths: Vec<PathBuf>) -> bool {
-        let Some(java) = self.java.refreshed(paths) else {
+        self.update_java_classpath(paths, false)
+    }
+
+    /// Refresh the JVM classpath after a possible rebuild. Directory entries
+    /// invalidate cached bytecode and checks without scanning their contents.
+    /// Returns whether caches were invalidated; source parses remain reusable.
+    pub fn refresh_java_classpath(&mut self, paths: Vec<PathBuf>) -> bool {
+        self.update_java_classpath(paths, true)
+    }
+
+    fn update_java_classpath(&mut self, paths: Vec<PathBuf>, refresh_directories: bool) -> bool {
+        let Some(java) = self.java.refreshed(paths, refresh_directories) else {
             return false;
         };
         self.java = Arc::new(java);
@@ -448,6 +491,11 @@ impl Session {
 
     /// Check recognized bodies without a signature using unknown parameter types.
     pub fn with_unannotated_bodies(mut self, enabled: bool) -> Self {
+        if self.check_unannotated && !enabled {
+            for cache in self.files.values_mut() {
+                cache.unannotated_bodies = None;
+            }
+        }
         self.check_unannotated = enabled;
         self
     }
@@ -509,6 +557,17 @@ impl Session {
         self.check_snapshot(sources, externs, &[], SnapshotMode::Check(Some(paths)))
     }
 
+    /// Move a freshly read, editor-compatible tree out of a selected source.
+    /// Only document checks collect these, and a reused analysis read may not
+    /// have a tree to hand off.
+    pub fn take_editor_syntax(&mut self, path: &str) -> Option<reader::EditorSyntax> {
+        self.files
+            .get_mut(path)
+            .filter(|file| file.snapshot == self.snapshot)?
+            .editor_syntax
+            .take()
+    }
+
     /// Check open documents and report changes to source calling types or their availability.
     pub fn check_project_documents_with_contract_changes(
         &mut self,
@@ -523,7 +582,7 @@ impl Session {
                 (!aliases.is_empty()).then_some((path, aliases))
             })
             .collect();
-        let previous = self.query_globals.take();
+        let previous = self.query_globals.clone();
         let report = self.check_project_documents(sources, externs, paths);
         let changed = previous
             .as_ref()
@@ -602,7 +661,10 @@ impl Session {
         mode: SnapshotMode<'_>,
     ) -> ProjectReport {
         let started = Instant::now();
-        self.query_globals = None;
+        let previous = self
+            .query_globals
+            .take()
+            .filter(|_| self.check_unannotated && matches!(mode, SnapshotMode::Check(_)));
         self.snapshot += 1;
         let count = sources.len();
         let checked_end = count + externs.len();
@@ -613,7 +675,7 @@ impl Session {
             .copied()
             .map(|source| (source, self.files.remove(source.path).unwrap_or_default()))
             .collect();
-        let parsed = read_changed_files(&mut entries, count);
+        let parsed = read_changed_files(&mut entries, count, mode);
         let mut reports = Vec::with_capacity(entries.len());
         let mut paths = BTreeSet::new();
         for (index, ((source, cache), parsed)) in entries.iter_mut().zip(parsed).enumerate() {
@@ -892,6 +954,7 @@ impl Session {
                         .as_mut()
                         .is_none_or(|model| !model.refresh_external_inputs(&globals))
                     {
+                        cache.unannotated_bodies = None;
                         cache.model = Some(Model::build(
                             declarations,
                             &cache.forms,
@@ -1038,6 +1101,26 @@ impl Session {
         }
         let core_in_extern_surface =
             mode == SnapshotMode::ExternSurface && namespaces.contains_key("clojure.core");
+        if self.check_unannotated {
+            let changes = previous.as_deref().map_or(BodyInputChanges::All, |before| {
+                globals.body_input_changes(before)
+            });
+            // Invalidate even files not reported by this check and files
+            // currently absent from the snapshot that may later reappear.
+            for cache in self
+                .files
+                .values_mut()
+                .chain(entries.iter_mut().map(|(_, cache)| cache))
+            {
+                if cache
+                    .unannotated_bodies
+                    .as_ref()
+                    .is_some_and(|checked| changes.invalidates(&checked.published_sources))
+                {
+                    cache.unannotated_bodies = None;
+                }
+            }
+        }
         let mut totals = Stats::default();
         let mut report_ordinals = BTreeMap::<&str, usize>::new();
         for (index, (source, mut cache)) in entries.into_iter().enumerate() {
@@ -1079,17 +1162,36 @@ impl Session {
                 } else {
                     None
                 };
+                let mut reused_unannotated = false;
                 let unannotated = if self.check_unannotated
                     && let Some(methods) = &methods
                     && let Some(declarations) = &cache.declarations
                 {
-                    Some(declarations.check_unannotated_bodies(
-                        &cache.forms,
-                        model,
-                        &globals,
-                        source.source,
-                        &methods.offsets,
-                    ))
+                    reused_unannotated = cache.unannotated_bodies.is_some();
+                    // The contracted method offsets are selected from this
+                    // model's local contracts and syntax, not from Globals.
+                    // A change to either replaces the model and this cache.
+                    Some(
+                        &cache
+                            .unannotated_bodies
+                            .get_or_insert_with(|| {
+                                let (result, published_sources) =
+                                    globals.record_source_reads(|globals| {
+                                        declarations.check_unannotated_bodies(
+                                            &cache.forms,
+                                            model,
+                                            globals,
+                                            source.source,
+                                            &methods.offsets,
+                                        )
+                                    });
+                                UnannotatedBodies {
+                                    result,
+                                    published_sources,
+                                }
+                            })
+                            .result,
+                    )
                 } else {
                     None
                 };
@@ -1099,9 +1201,7 @@ impl Session {
                     .extend(model.diagnostics.iter().filter_map(|diagnostic| {
                         let offset = diagnostic.span.start.offset;
                         if matches!(diagnostic.code.as_str(), "PNX9001" | "PNX9002")
-                            && unannotated
-                                .as_ref()
-                                .is_some_and(|checked| checked.offsets.contains(&offset))
+                            && unannotated.is_some_and(|checked| checked.offsets.contains(&offset))
                         {
                             return None;
                         }
@@ -1249,8 +1349,14 @@ impl Session {
                 if let Some(checked) = unannotated {
                     let count = checked.offsets.len();
                     if count > 0 {
-                        report.stats.checked_functions += count;
-                        report.diagnostics.extend(checked.diagnostics);
+                        if reused_unannotated {
+                            report.stats.reused_functions += count;
+                        } else {
+                            report.stats.checked_functions += count;
+                        }
+                        report
+                            .diagnostics
+                            .extend(checked.diagnostics.iter().cloned());
                         report.diagnostics.push(Diagnostic::analysis_gap(
                             "PNX9002",
                             cache.start_span(),
@@ -1300,7 +1406,7 @@ impl Session {
             reports.retain(|report| mode.reports(&report.path));
         }
         if matches!(mode, SnapshotMode::Check(_)) {
-            self.query_globals = Some(globals);
+            self.query_globals = Some(Arc::new(globals));
         }
         totals.elapsed_us = started.elapsed().as_micros() as u64;
         ProjectReport {

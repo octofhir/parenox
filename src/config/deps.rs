@@ -1,24 +1,51 @@
 //! Source roots from a project deps.edn, following tools.deps path composition.
+mod native;
+
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use parenox::reader::{Form, Kind};
 
 use super::{invalid, read_map};
 
+pub(crate) use native::{
+    NativeRunProject, fetch_native_deps, native_run_project, validate_native_maven_dependencies,
+};
+
 pub(crate) fn deps_paths(path: &Path, selected: &[String]) -> Result<Vec<String>, String> {
     let manifest = read_map(path)?;
-    let aliases = field(path, &manifest, ":aliases")?
+    deps_paths_from(path, &manifest, selected)
+}
+
+pub(super) fn deps_paths_from(
+    path: &Path,
+    manifest: &[Form],
+    selected: &[String],
+) -> Result<Vec<String>, String> {
+    let aliases = aliases(path, manifest)?;
+    let selected = selected_aliases(path, aliases, selected)?;
+    Ok(source_paths(path, manifest, aliases, &selected)?
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
+}
+
+fn aliases<'a>(path: &Path, manifest: &'a [Form]) -> Result<&'a [Form], String> {
+    Ok(field(path, manifest, ":aliases")?
         .map(|form| {
             form.map()
                 .ok_or_else(|| invalid(path, form.span, ":aliases must be a map"))
         })
         .transpose()?
-        .unwrap_or_default();
-    let mut added = Vec::new();
-    let mut paths = Vec::new();
-    let mut replacements = Vec::new();
-    let mut replaced = false;
+        .unwrap_or_default())
+}
+
+fn selected_aliases<'a>(
+    path: &Path,
+    aliases: &'a [Form],
+    selected: &[String],
+) -> Result<Vec<&'a [Form]>, String> {
+    let mut resolved = Vec::with_capacity(selected.len());
     for name in selected {
         let name = if name.starts_with(':') {
             name.clone()
@@ -30,6 +57,22 @@ pub(crate) fn deps_paths(path: &Path, selected: &[String]) -> Result<Vec<String>
         let settings = alias
             .map()
             .ok_or_else(|| invalid(path, alias.span, &format!("alias {name} must be a map")))?;
+        resolved.push(settings);
+    }
+    Ok(resolved)
+}
+
+fn source_paths(
+    path: &Path,
+    manifest: &[Form],
+    aliases: &[Form],
+    selected: &[&[Form]],
+) -> Result<Vec<PathBuf>, String> {
+    let mut added = Vec::new();
+    let mut paths = Vec::new();
+    let mut replacements = Vec::new();
+    let mut replaced = false;
+    for settings in selected {
         for (key, roots) in [
             (":extra-paths", &mut added),
             (":paths", &mut paths),
@@ -44,7 +87,7 @@ pub(crate) fn deps_paths(path: &Path, selected: &[String]) -> Result<Vec<String>
     if replaced {
         added.extend(paths);
         added.extend(replacements);
-    } else if let Some(base) = field(path, &manifest, ":paths")? {
+    } else if let Some(base) = field(path, manifest, ":paths")? {
         added.extend(path_vector(path, base)?);
     }
 
@@ -59,7 +102,7 @@ pub(crate) fn deps_paths(path: &Path, selected: &[String]) -> Result<Vec<String>
     for form in added {
         resolved.expand(form)?;
     }
-    if !replaced && field(path, &manifest, ":paths")?.is_none() {
+    if !replaced && field(path, manifest, ":paths")?.is_none() {
         resolved.add("src")?;
     }
     Ok(resolved.paths)
@@ -89,7 +132,7 @@ struct PathAliases<'a> {
     active: BTreeSet<&'a str>,
     expanded: BTreeSet<&'a str>,
     seen: BTreeSet<String>,
-    paths: Vec<String>,
+    paths: Vec<PathBuf>,
 }
 
 impl<'a> PathAliases<'a> {
@@ -135,11 +178,9 @@ impl<'a> PathAliases<'a> {
         if root
             .try_exists()
             .map_err(|err| format!("{}: {err}", root.display()))?
+            && self.seen.insert(root.to_string_lossy().into_owned())
         {
-            let root = root.to_string_lossy().into_owned();
-            if self.seen.insert(root.clone()) {
-                self.paths.push(root);
-            }
+            self.paths.push(root);
         }
         Ok(())
     }

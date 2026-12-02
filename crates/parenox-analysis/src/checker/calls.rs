@@ -9,6 +9,7 @@ pub(super) use arrays::{array_key_is_nonnumeric, boxed_array_element, stable_arr
 mod combinators;
 mod comprehensions;
 mod diagnostics;
+mod formatting;
 mod forms;
 mod generics;
 mod identifiers;
@@ -69,6 +70,7 @@ const CORE_VECTOR: &str = "clojure.core/vector";
 const CORE_SET: &str = "clojure.core/set";
 const CORE_KEYWORD: &str = "clojure.core/keyword";
 const CORE_SYMBOL: &str = "clojure.core/symbol";
+pub(super) const CORE_FORMAT: &str = "clojure.core/format";
 
 fn inferred_function_result(
     mut result: Value,
@@ -1569,6 +1571,7 @@ impl<'model> Checker<'model> {
                     | CORE_ASSOC
                     | CORE_KEYWORD
                     | CORE_SYMBOL
+                    | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
                 && !is_string_parser(resolved))
@@ -1939,6 +1942,7 @@ impl<'model> Checker<'model> {
             self.may_throw();
         }
         let ty = match name {
+            CORE_FORMAT => return self.format_string(args),
             "clojure.core/reduced"
             | "clojure.core/reduced?"
             | "clojure.core/unreduced"
@@ -2096,29 +2100,7 @@ impl<'model> Checker<'model> {
                 }
                 Type::Pattern
             }
-            "clojure.string/split" => {
-                self.expect(
-                    &args[0].0,
-                    &Type::String,
-                    args[0].1,
-                    "Argument 1 of clojure.string/split",
-                );
-                self.expect(
-                    &args[1].0,
-                    &Type::Pattern,
-                    args[1].1,
-                    "Argument 2 of clojure.string/split",
-                );
-                if let Some((limit, span)) = args.get(2) {
-                    self.expect(
-                        limit,
-                        &Type::Number,
-                        *span,
-                        "Argument 3 of clojure.string/split",
-                    );
-                }
-                Type::Vector(Box::new(Type::String))
-            }
+            "clojure.string/split" => self.split_string(args),
             "clojure.core/str" => self.str_result(args),
             "clojure.core/map?" if self.globals.project_namespaces.contains("clojure.core") => {
                 self.may_throw();
@@ -2253,7 +2235,8 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/dissoc"
         | "clojure.core/atom"
         | "clojure.core/min"
-        | "clojure.core/max" => &[Arity::Variadic(1)],
+        | "clojure.core/max"
+        | CORE_FORMAT => &[Arity::Variadic(1)],
         CORE_ASSOC => &[Arity::Variadic(3)],
         "clojure.core/nth"
         | "clojure.core/subvec"
@@ -2477,6 +2460,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/int"
             | "clojure.core/long"
             | "clojure.core/str"
+            | CORE_FORMAT
             | "clojure.core/name"
             | "clojure.core/namespace"
             | CORE_KEYWORD

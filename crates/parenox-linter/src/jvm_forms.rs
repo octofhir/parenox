@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use parenox_frontend::reader::{Form, Kind};
 
-use crate::{Code, Config, Finding, Level};
+use crate::config::RuleLevels;
+use crate::{Code, Finding, Level};
 
-pub(super) fn check(forms: &[Form], config: &Config, findings: &mut Vec<Finding>) {
-    let unused_binding = config.level(Code::UnusedBinding);
-    let unreachable_do_tail = config.level(Code::UnreachableDoTail);
-    let shadowed_let_binding = config.level(Code::ShadowedLetBinding);
-    let discarded_pure_do_value = config.level(Code::DiscardedPureDoValue);
+pub(super) fn check(forms: &[Form], rules: RuleLevels<'_>, findings: &mut Vec<Finding>) {
+    let unused_binding = rules.level(Code::UnusedBinding);
+    let unreachable_do_tail = rules.level(Code::UnreachableDoTail);
+    let shadowed_let_binding = rules.level(Code::ShadowedLetBinding);
+    let discarded_pure_do_value = rules.level(Code::DiscardedPureDoValue);
     if unused_binding.is_none()
         && unreachable_do_tail.is_none()
         && shadowed_let_binding.is_none()

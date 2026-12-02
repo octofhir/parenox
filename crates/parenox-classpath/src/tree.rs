@@ -6,7 +6,7 @@ use std::path::Path;
 use parenox_frontend::reader::{self, Conditionals, Kind};
 use zip::ZipArchive;
 
-use super::{JarSource, MAX_SOURCE_BYTES, read_source};
+use super::{JarSource, MAX_SOURCE_BYTES, SourceArchive, read_source};
 
 const MAX_ENTRIES: usize = 4096;
 const MAX_NAMESPACES: usize = 512;
@@ -30,19 +30,26 @@ pub fn namespace_resource(namespace: &str, portable: bool) -> Option<String> {
 }
 
 pub fn jar_source(jar: &Path, resource: &str) -> Option<JarSource> {
+    let portable = source_resource(resource)?;
+    let text = SourceArchive::open(jar)
+        .ok()?
+        .read_resource(resource)
+        .ok()??;
+    Some(JarSource { text, portable })
+}
+
+pub(super) fn source_resource(resource: &str) -> Option<bool> {
     if resource
         .split('/')
         .any(|part| matches!(part, "" | "." | "..") || part.contains(['\\', '\0']))
     {
         return None;
     }
-    let portable = match resource.rsplit_once('.')?.1 {
-        "clj" => false,
-        "cljc" => true,
-        _ => return None,
-    };
-    let mut archive = ZipArchive::new(File::open(jar).ok()?).ok()?;
-    read_source(archive.by_name(resource).ok()?, portable)
+    match resource.rsplit_once('.')?.1 {
+        "clj" => Some(false),
+        "cljc" => Some(true),
+        _ => None,
+    }
 }
 
 pub fn jar_namespaces(jar: &Path) -> Option<Vec<JarNamespace>> {
@@ -99,7 +106,7 @@ pub fn jar_namespaces(jar: &Path) -> Option<Vec<JarNamespace>> {
     )
 }
 
-fn declared_namespace(source: &JarSource) -> Option<String> {
+pub(super) fn declared_namespace(source: &JarSource) -> Option<String> {
     let conditionals = if source.portable {
         Conditionals::Select(":clj")
     } else {

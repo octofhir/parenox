@@ -1,17 +1,22 @@
 //! The Parenox evaluator for the portable Clojure forms it implements.
 mod core;
 mod equality;
+mod loader;
 mod long_loop;
 mod lookup;
+mod macros;
 mod recur;
+mod threading;
 mod update;
 mod value;
+mod vm;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,9 +27,58 @@ use parenox_frontend::reader::{
 
 use crate::{Phase, RunError};
 use core::Builtin;
+use loader::Loader;
+use macros::{Expansion, Rewrite, TemplateMacro};
 use value::{MAX_MAP_ENTRIES, Value};
 
-type Namespace = BTreeMap<String, Value>;
+const STDIN_PATH: &str = "<stdin>";
+const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+
+struct ScriptInput {
+    project: PathBuf,
+    file: String,
+    conditionals: Conditionals<'static>,
+}
+
+impl ScriptInput {
+    fn inspect(project: &Path, script: &Path) -> Result<Self, RunError> {
+        let conditionals = match script.extension().and_then(|ext| ext.to_str()) {
+            Some("clj") => Conditionals::Reject,
+            Some("cljc") => Conditionals::Select(":clj"),
+            _ => {
+                return Err(RunError::new(
+                    Phase::Selection,
+                    "--backend parenox run expects a .clj or .cljc file",
+                ));
+            }
+        };
+        let project = super::project::project_root(project)?;
+        let path = project.join(script);
+        if !path.is_file() {
+            return Err(RunError::new(
+                Phase::Selection,
+                format!("{}: expected a script file", path.display()),
+            ));
+        }
+        let file = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| RunError::new(Phase::Selection, "Script path must be UTF-8"))?;
+        Ok(Self {
+            project,
+            file,
+            conditionals,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Namespace {
+    vars: BTreeMap<String, Value>,
+    macros: BTreeMap<String, Arc<TemplateMacro>>,
+    aliases: BTreeMap<String, Arc<str>>,
+    core_exclusions: BTreeSet<String>,
+}
 
 /// A single evaluator session with its own namespace and var roots.
 pub struct Engine {
@@ -36,13 +90,19 @@ impl Default for Engine {
     fn default() -> Self {
         let namespace: Arc<str> = "user".into();
         Self {
-            namespaces: BTreeMap::from([(namespace.clone(), Namespace::new())]),
+            namespaces: BTreeMap::from([(namespace.clone(), Namespace::default())]),
             namespace,
         }
     }
 }
 
 impl Engine {
+    /// Validate an explicit script selection before preparing its dependencies.
+    /// This does not read or execute source.
+    pub fn validate_script(project: &Path, script: &Path) -> Result<(), RunError> {
+        ScriptInput::inspect(project, script).map(|_| ())
+    }
+
     /// Evaluate each input in sequence and return the last readable value.
     pub fn eval(
         &mut self,
@@ -73,66 +133,137 @@ impl Engine {
         output: &mut dyn Write,
         timeout: Option<Duration>,
     ) -> Result<(), RunError> {
+        self.run_script_with_source_paths(project, &[], script, args, output, timeout)
+    }
+
+    /// Run a script and resolve local namespaces from the supplied directories and source JARs.
+    /// Relative roots resolve from the project directory.
+    pub fn run_script_with_source_paths(
+        &mut self,
+        project: &Path,
+        source_paths: &[PathBuf],
+        script: &Path,
+        args: &[OsString],
+        output: &mut dyn Write,
+        timeout: Option<Duration>,
+    ) -> Result<(), RunError> {
         let deadline = Deadline::new(timeout, "run");
-        let conditionals = match script.extension().and_then(|ext| ext.to_str()) {
-            Some("clj") => Conditionals::Reject,
-            Some("cljc") => Conditionals::Select(":clj"),
-            _ => {
-                return Err(RunError::new(
-                    Phase::Selection,
-                    "--backend parenox run expects a .clj or .cljc file",
-                ));
-            }
-        };
-        let path = super::project::project_root(project)?.join(script);
-        if !path.is_file() {
-            return Err(RunError::new(
-                Phase::Selection,
-                format!("{}: expected a script file", path.display()),
-            ));
-        }
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| RunError::new(Phase::Selection, "Script path must be UTF-8"))?;
-        let arguments = args
-            .iter()
-            .map(|arg| {
-                arg.to_str()
-                    .map(|text| Value::String(text.into()))
-                    .ok_or_else(|| {
-                        RunError::new(Phase::Selection, "Script arguments must be UTF-8")
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let ScriptInput {
+            project,
+            file,
+            conditionals,
+        } = ScriptInput::inspect(project, script)?;
+        let mut loader = Loader::open(&project, source_paths)?;
         let bindings = ScriptBindings {
-            file: Value::String(path_text.into()),
-            arguments: if arguments.is_empty() {
-                Value::Nil
-            } else {
-                Value::list(arguments).unwrap()
-            },
+            file: Value::String(file.as_str().into()),
+            arguments: argument_list(read_arguments(args)?),
         };
-        let source = fs::read_to_string(&path).map_err(|error| {
+        let source = fs::read_to_string(&file).map_err(|error| {
             RunError::new(Phase::Load, error.to_string())
-                .at_file(path_text.into(), None)
+                .at_file(file.clone(), None)
                 .with_exit_code(1)
         })?;
         self.eval_source(
             &source,
-            path_text,
+            &file,
             conditionals,
-            Some(&bindings),
+            Some(ScriptContext {
+                bindings: &bindings,
+                loader: &mut loader,
+                expected_namespace: None,
+            }),
             output,
             deadline,
         )
         .map(|_| ())
-        .map_err(|error| {
-            if error.exit_code().is_some() {
-                error
-            } else {
-                error.with_exit_code(1)
-            }
-        })
+        .map_err(run_exit)
+    }
+
+    /// Read one UTF-8 Clojure script from stdin to EOF, then execute it.
+    /// The timeout cannot interrupt a blocking read.
+    pub fn run_stdin_with_source_paths(
+        &mut self,
+        project: &Path,
+        source_paths: &[PathBuf],
+        input: &mut dyn Read,
+        args: &[OsString],
+        output: &mut dyn Write,
+        timeout: Option<Duration>,
+    ) -> Result<(), RunError> {
+        let deadline = Deadline::new(timeout, "run");
+        let project = super::project::project_root(project)?;
+        let mut loader = Loader::open(&project, source_paths)?;
+        let bindings = ScriptBindings {
+            file: Value::Nil,
+            arguments: argument_list(read_arguments(args)?),
+        };
+        let source = read_stdin_source(input)?;
+        self.eval_source(
+            &source,
+            STDIN_PATH,
+            Conditionals::Reject,
+            Some(ScriptContext {
+                bindings: &bindings,
+                loader: &mut loader,
+                expected_namespace: None,
+            }),
+            output,
+            deadline,
+        )
+        .map(|_| ())
+        .map_err(run_exit)
+    }
+
+    /// Load a namespace from directories or source JARs and call its `-main`.
+    /// Relative roots resolve from the project directory.
+    pub fn run_main_with_source_paths(
+        &mut self,
+        project: &Path,
+        source_paths: &[PathBuf],
+        namespace: &str,
+        args: &[OsString],
+        output: &mut dyn Write,
+        timeout: Option<Duration>,
+    ) -> Result<(), RunError> {
+        let deadline = Deadline::new(timeout, "run");
+        if !crate::valid_native_namespace(namespace) {
+            return Err(RunError::new(
+                Phase::Selection,
+                format!("Expected a local Clojure namespace for --main, got {namespace:?}"),
+            ));
+        }
+        let project = super::project::project_root(project)?;
+        let mut loader = Loader::open(&project, source_paths)?;
+        let args = read_arguments(args)?;
+        let bindings = ScriptBindings {
+            file: Value::String("NO_SOURCE_PATH".into()),
+            arguments: argument_list(args.clone()),
+        };
+        let path = loader
+            .load(self, namespace, None, &bindings.arguments, output, deadline)
+            .map_err(run_exit)?;
+        let Some(Value::Closure(closure)) = self.resolve_global(namespace, "-main", None) else {
+            return Err(RunError::new(
+                Phase::Execution,
+                format!("Namespace {namespace} needs a -main function"),
+            )
+            .at_file(path, None)
+            .with_exit_code(1));
+        };
+        vm::call_main(self, &bindings, output, deadline, closure.clone(), args).map_err(run_exit)
+    }
+
+    fn resolve_global<'a>(
+        &'a self,
+        namespace: &str,
+        name: &str,
+        bindings: Option<&'a ScriptBindings>,
+    ) -> Option<&'a Value> {
+        if namespace == "clojure.core" {
+            // Dynamic run bindings are owned by the caller, not by Engine.
+            return bindings?.resolve(name);
+        }
+        self.namespaces.get(namespace)?.vars.get(name)
     }
 
     fn eval_source(
@@ -140,12 +271,42 @@ impl Engine {
         source: &str,
         path: &str,
         conditionals: Conditionals<'_>,
-        script: Option<&ScriptBindings>,
+        script: Option<ScriptContext<'_>>,
         output: &mut dyn Write,
         deadline: Deadline,
     ) -> Result<Option<Value>, RunError> {
         deadline.check()?;
         let (forms, error) = read_prefix(source, conditionals);
+        if let Some(expected) = script.as_ref().and_then(|script| script.expected_namespace) {
+            match forms.first() {
+                Some(first) => {
+                    if let Some(declared) = loader::declaration_name(first) {
+                        if declared != expected {
+                            return Err(RunError::new(
+                                Phase::Load,
+                                format!("Expected namespace {expected}, found {declared}"),
+                            )
+                            .at_file(path.into(), Some(first.span)));
+                        }
+                    } else {
+                        return Err(RunError::new(
+                            Phase::Load,
+                            format!("Namespace file must begin with (ns {expected} ...)"),
+                        )
+                        .at_file(path.into(), Some(first.span)));
+                    }
+                }
+                None if error.is_none() => {
+                    return Err(RunError::new(
+                        Phase::Load,
+                        format!("Namespace file must begin with (ns {expected} ...)"),
+                    )
+                    .at_file(path.into(), None));
+                }
+                // Preserve the reader error below.
+                None => {}
+            }
+        }
         let mut eval = Evaluation {
             reader_namespace: self.namespace.clone(),
             engine: self,
@@ -155,6 +316,8 @@ impl Engine {
             locals: Vec::new(),
             deadline,
             script,
+            entered_namespace: false,
+            expansions: Rc::new(Expansion::default()),
         };
         let mut result = None;
         for form in &forms {
@@ -169,6 +332,50 @@ impl Engine {
         }
         deadline.check()?;
         Ok(result)
+    }
+}
+
+fn read_stdin_source(input: &mut dyn Read) -> Result<String, RunError> {
+    let error = |message| {
+        RunError::new(Phase::Load, message)
+            .at_file(STDIN_PATH.into(), None)
+            .with_exit_code(1)
+    };
+    let mut bytes = Vec::new();
+    input
+        .take((MAX_STDIN_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|why| error(format!("Cannot read stdin: {why}")))?;
+    if bytes.len() > MAX_STDIN_BYTES {
+        return Err(error("stdin source exceeds the 4 MiB limit".into()));
+    }
+    String::from_utf8(bytes)
+        .map_err(|why| error(format!("stdin source must be UTF-8: {}", why.utf8_error())))
+}
+
+fn read_arguments(args: &[OsString]) -> Result<Vec<Value>, RunError> {
+    args.iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(|text| Value::String(text.into()))
+                .ok_or_else(|| RunError::new(Phase::Selection, "Run arguments must be UTF-8"))
+        })
+        .collect()
+}
+
+fn argument_list(args: Vec<Value>) -> Value {
+    if args.is_empty() {
+        Value::Nil
+    } else {
+        Value::list(args).expect("a flat list of strings")
+    }
+}
+
+fn run_exit(error: RunError) -> RunError {
+    if error.exit_code().is_some() {
+        error
+    } else {
+        error.with_exit_code(1)
     }
 }
 
@@ -209,6 +416,12 @@ struct ScriptBindings {
     arguments: Value,
 }
 
+struct ScriptContext<'a> {
+    bindings: &'a ScriptBindings,
+    loader: &'a mut Loader,
+    expected_namespace: Option<&'a str>,
+}
+
 impl ScriptBindings {
     fn resolve(&self, name: &str) -> Option<&Value> {
         match name {
@@ -225,9 +438,11 @@ struct Evaluation<'a, 'session, 'log> {
     reader_namespace: Arc<str>,
     path: &'a str,
     output: &'log mut dyn Write,
-    locals: Vec<(&'a str, Value)>,
+    locals: Vec<(String, Value)>,
     deadline: Deadline,
-    script: Option<&'session ScriptBindings>,
+    script: Option<ScriptContext<'session>>,
+    entered_namespace: bool,
+    expansions: Rc<Expansion>,
 }
 
 enum Outcome {
@@ -235,8 +450,8 @@ enum Outcome {
     Recur(Vec<Value>),
 }
 
-impl<'a> Evaluation<'a, '_, '_> {
-    fn form(&mut self, form: &'a Form, top_level: bool) -> Result<Value, RunError> {
+impl Evaluation<'_, '_, '_> {
+    fn form(&mut self, form: &Form, top_level: bool) -> Result<Value, RunError> {
         match self.evaluate(form, top_level, None)? {
             Outcome::Value(value) => Ok(value),
             Outcome::Recur(_) => unreachable!("ordinary expressions cannot return a recur"),
@@ -245,23 +460,20 @@ impl<'a> Evaluation<'a, '_, '_> {
 
     fn evaluate(
         &mut self,
-        form: &'a Form,
+        form: &Form,
         top_level: bool,
         recur_arity: Option<usize>,
     ) -> Result<Outcome, RunError> {
         self.deadline.check()?;
         let value = match &form.kind {
-            Kind::Symbol(name) => self
-                .resolve(name)
-                .cloned()
-                .ok_or_else(|| self.error(form.span, format!("Unable to resolve symbol: {name}"))),
+            Kind::Symbol(name) => self.symbol_value(name, form.span),
             Kind::Quote(quoted) => self.quoted(quoted),
             Kind::List(items) => return self.call(form, items, top_level, recur_arity),
             Kind::Vector(items) => {
                 let items = self.values(items)?;
                 self.collection(form.span, Value::vector(items))
             }
-            Kind::Map(entries) => self.map(form.span, entries, false),
+            Kind::Map(entries) => self.map(form.span, entries),
             _ => self.scalar(form),
         }?;
         Ok(Outcome::Value(value))
@@ -283,12 +495,16 @@ impl<'a> Evaluation<'a, '_, '_> {
             Kind::String(value) => Value::String(value.as_str().into()),
             Kind::Keyword(value) => {
                 if let Some(name) = value.strip_prefix("::") {
-                    if name.contains('/') {
-                        return Err(
-                            self.error(form.span, "Parenox does not support keyword aliases")
-                        );
+                    if let Some((alias, name)) = name.split_once('/') {
+                        let namespace = self
+                            .namespace_alias(&self.reader_namespace, alias)
+                            .ok_or_else(|| {
+                                self.error(form.span, format!("Unknown keyword alias: {alias}"))
+                            })?;
+                        Value::keyword_parts(Some(namespace), name)
+                    } else {
+                        Value::keyword_parts(Some(&self.reader_namespace), name)
                     }
-                    Value::keyword_parts(Some(&self.reader_namespace), name)
                 } else {
                     Value::keyword(value.strip_prefix(':').unwrap_or(value))
                 }
@@ -303,7 +519,7 @@ impl<'a> Evaluation<'a, '_, '_> {
         })
     }
 
-    fn quoted(&mut self, form: &'a Form) -> Result<Value, RunError> {
+    fn quoted(&self, form: &Form) -> Result<Value, RunError> {
         self.deadline.check()?;
         match &form.kind {
             Kind::Symbol(name) => Ok(Value::Symbol(name.as_str().into())),
@@ -326,44 +542,32 @@ impl<'a> Evaluation<'a, '_, '_> {
                 };
                 self.collection(form.span, collection)
             }
-            Kind::Map(entries) => self.map(form.span, entries, true),
+            Kind::Map(entries) => {
+                let mut result = Vec::new();
+                for [key, value] in
+                    map_pairs(entries).map_err(|error| self.error(form.span, error))?
+                {
+                    let key_value = self.quoted(key)?;
+                    let value = self.quoted(value)?;
+                    check_map_key(&key_value).map_err(|error| self.error(key.span, error))?;
+                    result.push((key_value, value));
+                }
+                finish_map(result).map_err(|error| self.error(form.span, error))
+            }
             _ => self.scalar(form),
         }
     }
 
-    fn map(&mut self, span: Span, entries: &'a [Form], quoted: bool) -> Result<Value, RunError> {
-        let (pairs, []) = entries.as_chunks::<2>() else {
-            return Err(self.error(span, "Map literal requires key/value pairs"));
-        };
-        if pairs.len() > MAX_MAP_ENTRIES {
-            return Err(self.error(
-                span,
-                format!("Parenox supports up to {MAX_MAP_ENTRIES} entries in a map literal"),
-            ));
-        }
+    fn map(&mut self, span: Span, entries: &[Form]) -> Result<Value, RunError> {
+        let pairs = map_pairs(entries).map_err(|error| self.error(span, error))?;
         let mut result = Vec::with_capacity(pairs.len());
         for [key, value] in pairs {
-            let (key_value, value) = if quoted {
-                (self.quoted(key)?, self.quoted(value)?)
-            } else {
-                (self.form(key, false)?, self.form(value, false)?)
-            };
-            if !key_value.is_scalar_map_key() {
-                return Err(self.error(key.span, "Parenox supports scalar map keys"));
-            }
+            let key_value = self.form(key, false)?;
+            let value = self.form(value, false)?;
+            check_map_key(&key_value).map_err(|error| self.error(key.span, error))?;
             result.push((key_value, value));
         }
-        for (index, (key, _)) in result.iter().enumerate() {
-            if result[..index].iter().any(|(prior, _)| prior == key) {
-                let printed = if *key == Value::Nil {
-                    "null".to_owned()
-                } else {
-                    key.display(false).to_string()
-                };
-                return Err(self.error(span, format!("Duplicate key: {printed}")));
-            }
-        }
-        self.collection(span, Value::map(result))
+        finish_map(result).map_err(|error| self.error(span, error))
     }
 
     fn collection(&self, span: Span, value: Option<Value>) -> Result<Value, RunError> {
@@ -371,36 +575,99 @@ impl<'a> Evaluation<'a, '_, '_> {
     }
 
     fn resolve(&self, name: &str) -> Option<&Value> {
-        if let Some((namespace, local)) = name.split_once('/') {
-            if namespace == "clojure.core" {
-                return self.script?.resolve(local);
-            }
-            return self.engine.namespaces.get(namespace)?.get(local);
+        let (namespace, local) = symbol_location(name);
+        if namespace.is_none()
+            && let Some((_, value)) = self.locals.iter().rev().find(|(name, _)| name == local)
+        {
+            return Some(value);
         }
-        self.locals
-            .iter()
-            .rev()
-            .find_map(|(local, value)| (*local == name).then_some(value))
-            .or_else(|| {
-                self.engine
-                    .namespaces
-                    .get(&self.engine.namespace)?
-                    .get(name)
+        let target = namespace
+            .map(|name| {
+                self.namespace_alias(&self.engine.namespace, name)
+                    .unwrap_or(name)
             })
-            .or_else(|| self.script?.resolve(name))
+            .unwrap_or(&self.engine.namespace);
+        self.resolve_global(target, local).or_else(|| {
+            if namespace.is_none() && !self.core_excluded(local) {
+                self.script.as_ref()?.bindings.resolve(local)
+            } else {
+                None
+            }
+        })
     }
 
-    fn core_name(&self, symbol: &'a str) -> Option<&'a str> {
-        if let Some((namespace, name)) = symbol.split_once('/') {
-            return (namespace == "clojure.core").then_some(name);
+    fn resolve_global(&self, namespace: &str, name: &str) -> Option<&Value> {
+        self.engine.resolve_global(
+            namespace,
+            name,
+            self.script.as_ref().map(|script| script.bindings),
+        )
+    }
+
+    fn namespace_alias(&self, namespace: &str, alias: &str) -> Option<&str> {
+        self.engine
+            .namespaces
+            .get(namespace)?
+            .aliases
+            .get(alias)
+            .map(AsRef::as_ref)
+    }
+
+    fn find_macro(&self, name: &str) -> Option<&Arc<TemplateMacro>> {
+        let (namespace, local) = symbol_location(name);
+        let current = &self.engine.namespace;
+        let target = namespace
+            .map(|name| self.namespace_alias(current, name).unwrap_or(name))
+            .unwrap_or(current);
+        self.engine.namespaces.get(target)?.macros.get(local)
+    }
+
+    fn symbol_value(&self, name: &str, span: Span) -> Result<Value, RunError> {
+        if let Some(value) = self.resolve(name) {
+            return Ok(value.clone());
         }
-        self.resolve(symbol).is_none().then_some(symbol)
+        if self.find_macro(name).is_some() {
+            return Err(self.error(span, format!("Cannot take the value of macro {name}")));
+        }
+        if let Some(core) = self.core_reference(name).and_then(Builtin::named) {
+            return Ok(Value::Builtin(core));
+        }
+        Err(self.error(span, format!("Unable to resolve symbol: {name}")))
+    }
+
+    fn core_name<'name>(&self, symbol: &'name str) -> Option<&'name str> {
+        if symbol_location(symbol).0.is_none()
+            && (self.resolve(symbol).is_some() || self.find_macro(symbol).is_some())
+        {
+            return None;
+        }
+        self.core_reference(symbol)
+    }
+
+    // The evaluator and compiler have different lexical environments, but
+    // apply the same namespace filter after their local and Var lookups.
+    fn core_reference<'name>(&self, symbol: &'name str) -> Option<&'name str> {
+        match symbol_location(symbol) {
+            (Some("clojure.core"), name) => Some(name),
+            (None, name) if !self.core_excluded(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    fn core_excluded(&self, name: &str) -> bool {
+        // The JVM preinstalls ns in every namespace independent of refer.
+        name != "ns"
+            && self
+                .engine
+                .namespaces
+                .get(&self.engine.namespace)
+                .is_some_and(|namespace| namespace.core_exclusions.contains(name))
     }
 
     fn call(
         &mut self,
-        form: &'a Form,
-        items: &'a [Form],
+        form: &Form,
+        items: &[Form],
         top_level: bool,
         recur_arity: Option<usize>,
     ) -> Result<Outcome, RunError> {
@@ -410,7 +677,7 @@ impl<'a> Evaluation<'a, '_, '_> {
                 .map(Outcome::Value);
         };
         let Kind::Symbol(symbol) = &head.kind else {
-            return Err(self.error(head.span, "Parenox requires a named call target here"));
+            return self.dynamic_call(head, args, form.span);
         };
         match symbol.as_str() {
             "quote" => {
@@ -438,6 +705,7 @@ impl<'a> Evaluation<'a, '_, '_> {
             "do" => return self.body(args, top_level, recur_arity),
             "let*" => return self.binding_form(form.span, args, recur_arity, false),
             "loop*" => return self.binding_form(form.span, args, None, true),
+            "fn*" => return vm::compile(self, head.span, args, None).map(Outcome::Value),
             "recur" => {
                 recur::check_arity(recur_arity, args.len())
                     .map_err(|error| self.error(head.span, error))?;
@@ -446,12 +714,34 @@ impl<'a> Evaluation<'a, '_, '_> {
             "def" if top_level => return self.define(form.span, args).map(Outcome::Value),
             _ => {}
         }
+        if let Some(template) = self.find_macro(symbol).cloned()
+            && (symbol_location(symbol).0.is_some()
+                || !self.locals.iter().any(|(local, _)| local == symbol))
+        {
+            return self.expand(
+                Rewrite::User(symbol, template),
+                head.span,
+                args,
+                top_level,
+                recur_arity,
+            );
+        }
         let Some(core) = self.core_name(symbol) else {
-            return Err(self.error(head.span, format!("Parenox cannot call {symbol} here")));
+            return self.dynamic_call(head, args, form.span);
         };
         match core {
             "let" => self.binding_form(form.span, args, recur_arity, false),
             "loop" => self.binding_form(form.span, args, None, true),
+            "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
+            "defn" if top_level => self.define_function(head.span, args).map(Outcome::Value),
+            "defmacro" if top_level => self.define_macro(head.span, args).map(Outcome::Value),
+            "->" | "->>" => self.expand(
+                Rewrite::Thread(core == "->"),
+                head.span,
+                args,
+                top_level,
+                recur_arity,
+            ),
             "and" | "or" => self.short_circuit(args, core == "and", recur_arity),
             "when" | "when-not" => {
                 let Some((test, body)) = args.split_first() else {
@@ -499,13 +789,40 @@ impl<'a> Evaluation<'a, '_, '_> {
         }
     }
 
-    fn values(&mut self, forms: &'a [Form]) -> Result<Vec<Value>, RunError> {
+    fn expand(
+        &mut self,
+        rewrite: Rewrite<'_>,
+        span: Span,
+        args: &[Form],
+        top_level: bool,
+        recur_arity: Option<usize>,
+    ) -> Result<Outcome, RunError> {
+        let expansion = self.expansions.clone();
+        let guard = expansion.enter().map_err(|error| self.error(span, error))?;
+        let form = rewrite
+            .expand(&guard, args, span)
+            .map_err(|(span, error)| self.error(span, error))?;
+        self.evaluate(&form, top_level, recur_arity)
+    }
+
+    fn dynamic_call(
+        &mut self,
+        head: &Form,
+        args: &[Form],
+        span: Span,
+    ) -> Result<Outcome, RunError> {
+        let function = self.form(head, false)?;
+        let args = self.values(args)?;
+        vm::call(self, function, args, head.span, span, head.symbol()).map(Outcome::Value)
+    }
+
+    fn values(&mut self, forms: &[Form]) -> Result<Vec<Value>, RunError> {
         forms.iter().map(|form| self.form(form, false)).collect()
     }
 
     fn short_circuit(
         &mut self,
-        forms: &'a [Form],
+        forms: &[Form],
         and: bool,
         recur_arity: Option<usize>,
     ) -> Result<Outcome, RunError> {
@@ -527,7 +844,7 @@ impl<'a> Evaluation<'a, '_, '_> {
 
     fn body(
         &mut self,
-        forms: &'a [Form],
+        forms: &[Form],
         top_level: bool,
         recur_arity: Option<usize>,
     ) -> Result<Outcome, RunError> {
@@ -543,7 +860,7 @@ impl<'a> Evaluation<'a, '_, '_> {
     fn binding_form(
         &mut self,
         span: Span,
-        args: &'a [Form],
+        args: &[Form],
         recur_arity: Option<usize>,
         looping: bool,
     ) -> Result<Outcome, RunError> {
@@ -563,14 +880,20 @@ impl<'a> Evaluation<'a, '_, '_> {
         if looping {
             // Validate even a dead branch in the compiled loop body before
             // evaluating any initializer.
-            recur::validate_loop(pairs, body, |name| self.core_name(name).is_some())
-                .map_err(|(span, error)| self.error(span, error))?;
+            recur::validate_loop(
+                pairs,
+                body,
+                |name| self.resolve(name).is_some(),
+                |name| self.core_excluded(name),
+            )
+            .map_err(|(span, error)| self.error(span, error))?;
         }
         let scope = self.locals.len();
         let result = (|| {
             for [name, value] in pairs {
                 let value = self.form(value, false)?;
-                self.locals.push((binding_name(name).unwrap(), value));
+                self.locals
+                    .push((binding_name(name).unwrap().to_owned(), value));
             }
             if !looping {
                 return self.body(body, false, recur_arity);
@@ -595,35 +918,70 @@ impl<'a> Evaluation<'a, '_, '_> {
         result
     }
 
-    fn change_namespace(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
-        let [form] = args else {
-            return Err(self.error(span, "Parenox supports ns with a name and no clauses"));
-        };
-        let Kind::Symbol(name) = &form.kind else {
-            return Err(self.error(form.span, "ns requires a namespace symbol"));
-        };
-        if name.contains(['/', ':']) || name == "clojure.core" {
-            return Err(self.error(form.span, "Parenox requires a user namespace"));
-        }
-        let namespace: Arc<str> = name.as_str().into();
-        self.engine.namespaces.entry(namespace.clone()).or_default();
-        self.engine.namespace = namespace;
-        Ok(Value::Nil)
-    }
-
-    fn define(&mut self, span: Span, args: &'a [Form]) -> Result<Value, RunError> {
+    fn define(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
         let [name, value] = args else {
             return Err(self.error(span, "Parenox requires a name and initializer for def"));
         };
         let name = binding_name(name)
             .ok_or_else(|| self.error(name.span, "def requires a simple symbol"))?;
-        let value = self.form(value, false)?;
+        let value = if let Kind::List(items) = &value.kind
+            && let Some((head, args)) = items.split_first()
+            && head
+                .symbol()
+                .is_some_and(|symbol| symbol == "fn*" || self.core_name(symbol) == Some("fn"))
+        {
+            vm::compile(self, head.span, args, Some(name))?
+        } else {
+            self.form(value, false)?
+        };
+        Ok(self.set_var(name, value))
+    }
+
+    fn define_function(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
+        let Some((name, signature)) = args.split_first() else {
+            return Err(self.error(span, "defn requires a name and parameter vector"));
+        };
+        let name = binding_name(name)
+            .ok_or_else(|| self.error(name.span, "defn requires a simple symbol"))?;
+        let signature = if matches!(
+            signature.first().map(|form| &form.kind),
+            Some(Kind::String(_))
+        ) {
+            &signature[1..]
+        } else {
+            signature
+        };
+        if let Some(token) = signature.first()
+            && token.symbol().is_some()
+        {
+            return Err(self.error(token.span, "defn requires a parameter vector"));
+        }
+        let value = vm::compile(self, span, signature, Some(name))?;
+        Ok(self.set_var(name, value))
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) -> Value {
         let namespace = self.engine.namespace.clone();
-        self.engine
-            .namespaces
-            .get_mut(&namespace)
-            .unwrap()
-            .insert(name.into(), value);
+        let scope = self.engine.namespaces.get_mut(&namespace).unwrap();
+        scope.macros.remove(name);
+        scope.vars.insert(name.into(), value);
+        Value::Var {
+            namespace,
+            name: name.into(),
+        }
+    }
+
+    fn define_macro(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
+        let Some((name, signature)) = args.split_first() else {
+            return Err(self.error(span, "defmacro requires a name"));
+        };
+        let name = binding_name(name)
+            .ok_or_else(|| self.error(name.span, "defmacro requires a simple symbol"))?;
+        let template = TemplateMacro::define(self, signature, span)?;
+        let namespace = self.engine.namespace.clone();
+        let scope = self.engine.namespaces.get_mut(&namespace).unwrap();
+        scope.vars.remove(name);
+        scope.macros.insert(name.into(), Arc::new(template));
         Ok(Value::Var {
             namespace,
             name: name.into(),
@@ -640,4 +998,45 @@ fn binding_name(form: &Form) -> Option<&str> {
         return None;
     };
     (!name.contains('/') && name != "&").then_some(name)
+}
+
+fn symbol_location(name: &str) -> (Option<&str>, &str) {
+    if name != "/"
+        && let Some((namespace, local)) = name.split_once('/')
+    {
+        return (Some(namespace), local);
+    }
+    (None, name)
+}
+
+fn map_pairs(entries: &[Form]) -> Result<&[[Form; 2]], String> {
+    let (pairs, []) = entries.as_chunks::<2>() else {
+        return Err("Map literal requires key/value pairs".into());
+    };
+    if pairs.len() > MAX_MAP_ENTRIES {
+        return Err(format!(
+            "Parenox supports up to {MAX_MAP_ENTRIES} entries in a map literal"
+        ));
+    }
+    Ok(pairs)
+}
+
+fn check_map_key(key: &Value) -> Result<(), String> {
+    key.is_scalar_map_key()
+        .then_some(())
+        .ok_or_else(|| "Parenox supports scalar map keys".into())
+}
+
+fn finish_map(result: Vec<(Value, Value)>) -> Result<Value, String> {
+    for (index, (key, _)) in result.iter().enumerate() {
+        if result[..index].iter().any(|(prior, _)| prior == key) {
+            let printed = if *key == Value::Nil {
+                "null".to_owned()
+            } else {
+                key.display(false).to_string()
+            };
+            return Err(format!("Duplicate key: {printed}"));
+        }
+    }
+    Value::map(result).ok_or_else(|| "Parenox value nesting limit exceeded".into())
 }

@@ -16,6 +16,92 @@ fn check_has_machine_readable_output_and_meaningful_exit_codes() {
 }
 
 #[test]
+fn check_sarif_matches_json_diagnostics_in_single_file_and_project_checks() {
+    let executable = env!("CARGO_BIN_EXE_parenox");
+    for paths in [
+        &["examples/good.clj"][..],
+        &["examples/bad.clj"][..],
+        &["examples/good.clj", "examples/bad.clj"][..],
+    ] {
+        let run = |format| {
+            Command::new(executable)
+                .args(["check", "--format", format])
+                .args(paths)
+                .output()
+                .unwrap()
+        };
+        let json = run("json");
+        let sarif = run("sarif");
+        assert_eq!(json.status, sarif.status);
+        assert!(sarif.stderr.is_empty(), "{sarif:?}");
+        let project: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let sarif: serde_json::Value = serde_json::from_slice(&sarif.stdout).unwrap();
+        let report = &sarif["runs"][0];
+        assert_eq!(report["tool"]["driver"]["name"], "Parenox Type Checker");
+        assert_eq!(report["properties"]["parenoxComplete"], project["complete"]);
+
+        let files = project["files"]
+            .as_array()
+            .map_or_else(|| std::slice::from_ref(&project), Vec::as_slice);
+        let findings: Vec<_> = files
+            .iter()
+            .flat_map(|file| {
+                file["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(move |d| (&file["path"], d))
+            })
+            .collect();
+        let results = report["results"].as_array().unwrap();
+        assert_eq!(findings.len(), results.len(), "{report}");
+        for ((path, expected), actual) in findings.into_iter().zip(results) {
+            let location = &actual["locations"][0]["physicalLocation"];
+            assert_eq!(location["artifactLocation"]["uri"], *path);
+            assert_eq!(
+                location["region"]["startLine"],
+                expected["span"]["start"]["line"]
+            );
+            assert_eq!(
+                location["region"]["startColumn"],
+                expected["span"]["start"]["column"]
+            );
+            assert_eq!(actual["ruleId"], expected["code"]);
+            assert_eq!(actual["level"], expected["severity"]);
+            assert_eq!(actual["message"]["text"], expected["message"]);
+        }
+    }
+}
+
+#[test]
+fn check_sarif_keeps_coverage_warnings_when_they_do_not_fail_ci() {
+    let path = std::env::temp_dir().join(format!("parenox-sarif-gap-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let source = path.join("check.clj");
+    // The checker must report that it never executes the read-time form.
+    std::fs::write(&source, "#=(identity 1)").unwrap();
+    let check = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .args(["check", "--format", "sarif"])
+            .args(flags)
+            .arg(&source)
+            .output()
+            .unwrap()
+    };
+    let strict = check(&[]);
+    let allow = check(&["--allow-incomplete"]);
+    std::fs::remove_dir_all(path).unwrap();
+    assert_eq!(strict.status.code(), Some(1), "{strict:?}");
+    assert_eq!(allow.status.code(), Some(0), "{allow:?}");
+    assert_eq!(allow.stdout, strict.stdout);
+    let sarif: serde_json::Value = serde_json::from_slice(&allow.stdout).unwrap();
+    let run = &sarif["runs"][0];
+    assert_eq!(run["properties"]["parenoxComplete"], false);
+    assert_eq!(run["results"][0]["ruleId"], "PNX9001");
+    assert_eq!(run["results"][0]["level"], "warning");
+}
+
+#[test]
 fn repeated_extern_flags_load_every_file() {
     let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
         .args([

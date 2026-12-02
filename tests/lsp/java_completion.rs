@@ -109,6 +109,167 @@ fn watched_jar_replacement_refreshes_java_diagnostics_without_editing_source() {
 }
 
 #[test]
+fn manifest_classpath_overrides_and_symbol_order_select_the_java_surface() {
+    let fixture = Fixture::new("manifest java completion");
+    let root = &fixture.0;
+    let widget = "fixture/jvm/Widget";
+    let resource = "fixture/jvm/Widget.class";
+    let object = "java/lang/Object.class";
+    for (name, descriptor) in [("original.jar", "(Z)V"), ("replacement.jar", "(J)V")] {
+        write_archive(
+            &root.join(name),
+            [
+                (
+                    resource,
+                    widget_class_with_visit(widget, "count", true, descriptor),
+                ),
+                (object, class_file("java/lang/Object", true)),
+            ],
+        );
+    }
+    for (name, bytes) in [
+        (
+            resource,
+            widget_class_with_visit(widget, "count", true, "(J)V"),
+        ),
+        (object, class_file("java/lang/Object", true)),
+    ] {
+        let output = root.join("classes").join(name);
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(output, bytes).unwrap();
+    }
+    let manifest = root.join("deps.edn");
+    fs::write(
+        &manifest,
+        r#"{:paths ["src"] :deps {test/api {:local/root "original.jar"}}
+            :aliases {:directory {:classpath-overrides {test/api "classes"}}
+                      :jar {:classpath-overrides {test/api "replacement.jar"}}
+                      :empty {:classpath-overrides {test/api ""}}
+                      :missing {:classpath-overrides {test/api "missing.jar"}}
+                      :invalid {:classpath-overrides {test/api 1}}
+                      :transitive {:classpath-overrides {test/other "replacement.jar"}}
+                      :ordered {:replace-deps {test/api {:local/root "replacement.jar"}
+                                               test-extra/api {:local/root "original.jar"}}}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("classpath.txt"),
+        std::env::join_paths(["src", "replacement.jar"])
+            .unwrap()
+            .as_encoded_bytes(),
+    )
+    .unwrap();
+    let provider = root.join("src/provider.clj");
+    fs::write(&provider, "(ns provider) (defn greeting [] :hello)").unwrap();
+    let path = root.join("src/demo.clj");
+    let source = concat!(
+        "(ns demo (:require [provider :as p]) (:import [fixture.jvm Widget]))\n",
+        "(defn check-visit {:t/sig '[:-> t/any]} [] (Widget/visit true))\n",
+        "(p/greeting)\n",
+    );
+    fs::write(&path, source).unwrap();
+    let file = uri(&path);
+    let character = source.lines().nth(1).unwrap().find("Widget/visit").unwrap() + "Widget/".len();
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(root)}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure","text":source
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{
+            "textDocument":{"uri":file},"position":{"line":1,"character":character}
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{
+            "textDocument":{"uri":file},"position":{"line":2,"character":3}
+        }}),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let binary = Path::new(env!("CARGO_BIN_EXE_parenox"));
+    let probe = |child, code: Option<&str>, parameter: Option<&str>, warning: bool| {
+        let replies = transcript_with(child, &requests);
+        let findings = &replies
+            .iter()
+            .find(|msg| msg["method"] == "textDocument/publishDiagnostics")
+            .unwrap()["params"]["diagnostics"];
+        let codes: Vec<_> = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(codes, code.into_iter().collect::<Vec<_>>(), "{replies:?}");
+        let result = |id| &replies.iter().find(|msg| msg["id"] == id).unwrap()["result"];
+        let items = result(2)["items"].as_array().into_iter().flatten();
+        let details: Vec<_> = items
+            .filter(|item| item["label"] == "Widget/visit")
+            .filter_map(|item| item["detail"].as_str())
+            .collect();
+        match parameter {
+            Some(parameter) => {
+                assert!(details.contains(&parameter), "{details:?}");
+                let wrong = if parameter == "void (long)" {
+                    "void (boolean)"
+                } else {
+                    "void (long)"
+                };
+                assert!(!details.contains(&wrong), "{details:?}");
+            }
+            None => assert!(details.is_empty(), "{details:?}"),
+        }
+        assert_eq!(result(3)["uri"], uri(&provider), "{replies:?}");
+        let log = replies
+            .iter()
+            .find(|msg| msg["method"] == "window/logMessage");
+        assert_eq!(log.is_some(), warning, "{replies:?}");
+        if let Some(log) = log {
+            assert_eq!(log["params"]["type"], 2);
+            assert!(
+                log["params"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("use --classpath")
+            );
+        }
+    };
+
+    probe(
+        lsp_server_args(binary, ["lsp"]),
+        None,
+        Some("void (boolean)"),
+        false,
+    );
+    for alias in ["directory", "jar", "ordered"] {
+        probe(
+            lsp_server_args(binary, ["lsp", "--alias", alias]),
+            Some("PNX2322"),
+            Some("void (long)"),
+            false,
+        );
+    }
+    for (alias, warning) in [
+        ("empty", false),
+        ("missing", false),
+        ("invalid", true),
+        ("transitive", true),
+    ] {
+        probe(
+            lsp_server_args(binary, ["lsp", "--alias", alias]),
+            Some("PNX9001"),
+            None,
+            warning,
+        );
+    }
+    fs::write(manifest, "not a manifest").unwrap();
+    probe(
+        lsp_server_args(binary, ["lsp", "--classpath", "classpath.txt"]),
+        Some("PNX2322"),
+        Some("void (long)"),
+        false,
+    );
+}
+
+#[test]
 fn completes_static_java_members_from_jars_and_class_directories() {
     let fixture = Fixture::new("java completion");
     let class_path = "fixture/jvm/Widget.class";

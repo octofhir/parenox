@@ -4,7 +4,7 @@ use super::declarations::symbols_match;
 use super::externs::ExternalDeclaration;
 use super::multimethods::{CheckedMethodBodies, method_scope};
 use super::{Declarations, DeclaredValue, Globals, Model};
-use crate::checker::calls::is_modeled_string_member;
+use crate::checker::calls::{CORE_FORMAT, is_modeled_string_member};
 use crate::checker::{
     Checker, Env, Value,
     function_forms::{Clause, function_clauses, split_method_name},
@@ -83,6 +83,10 @@ impl Declarations {
                 .extend(checker.diagnostics.into_iter().filter(|diagnostic| {
                     matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
                         || (method && diagnostic.code == "PNX2554")
+                        || (diagnostic.code == "PNX2554"
+                            && diagnostic.contract.as_ref().is_some_and(|origin| {
+                                origin.kind == ContractKind::Builtin && origin.name == CORE_FORMAT
+                            }))
                         || retained_java_finding(diagnostic)
                         || retained_body_coverage(diagnostic)
                 }));
@@ -447,6 +451,7 @@ fn retained_body_coverage(diagnostic: &Diagnostic) -> bool {
                             | "clojure.core/reduce-kv"
                             | "clojure.core/reset!"
                             | "clojure.core/conj"
+                            | CORE_FORMAT
                     ))
         })
 }

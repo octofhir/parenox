@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 mod clojuredocs;
 #[path = "lsp/collections.rs"]
 mod collections;
+#[path = "lsp/completion_latency.rs"]
+mod completion_latency;
 #[path = "lsp/cond_to_if.rs"]
 mod cond_to_if;
 #[path = "lsp/contract_locations.rs"]
@@ -44,6 +46,10 @@ mod java_definition;
 mod java_type_hints;
 #[path = "lsp/keyword_refactor.rs"]
 mod keyword_refactor;
+#[path = "lsp/lint.rs"]
+mod lint;
+#[path = "lsp/lint_latency.rs"]
+mod lint_latency;
 #[path = "lsp/literal_require_definition.rs"]
 mod literal_require_definition;
 #[path = "lsp/local_hover.rs"]

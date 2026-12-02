@@ -7,7 +7,6 @@ mod require;
 use std::ops::Range;
 
 pub use dependencies::DependencyCompletions;
-use parenox_analysis::reader;
 use parenox_analysis::syntax::{SyntaxKind, SyntaxNode};
 use parenox_analysis::{ArgumentKeyword, LocalCompletion, Session};
 use parenox_classpath::JavaMemberKind;
@@ -218,20 +217,37 @@ fn local_item(local: &LocalCompletion<'_>, range: &Value) -> Value {
     item
 }
 
+/// Cursor and lossless syntax for the same source snapshot.
+pub struct CompletionPosition<'a> {
+    pub lines: &'a Lines<'a>,
+    pub syntax: &'a SyntaxNode,
+    pub offset: usize,
+}
+
 pub fn complete(
     session: &Session,
     path: &str,
     uri: &str,
-    lines: &Lines<'_>,
-    offset: usize,
+    position: CompletionPosition<'_>,
     snippets: bool,
     dependencies: &DependencyCompletions,
 ) -> Option<Value> {
     const LIMIT: usize = 60;
+    let CompletionPosition {
+        lines,
+        syntax,
+        offset,
+    } = position;
     let source = lines.source();
-    let node = reader::parse(source).syntax();
-    let Some(site) = Site::at(&node, offset) else {
-        if !gap_at(&node, offset) {
+    let Some(site) = Site::at(syntax, offset) else {
+        if let Some(target) = require::refer_gap(syntax, offset) {
+            let cursor = lines.position(offset)?;
+            let range = json!({"start":cursor,"end":cursor});
+            let items =
+                require::complete(session, path, target, "", &range, LIMIT + 1, dependencies);
+            return Some(completion_list(items, LIMIT));
+        }
+        if !gap_at(syntax, offset) {
             return None;
         }
         let locals = session.complete_local_gap(path, offset, LIMIT + 1)?;
@@ -247,7 +263,7 @@ pub fn complete(
     let prefix = &source[site.range.start..offset];
     let range =
         json!({"start": lines.position(site.range.start)?, "end": lines.position(site.range.end)?});
-    let mut items: Vec<_> = if let Some(target) = site.import {
+    let items: Vec<_> = if let Some(target) = site.import {
         import::complete(target, prefix, &range, LIMIT + 1, dependencies)
     } else if let Some(target) = site.require {
         require::complete(
@@ -394,9 +410,13 @@ pub fn complete(
             .take(LIMIT + 1)
             .collect()
     };
-    let incomplete = items.len() > LIMIT;
-    items.truncate(LIMIT);
-    Some(json!({"isIncomplete":incomplete,"items":items}))
+    Some(completion_list(items, LIMIT))
+}
+
+fn completion_list(mut items: Vec<Value>, limit: usize) -> Value {
+    let incomplete = items.len() > limit;
+    items.truncate(limit);
+    json!({"isIncomplete":incomplete,"items":items})
 }
 
 pub fn resolve_uri(item: &Value) -> Option<&str> {

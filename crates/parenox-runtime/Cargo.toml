@@ -7,5 +7,6 @@ license = "MIT OR Apache-2.0"
 description = "Clojure execution engines for Parenox"
 
 [dependencies]
+parenox-classpath = { path = "../parenox-classpath" }
 parenox-frontend = { path = "../parenox-frontend" }
 serde = { version = "1", features = ["derive"] }

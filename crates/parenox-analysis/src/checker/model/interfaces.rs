@@ -13,7 +13,7 @@ use crate::types::{Arity, Type};
 
 pub(super) type Contracts = BTreeMap<String, Contract>;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) enum VarInventory {
     #[default]
     DeclaredOnly,
@@ -27,7 +27,7 @@ impl VarInventory {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Exports {
     pub functions: Contracts,
     pub ordinary_dotted_functions: BTreeSet<String>,

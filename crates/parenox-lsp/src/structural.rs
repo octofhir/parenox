@@ -2,7 +2,6 @@
 use std::ops::Range as Bytes;
 
 use parenox_analysis::SourceSymbol;
-use parenox_analysis::reader;
 use parenox_analysis::syntax::{SyntaxKind, SyntaxNode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,13 +44,7 @@ pub fn folding_ranges<'a>(
         .collect()
 }
 
-pub fn selection_ranges(source: &str, edn: bool, positions: &[Position]) -> Vec<Value> {
-    let root = if edn {
-        reader::parse_edn(source)
-    } else {
-        reader::parse(source)
-    }
-    .syntax();
+pub fn selection_ranges(source: &str, root: &SyntaxNode, positions: &[Position]) -> Vec<Value> {
     let lines = Lines::new(source);
     positions
         .iter()
@@ -59,7 +52,7 @@ pub fn selection_ranges(source: &str, edn: bool, positions: &[Position]) -> Vec<
             let Some(offset) = lines.offset(position) else {
                 return json!({"range":Range {start:position, end:position}});
             };
-            let mut ranges = enclosing_ranges(&root, offset);
+            let mut ranges = enclosing_ranges(root, offset);
             if ranges.is_empty() {
                 ranges.push(offset..offset);
             }

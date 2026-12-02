@@ -1,9 +1,23 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Duration;
 
 use parenox_runtime::Engine;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+const CLOSURES: &str = include_str!("fixtures/native-closures.clj");
+const CLOSURES_OUTPUT: &str = concat!(
+    "[12 \"outer\" \"inner\" true false]\n",
+    "[3000 10 {:answer 42}]\n3\n",
+    ":target\n:argument-one\n:argument-two\n[:callee 1 2]\n8\n"
+);
+const MAIN_OUTPUT: &str = concat!(
+    ":loaded-base\n",
+    "[:load \"demo/entry_point.cljc\" (\"two words\" \"--flag\")]\n",
+    "[:main 18 \"two words\" \"--flag\" (\"two words\" \"--flag\") \"NO_SOURCE_PATH\"]\n"
+);
 
 struct Project(PathBuf);
 
@@ -13,14 +27,30 @@ impl Project {
             std::env::temp_dir().join(format!("parenox own run {name} {}", std::process::id()));
         fs::create_dir(&path).unwrap();
         fs::create_dir(path.join("empty")).unwrap();
-        // The built-in runtime must not read the project's dependency manifest.
-        fs::write(path.join("deps.edn"), "not EDN!!!").unwrap();
         Self(path)
     }
 
     fn file(&self, name: &str, text: &str) -> PathBuf {
         let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn jar(
+        &self,
+        name: &str,
+        entries: &[(&str, &[u8])],
+        compression: CompressionMethod,
+    ) -> PathBuf {
+        let path = self.0.join(name);
+        let mut archive = ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = SimpleFileOptions::default().compression_method(compression);
+        for &(name, bytes) in entries {
+            archive.start_file(name, options).unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        archive.finish().unwrap();
         path
     }
 
@@ -35,6 +65,845 @@ impl Project {
             .output()
             .unwrap()
     }
+}
+
+fn multi_file_project(name: &str) -> Project {
+    let project = Project::new(name);
+    for (name, source) in [
+        ("main.clj", include_str!("fixtures/native-project/main.clj")),
+        (
+            "src/demo/calculator.clj",
+            include_str!("fixtures/native-project/src/demo/calculator.clj"),
+        ),
+        (
+            "src/demo/base_math.cljc",
+            include_str!("fixtures/native-project/src/demo/base_math.cljc"),
+        ),
+    ] {
+        project.file(name, source);
+    }
+    project
+}
+
+#[test]
+fn loads_explicit_namespaces_once_and_resolves_aliases_inside_closures() {
+    let project = multi_file_project("local namespaces");
+    let native = project.run(&["--src-path", "src", "main.clj"]);
+    assert!(native.status.success(), "{native:?}");
+    assert!(native.stderr.is_empty(), "{native:?}");
+    assert_eq!(
+        native.stdout,
+        b":loaded-base\n[9 9 :demo.base-math/result :demo.calculator/result]\n"
+    );
+    let missing = project.run(&["main.clj"]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(missing.stdout.is_empty(), "{missing:?}");
+    let error = String::from_utf8_lossy(&missing.stderr);
+    assert!(error.contains("main.clj:2:"), "{error}");
+    assert!(
+        error.contains("Cannot find namespace demo.calculator"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "requires the Clojure CLI and pinned JVM Clojure"]
+fn multi_file_project_matches_the_pinned_jvm() {
+    let project = multi_file_project("JVM local namespace parity");
+    project.file(
+        "deps.edn",
+        &format!("{{:paths [\"src\"] {}", &include_str!("../deps.edn")[1..]),
+    );
+    let own = project.run(&["main.clj"]);
+    let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&project.0)
+        .args(["run", "main.clj"])
+        .output()
+        .unwrap();
+    assert!(jvm.status.success(), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout);
+    assert_eq!(own.stderr, jvm.stderr);
+}
+
+fn manifest_project(name: &str) -> Project {
+    let project = multi_file_project(name);
+    for (name, source) in [
+        ("deps.edn", include_str!("fixtures/native-project/deps.edn")),
+        (
+            "deps-main.clj",
+            include_str!("fixtures/native-project/deps-main.clj"),
+        ),
+        (
+            "dev/demo/dev.clj",
+            include_str!("fixtures/native-project/dev/demo/dev.clj"),
+        ),
+        (
+            "dev/demo/entry_point.cljc",
+            include_str!("fixtures/native-project/dev/demo/entry_point.cljc"),
+        ),
+        (
+            "libs/extra/deps.edn",
+            include_str!("fixtures/native-project/libs/extra/deps.edn"),
+        ),
+        (
+            "libs/extra/src/demo/extra.clj",
+            include_str!("fixtures/native-project/libs/extra/src/demo/extra.clj"),
+        ),
+        (
+            "libs/shared/deps.edn",
+            include_str!("fixtures/native-project/libs/shared/deps.edn"),
+        ),
+        (
+            "libs/shared/src/demo/shared.cljc",
+            include_str!("fixtures/native-project/libs/shared/src/demo/shared.cljc"),
+        ),
+    ] {
+        project.file(name, source);
+    }
+    project
+}
+
+#[test]
+fn reads_the_manifest_by_default_but_explicit_source_roots_bypass_it() {
+    let project = multi_file_project("manifest lookup");
+    project.file("deps.edn", "{");
+    let broken = project.run(&["main.clj"]);
+    assert_eq!(broken.status.code(), Some(2), "{broken:?}");
+    assert!(broken.stdout.is_empty(), "{broken:?}");
+    assert!(
+        String::from_utf8_lossy(&broken.stderr).contains("deps.edn:1:"),
+        "{broken:?}"
+    );
+
+    let explicit = project.run(&["--src-path", "src", "main.clj"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert!(explicit.stderr.is_empty(), "{explicit:?}");
+    assert_eq!(
+        explicit.stdout,
+        b":loaded-base\n[9 9 :demo.base-math/result :demo.calculator/result]\n"
+    );
+}
+
+#[test]
+fn loads_edn_paths_aliases_and_transitive_local_libs_without_java() {
+    let project = manifest_project("native deps fixture");
+    let own = project.run(&["--alias", "dev", "deps-main.clj"]);
+    assert!(own.status.success(), "{own:?}");
+    assert_eq!(own.stdout, b":loaded-base\n18\n");
+    assert!(own.stderr.is_empty(), "{own:?}");
+
+    let unselected = project.run(&["deps-main.clj"]);
+    assert_eq!(unselected.status.code(), Some(1), "{unselected:?}");
+    let error = String::from_utf8_lossy(&unselected.stderr);
+    assert!(error.contains("Cannot find namespace demo.dev"), "{error}");
+}
+
+#[test]
+#[ignore = "requires the Clojure CLI and pinned JVM Clojure"]
+fn native_deps_project_matches_the_pinned_jvm() {
+    let project = manifest_project("JVM deps parity");
+    let own = project.run(&["--alias", "dev", "deps-main.clj"]);
+    let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&project.0)
+        .args(["run", "--alias", "dev", "deps-main.clj"])
+        .output()
+        .unwrap();
+    assert!(jvm.status.success(), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout);
+    assert_eq!(own.stderr, jvm.stderr);
+}
+
+#[test]
+fn runs_a_namespace_main_with_automatic_manifest_paths_and_positional_arguments() {
+    let project = manifest_project("main namespace");
+    let result = project.run(&[
+        "--alias",
+        "dev",
+        "--main",
+        "demo.entry-point",
+        "--",
+        "two words",
+        "--flag",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, MAIN_OUTPUT.as_bytes());
+    assert!(result.stderr.is_empty(), "{result:?}");
+
+    let missing_alias = project.run(&["--main", "demo.entry-point"]);
+    assert_eq!(missing_alias.status.code(), Some(1), "{missing_alias:?}");
+    assert!(missing_alias.stdout.is_empty(), "{missing_alias:?}");
+    assert!(
+        String::from_utf8_lossy(&missing_alias.stderr)
+            .contains("Cannot find namespace demo.entry-point"),
+        "{missing_alias:?}"
+    );
+}
+
+#[test]
+fn runs_the_last_main_alias_with_defaults_before_cli_arguments() {
+    let project = Project::new("alias main");
+    project.file(
+        "deps.edn",
+        r#"{:paths []
+            :aliases
+            {:paths-and-old-main {:extra-paths ["app"] :main-opts ["-e" "(prn :old)"]}
+             :run {:main-opts ["-m" "demo.app" "" "from alias"]}
+             :paths-only {:extra-paths ["other"]}}}"#,
+    );
+    project.file(
+        "app/demo/app.clj",
+        "(ns demo.app) (defn -main [a b c d] (prn [a b c d *command-line-args*]))",
+    );
+    let output = project.run(&[
+        "--alias",
+        "paths-and-old-main",
+        "--alias",
+        ":run",
+        "--alias",
+        "paths-only",
+        "--",
+        "λ",
+        "--flag",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        "[\"\" \"from alias\" \"λ\" \"--flag\" (\"\" \"from alias\" \"λ\" \"--flag\")]\n"
+            .as_bytes()
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn rejects_unsupported_alias_entry_points_before_resolving_dependencies() {
+    let project = Project::new("alias entry selection");
+    project.file(
+        "deps.edn",
+        r#"{:mvn/local-repo "repository"
+            :mvn/repos {"central" {:url "file:/unused"}}
+            :deps {example/missing {:mvn/version "1.2.3"}}
+            :aliases {:paths-only {:extra-paths ["app"]}
+                      :run {:main-opts ["-m" "demo.app"]}
+                      :expressions {:main-opts ["-e" "(prn :unexpected)"]}
+                      :missing-ns {:main-opts ["-m"]}
+                      :bad-ns {:main-opts ["-m" "demo/app"]}
+                      :bad-args {:main-opts ["-m" "demo.app" 3]}
+                      :not-a-vector {:main-opts ("-m" "demo.app")}}}"#,
+    );
+    project.file("script.clj", "(prn :unexpected)");
+    for args in [
+        &["--alias", "paths-only"][..],
+        &["--alias", "run", "--alias", "expressions"],
+        &["--alias", "missing-ns"],
+        &["--alias", "bad-ns"],
+        &["--alias", "bad-args"],
+        &["--alias", "not-a-vector"],
+        &["--alias", "run", "script.clj"],
+        &["--alias", "run", "--main", "demo.other"],
+    ] {
+        let output = project.run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(":main-opts"), "{args:?}: {error}");
+        assert!(!error.contains("example/missing"), "{args:?}: {error}");
+    }
+    assert!(!project.0.join("repository").exists());
+}
+
+#[test]
+#[ignore = "requires the Clojure CLI and pinned JVM Clojure"]
+fn namespace_main_matches_the_pinned_jvm() {
+    let project = manifest_project("JVM namespace main");
+    for (args, code) in [(&["--", "two words", "--flag"][..], 0), (&[][..], 1)] {
+        let args = [&["--alias", "dev", "--main", "demo.entry-point"], args].concat();
+        let own = project.run(&args);
+        let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(&project.0)
+            .arg("run")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(jvm.status.code(), Some(code), "{jvm:?}");
+        assert_eq!(own.status, jvm.status, "{own:?}");
+        assert_eq!(own.stdout, jvm.stdout);
+        if code == 0 {
+            assert_eq!(own.stderr, jvm.stderr);
+        } else {
+            assert!(String::from_utf8_lossy(&own.stderr).contains("Wrong number of args (0)"));
+            assert!(String::from_utf8_lossy(&jvm.stderr).contains("Wrong number of args (0)"));
+        }
+    }
+}
+
+#[test]
+fn reports_invalid_main_targets_and_execution_locations() {
+    let project = Project::new("main namespace failures");
+    project.file("src/demo/not_main.clj", "(ns demo.not-main) (def value 42)");
+    project.file(
+        "src/demo/not_callable.clj",
+        "(ns demo.not-callable) (def -main 42)",
+    );
+    project.file(
+        "src/demo/wrong_ns.clj",
+        "(ns demo.different) (prn :unexpected)",
+    );
+    project.file(
+        "src/demo/wrong_arity.clj",
+        "(ns demo.wrong-arity) (defn -main [x] (prn x))",
+    );
+    project.file(
+        "src/demo/failure.clj",
+        "(ns demo.failure)\n(defn -main []\n  (inc nil))",
+    );
+    for (name, code, message) in [
+        ("demo/not-main", 2, "Expected a local Clojure namespace"),
+        ("nil", 2, "Expected a local Clojure namespace"),
+        ("demo.missing", 1, "Cannot find namespace demo.missing"),
+        (
+            "demo.not-main",
+            1,
+            "Namespace demo.not-main needs a -main function",
+        ),
+        (
+            "demo.not-callable",
+            1,
+            "Namespace demo.not-callable needs a -main function",
+        ),
+        (
+            "demo.wrong-ns",
+            1,
+            "Expected namespace demo.wrong-ns, found demo.different",
+        ),
+        (
+            "demo.wrong-arity",
+            1,
+            "Wrong number of args (0) passed to: -main",
+        ),
+        ("demo.failure", 1, "src/demo/failure.clj:3:3: Expected Long"),
+    ] {
+        let result = project.run(&["--src-path", "src", "--main", name]);
+        assert_eq!(result.status.code(), Some(code), "{name}: {result:?}");
+        assert!(result.stdout.is_empty(), "{name}: {result:?}");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+#[test]
+fn observes_the_run_deadline_inside_namespace_main() {
+    let project = Project::new("main namespace deadline");
+    project.file(
+        "src/demo/main.clj",
+        "(ns demo.main) (defn -main [] (recur))",
+    );
+    let result = project.run(&[
+        "--src-path",
+        "src",
+        "--timeout-ms",
+        "25",
+        "--main",
+        "demo.main",
+    ]);
+    assert_eq!(result.status.code(), Some(124), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("timed out"),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn validates_effective_deps_after_selected_alias_composition() {
+    let project = Project::new("effective native deps");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn lib/source)",
+    );
+    project.file("local/deps.edn", "{:paths [\"sources\"]}");
+    project.file(
+        "local/sources/demo/lib.clj",
+        "(ns demo.lib) (def source :local)",
+    );
+    project.file("override/deps.edn", "{:paths [\"src\"]}");
+    project.file(
+        "override/src/demo/lib.clj",
+        "(ns demo.lib) (def source :override)",
+    );
+    project.file(
+        "deps.edn",
+        r#"{:paths []
+            :deps {demo/lib {:mvn/version "0.0.0"}}
+            :aliases
+            {:portable {:extra-deps {demo/lib {:local/root "local"}}}
+             :replace {:replace-deps {demo/lib {:local/root "local"}}}
+             :override {:extra-deps {demo/lib {:local/root "override"}}}
+             :unused {:extra-deps {demo/unavailable {:git/url "https://example.invalid/repo" :git/sha "abc"}}}}}"#,
+    );
+    let base = project.run(&["main.clj"]);
+    assert_eq!(base.status.code(), Some(2), "{base:?}");
+    assert!(
+        String::from_utf8_lossy(&base.stderr).contains("Maven cache is not configured"),
+        "{base:?}"
+    );
+    for (aliases, expected) in [
+        (&["--alias", "portable"][..], &b":local\n"[..]),
+        (&["--alias", ":replace"][..], &b":local\n"[..]),
+        (
+            &["--alias", "replace", "--alias", "override"][..],
+            &b":override\n"[..],
+        ),
+    ] {
+        let output = project.run(&[aliases, &["main.clj"]].concat());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected);
+    }
+}
+
+#[test]
+fn rejects_unsupported_manifest_dependencies_before_script_effects() {
+    let project = Project::new("unsupported native deps");
+    project.file("main.clj", "(prn :unexpected)");
+    project.file("lib.bin", "");
+    for (manifest, args, expected) in [
+        (
+            "{:deps {test/lib {:git/url \"https://example.invalid/repo\" :git/sha \"abc\"}}}",
+            &["main.clj"][..],
+            "Unsupported native dependency test/lib",
+        ),
+        (
+            "{:deps {org.clojure/clojure {:mvn/version \"1.12.0\"}}}",
+            &["main.clj"],
+            "Unsupported native dependency org.clojure/clojure",
+        ),
+        (
+            "{:deps {org.clojure/clojure {:mvn/version \"1.13.0-alpha11\" :exclusions [foo/bar]}}}",
+            &["main.clj"],
+            "Unsupported native dependency org.clojure/clojure",
+        ),
+        (
+            "{:deps {test/lib {:local/root \"lib.bin\"}}}",
+            &["main.clj"],
+            "must be a source directory",
+        ),
+        (
+            "{:deps {test/lib {:local/root \"local\" :deps/manifest :pom}}}",
+            &["main.clj"],
+            "Unsupported native dependency test/lib",
+        ),
+        (
+            "{:aliases {:dev {:classpath-overrides {test/lib \"src\"}}}}",
+            &["--alias", "dev", "main.clj"],
+            "does not support alias setting :classpath-overrides",
+        ),
+    ] {
+        project.file("deps.edn", manifest);
+        let result = project.run(args);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty(), "{result:?}");
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("deps.edn:1:") && error.contains(expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn rejects_cycles_and_conflicting_roots_in_the_local_dependency_graph() {
+    let project = Project::new("cyclic native deps");
+    project.file("main.clj", "(prn :unexpected)");
+    project.file(
+        "deps.edn",
+        "{:deps {demo/a {:local/root \"a\"} demo/b {:local/root \"b\"}}}",
+    );
+    project.file("a/deps.edn", "{:deps {demo/b {:local/root \"../b\"}}}");
+    project.file("b/deps.edn", "{:deps {demo/a {:local/root \"../a\"}}}");
+    let cycle = project.run(&["main.clj"]);
+    assert_eq!(cycle.status.code(), Some(2), "{cycle:?}");
+    let error = String::from_utf8_lossy(&cycle.stderr);
+    assert!(
+        error.contains("b/deps.edn:1:") && error.contains("Cyclic local dependency demo/a"),
+        "{error}"
+    );
+
+    project.file("b/deps.edn", "{}");
+    project.file("a/deps.edn", "{:deps {demo/b {:local/root \"../b2\"}}}");
+    project.file("b2/deps.edn", "{}");
+    let conflict = project.run(&["main.clj"]);
+    assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("Conflicting local roots for demo/b"),
+        "{error}"
+    );
+}
+
+#[test]
+fn orders_manifest_roots_before_local_libs_and_direct_libs_before_transitive_libs() {
+    let project = Project::new("native dependency root precedence");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn lib/source)",
+    );
+    project.file(
+        "deps.edn",
+        "{:paths [\"project\"] :deps {demo/a {:local/root \"a\"} demo/b {:local/root \"b\"}}}",
+    );
+    project.file(
+        "a/deps.edn",
+        "{:paths [\"src\"] :deps {demo/shared {:local/root \"../shared\"}}}",
+    );
+    project.file("b/deps.edn", "{:paths [\"src\"]}");
+    project.file("shared/deps.edn", "{:paths [\"src\"]}");
+    project.file(
+        "shared/src/demo/lib.clj",
+        "(ns demo.lib) (def source :transitive)",
+    );
+    project.file("b/src/demo/lib.clj", "(ns demo.lib) (def source :direct-b)");
+
+    let direct = project.run(&["main.clj"]);
+    assert!(direct.status.success(), "{direct:?}");
+    assert_eq!(direct.stdout, b":direct-b\n");
+    project.file("a/src/demo/lib.clj", "(ns demo.lib) (def source :direct-a)");
+    let same_depth = project.run(&["main.clj"]);
+    assert!(same_depth.status.success(), "{same_depth:?}");
+    assert_eq!(same_depth.stdout, b":direct-a\n");
+    project.file(
+        "project/demo/lib.clj",
+        "(ns demo.lib) (def source :project)",
+    );
+    let project_sources = project.run(&["main.clj"]);
+    assert!(project_sources.status.success(), "{project_sources:?}");
+    assert_eq!(project_sources.stdout, b":project\n");
+}
+
+#[test]
+fn native_manifest_orders_same_depth_libs_by_namespace_before_name() {
+    let project = Project::new("native library symbol precedence");
+    project.file(
+        "deps.edn",
+        r#"{:paths [] :deps {vendor/counter {:local/root "first"}
+                             vendor-extra/counter {:local/root "second"}}}"#,
+    );
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require demo.choose)) (prn demo.choose/result)",
+    );
+    for (root, source) in [("first", ":first"), ("second", ":second")] {
+        project.file(&format!("{root}/deps.edn"), r#"{:paths ["src"]}"#);
+        project.file(
+            &format!("{root}/src/demo/choose.clj"),
+            &format!("(ns demo.choose) (def result {source})"),
+        );
+    }
+    let output = project.run(&["--offline", "main.clj"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b":first\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn searches_for_clj_before_cljc_and_respects_root_order() {
+    let project = Project::new("namespace precedence");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn lib/source)",
+    );
+    project.file("first/demo/lib.cljc", "(ns demo.lib) (def source :cljc)");
+    project.file(
+        "second/demo/lib.clj",
+        "(ns demo.lib) (def source :second-clj)",
+    );
+    let first = project.run(&["--src-path", "first", "--src-path", "second", "main.clj"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(first.stdout, b":second-clj\n");
+
+    project.file(
+        "first/demo/lib.clj",
+        "(ns demo.lib) (def source :first-clj)",
+    );
+    let first = project.run(&["--src-path", "first", "--src-path", "second", "main.clj"]);
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(first.stdout, b":first-clj\n");
+}
+
+#[test]
+fn runs_archived_main_and_source_only_dependencies_without_java() {
+    let project = Project::new("source jar main");
+    project.jar(
+        "application.jar",
+        &[
+            ("demo/main__init.class", b"not a JVM class"),
+            (
+                "demo/main.cljc",
+                br#"(ns demo.main (:require [demo.lib :as lib]))
+(prn [:loaded *file*])
+(defn -main [x] (prn [(lib/score #?(:clj 3 :default 100)) x]))"#,
+            ),
+            ("demo/lib.clj", b"(ns demo.lib) (defn score [x] (+ x 39))"),
+        ],
+        CompressionMethod::Deflated,
+    );
+    let output = project.run(&[
+        "--src-path",
+        "application.jar",
+        "--main",
+        "demo.main",
+        "--",
+        "λ",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        "[:loaded \"demo/main.cljc\"]\n[42 \"λ\"]\n".as_bytes()
+    );
+
+    project.jar(
+        "class-only.jar",
+        &[("demo/main__init.class", b"not a JVM class")],
+        CompressionMethod::Stored,
+    );
+    let output = project.run(&["--src-path", "class-only.jar", "--main", "demo.main"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Cannot find namespace demo.main"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn prefers_clj_globally_and_respects_directory_archive_order_for_same_extension() {
+    let project = Project::new("mixed source precedence");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn lib/source)",
+    );
+    project.file(
+        "src/demo/lib.cljc",
+        "(ns demo.lib) (def source :directory-cljc)",
+    );
+    project.jar(
+        "lib.jar",
+        &[("demo/lib.clj", b"(ns demo.lib) (def source :jar-clj)")],
+        CompressionMethod::Stored,
+    );
+    let directory_first = ["--src-path", "src", "--src-path", "lib.jar", "main.clj"];
+    let output = project.run(&directory_first);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b":jar-clj\n");
+
+    project.file(
+        "src/demo/lib.clj",
+        "(ns demo.lib) (def source :directory-clj)",
+    );
+    let output = project.run(&directory_first);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b":directory-clj\n");
+    let output = project.run(&["--src-path", "lib.jar", "--src-path", "src", "main.clj"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b":jar-clj\n");
+}
+
+#[test]
+fn rejects_bad_archive_members_instead_of_falling_through_to_later_roots() {
+    let project = Project::new("source jar errors");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn :unexpected)",
+    );
+    project.file("fallback/demo/lib.clj", "(ns demo.lib)");
+    project.file("broken.jar", "not a ZIP file");
+    project.jar(
+        "invalid-text.jar",
+        &[("demo/lib.clj", b"\xff")],
+        CompressionMethod::Stored,
+    );
+    let large = vec![b' '; 4 * 1024 * 1024 + 1];
+    project.jar(
+        "too-large.jar",
+        &[("demo/lib.clj", &large)],
+        CompressionMethod::Deflated,
+    );
+    let stored_source = b"(ns demo.lib) (def source :crc-payload)";
+    let path = project.jar(
+        "bad-crc.jar",
+        &[("demo/lib.clj", stored_source)],
+        CompressionMethod::Stored,
+    );
+    // Keep a valid central directory but corrupt the stored source payload.
+    let mut bytes = fs::read(&path).unwrap();
+    let offset = bytes
+        .windows(stored_source.len())
+        .position(|w| w == stored_source)
+        .unwrap();
+    bytes[offset + stored_source.len() - 3] ^= 1;
+    fs::write(path, bytes).unwrap();
+
+    for (name, error) in [
+        ("broken.jar", "cannot open source jar"),
+        ("invalid-text.jar", "archive source is not utf-8"),
+        ("too-large.jar", "archive source exceeds 4194304 bytes"),
+        ("bad-crc.jar", "checksum"),
+    ] {
+        let output = project.run(&["--src-path", name, "--src-path", "fallback", "main.clj"]);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("main.clj:1:")
+                && stderr.contains(name)
+                && stderr.to_lowercase().contains(error),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn reports_source_spans_inside_archived_functions() {
+    let project = Project::new("source jar location");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (lib/fail)",
+    );
+    project.jar(
+        "lib.jar",
+        &[(
+            "demo/lib.clj",
+            b"(ns demo.lib)\n(defn fail []\n  (inc nil))",
+        )],
+        CompressionMethod::Stored,
+    );
+    let output = project.run(&["--src-path", "lib.jar", "main.clj"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("lib.jar!/demo/lib.clj:3:3: Expected Long"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn rejects_malformed_namespaces_before_running_their_bodies() {
+    let project = Project::new("malformed namespaces");
+    project.file("src/demo/lib.clj", "(ns demo.lib) (prn :should-not-load)");
+    for (source, expected) in [
+        (
+            "(ns demo.main (:require [demo.lib :as lib]) (:import java.lang.Math))",
+            "supports only :require and :refer-clojure",
+        ),
+        (
+            "(ns demo.main (:require [demo.lib :refer [x]]))",
+            "requires namespace, [namespace], or [namespace :as alias]",
+        ),
+        (
+            "(ns demo.main (:require [..demo.lib :as lib]))",
+            "requires a local namespace name",
+        ),
+        (
+            "(ns demo.main (:require [demo.lib :as duplicate] [demo.other :as duplicate]))",
+            "Alias duplicate already refers to demo.lib",
+        ),
+    ] {
+        project.file("main.clj", source);
+        let output = project.run(&["--src-path", "src", "main.clj"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+    }
+
+    project.file("main.clj", "(ns demo.main (:require [demo.lib :as lib]))");
+    for (source, expected) in [
+        (
+            "(prn :before-ns) (ns demo.lib)",
+            "must begin with (ns demo.lib",
+        ),
+        (
+            "(ns demo.wrong) (prn :after-ns)",
+            "Expected namespace demo.lib, found demo.wrong",
+        ),
+        (
+            "(ns demo.lib)\n(ns demo.other) (prn :after-ns)",
+            "may declare ns only once",
+        ),
+    ] {
+        project.file("src/demo/lib.clj", source);
+        let output = project.run(&["--src-path", "src", "main.clj"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("src/demo/lib.clj:") && error.contains(expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn reports_cycles_and_library_errors_at_the_require_site_or_definition() {
+    let project = Project::new("require failures");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.a :as a])) (a/boom)",
+    );
+    project.file("src/demo/a.clj", "(ns demo.a (:require [demo.b :as b]))");
+    project.file("src/demo/b.clj", "(ns demo.b (:require [demo.a :as a]))");
+    let cycle = project.run(&["--src-path", "src", "main.clj"]);
+    assert_eq!(cycle.status.code(), Some(1), "{cycle:?}");
+    let error = String::from_utf8_lossy(&cycle.stderr);
+    assert!(error.contains("src/demo/b.clj:1:"), "{error}");
+    assert!(
+        error.contains("demo.main -> demo.a -> demo.b -> demo.a"),
+        "{error}"
+    );
+
+    project.file("src/demo/a.clj", "(ns demo.a)\n(defn boom [] (inc nil))");
+    let execution = project.run(&["--src-path", "src", "main.clj"]);
+    assert_eq!(execution.status.code(), Some(1), "{execution:?}");
+    let error = String::from_utf8_lossy(&execution.stderr);
+    assert!(error.contains("src/demo/a.clj:2:15"), "{error}");
+    assert!(error.contains("Expected Long"), "{error}");
+}
+
+#[test]
+fn observes_the_script_deadline_while_loading_a_dependency() {
+    let project = Project::new("namespace deadline");
+    project.file(
+        "main.clj",
+        "(ns demo.main (:require [demo.lib :as lib])) (prn :done)",
+    );
+    project.file(
+        "src/demo/lib.clj",
+        "(ns demo.lib) (loop [i 0] (if (< i 1) (recur i) i))",
+    );
+    let output = project.run(&["--src-path", "src", "--timeout-ms", "25", "main.clj"]);
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("timed out"),
+        "{output:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn does_not_follow_a_namespace_resource_outside_its_explicit_root() {
+    let project = Project::new("escaped dependency");
+    project.file("main.clj", "(ns demo.main (:require [demo.lib :as lib]))");
+    let outside = project.file("private/lib.clj", "(ns demo.lib) (prn :outside)");
+    let inside = project.0.join("src/demo");
+    fs::create_dir_all(&inside).unwrap();
+    std::os::unix::fs::symlink(outside, inside.join("lib.clj")).unwrap();
+    let output = project.run(&["--src-path", "src", "main.clj"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("resolves outside source root"), "{error}");
 }
 
 impl Drop for Project {
@@ -67,6 +936,97 @@ fn runs_a_file_without_java_and_exposes_arguments_and_file_path() {
             script.canonicalize().unwrap().display()
         ),
     );
+}
+
+#[test]
+fn runs_fixed_arity_closures_without_java() {
+    let project = Project::new("closures");
+    project.file("closures.clj", CLOSURES);
+    let output = project.run(&["closures.clj"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, CLOSURES_OUTPUT.as_bytes());
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn function_boundaries_fail_explicitly() {
+    let project = Project::new("function boundaries");
+    for (source, expected, printed) in [
+        (
+            "((fn [x] x) (prn :first) (prn :second))",
+            "Wrong number of args (2)",
+            ":first\n:second\n",
+        ),
+        (
+            "(defn swap [& xs extra] xs)",
+            "requires exactly one rest parameter",
+            "",
+        ),
+        (
+            "(fn [x & xs] (recur x xs))",
+            "does not support recur in variadic functions",
+            "",
+        ),
+        (
+            "(defn select ([] 0) ([x] x))",
+            "does not support multiple arities",
+            "",
+        ),
+        (
+            "(fn [x] {:pre [(number? x)]} x)",
+            "does not support function pre/post",
+            "",
+        ),
+        ("(fn [[x]] x)", "requires simple symbol parameters", ""),
+        (
+            "(fn [] (java.time.LocalDate/now))",
+            "Unsupported function or macro: java.time.LocalDate/now",
+            "",
+        ),
+        (
+            "(fn [x] (+ 1 (recur x)))",
+            "Can only recur from tail position",
+            "",
+        ),
+        (
+            "(fn [x] (if false (recur) x))",
+            "Mismatched argument count to recur",
+            "",
+        ),
+        ("((fn again [] (again)))", "Parenox call depth limit", ""),
+        (
+            "(loop [f nil i 0] (if (< i 200) (recur (fn [] f) (inc i)) i))",
+            "Parenox value nesting limit",
+            "",
+        ),
+    ] {
+        project.file("unsupported.clj", source);
+        let output = project.run(&["unsupported.clj"]);
+        assert_eq!(output.status.code(), Some(1), "{source}: {output:?}");
+        assert_eq!(output.stdout, printed.as_bytes(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{source}: {output:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the Clojure CLI and pinned JVM Clojure"]
+fn closures_match_the_pinned_jvm() {
+    let project = Project::new("JVM closure parity");
+    project.file("deps.edn", include_str!("../deps.edn"));
+    project.file("closures.clj", CLOSURES);
+    let own = project.run(&["closures.clj"]);
+    let jvm = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&project.0)
+        .args(["run", "closures.clj"])
+        .output()
+        .unwrap();
+    assert!(jvm.status.success(), "{jvm:?}");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout);
+    assert_eq!(own.stderr, jvm.stderr);
 }
 
 #[test]
@@ -110,11 +1070,11 @@ fn preserves_stdout_before_an_error_and_reports_its_source_location() {
 fn rejects_options_that_require_an_external_runtime() {
     let project = Project::new("selections");
     for (args, expected) in [
-        (&["--main", "portable.script"][..], "requires a script file"),
+        (&[][..], "requires a script, --main NAMESPACE or an alias"),
         (&["missing.clj"][..], "expected a script file"),
         (&["script.edn"][..], "expects a .clj or .cljc file"),
         (
-            &["--src-path", ".", "script.clj"][..],
+            &["--cljrs", "cljrs", "script.clj"][..],
             "does not accept external runtime",
         ),
     ] {
@@ -507,6 +1467,11 @@ fn rejects_invalid_recursion_in_loop_before_running_its_initializers() {
         (
             "tail.clj",
             "(loop []\n  (if false (+ 1 (recur)) :ok))",
+            "Can only recur from tail position",
+        ),
+        (
+            "local-call.clj",
+            "(loop [f (fn [x] x) effect (prn :unexpected)]\n  (if false (f (recur f effect)) :ok))",
             "Can only recur from tail position",
         ),
         (

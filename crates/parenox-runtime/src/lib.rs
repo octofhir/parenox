@@ -25,3 +25,18 @@ fn single_form(source: &str) -> Option<Form> {
 pub fn namespace_symbol(name: &str) -> bool {
     !name.contains(['/', ':']) && single_form(name).is_some_and(|form| form.symbol() == Some(name))
 }
+
+/// Whether the native loader can map a namespace symbol to source.
+pub fn valid_native_namespace(name: &str) -> bool {
+    valid_resource_namespace(name) && namespace_symbol(name)
+}
+
+fn valid_resource_namespace(name: &str) -> bool {
+    name != "clojure.core"
+        && name.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}

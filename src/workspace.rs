@@ -7,6 +7,7 @@ use parenox::Source;
 use serde::Deserialize;
 
 use crate::config::ProjectConfig;
+use crate::stdin_buffer;
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -32,22 +33,45 @@ pub(super) struct DiskProject {
 
 impl DiskProject {
     pub fn read(settings: ProjectConfig) -> Result<Self, String> {
+        Self::read_with_source_label(settings, None)
+    }
+
+    pub fn read_with_source_label(
+        settings: ProjectConfig,
+        label: Option<&Path>,
+    ) -> Result<Self, String> {
+        let paths = matching_paths(settings.analysis_paths(), is_clojure_source)?;
+        if let Some(label) = label
+            && let Some(conflict) = paths
+                .iter()
+                .map(PathBuf::as_path)
+                .chain(
+                    settings
+                        .externs
+                        .iter()
+                        .chain(&settings.dependency_externs)
+                        .map(Path::new),
+                )
+                .find(|path| stdin_buffer::same_location(path, label))
+        {
+            return Err(format!(
+                "{}: stdin filename conflicts with configured input {}",
+                label.display(),
+                conflict.display()
+            ));
+        }
         Ok(Self {
-            files: Self::read_sources(&settings)?,
+            files: read_sources(paths)?,
             externs: read_externs(&settings.externs)?,
             dependency_externs: read_externs(&settings.dependency_externs)?,
         })
     }
 
     pub fn read_sources(settings: &ProjectConfig) -> Result<BTreeMap<String, String>, String> {
-        matching_paths(settings.analysis_paths(), is_clojure_source)?
-            .into_iter()
-            .map(|path| {
-                let source = fs::read_to_string(&path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                Ok((path.to_string_lossy().into_owned(), source))
-            })
-            .collect()
+        read_sources(matching_paths(
+            settings.analysis_paths(),
+            is_clojure_source,
+        )?)
     }
 
     pub fn require_source_files(&self) -> Result<(), String> {
@@ -71,6 +95,17 @@ impl DiskProject {
             .map(FileSnapshot::as_source)
             .collect()
     }
+}
+
+fn read_sources(paths: Vec<PathBuf>) -> Result<BTreeMap<String, String>, String> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok((path.to_string_lossy().into_owned(), source))
+        })
+        .collect()
 }
 
 fn read_externs(paths: &[String]) -> Result<Vec<FileSnapshot>, String> {

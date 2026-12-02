@@ -1,10 +1,11 @@
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use parenox::{Report, Session};
+use serde_json::{Value, json};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 struct Classpath(PathBuf);
@@ -94,6 +95,10 @@ impl Classpath {
     }
 
     fn archive(&self, path: &Path, classes: &[&str]) {
+        self.archive_with_sources(path, classes, &[]);
+    }
+
+    fn archive_with_sources(&self, path: &Path, classes: &[&str], sources: &[(&str, &str)]) {
         let mut archive = ZipWriter::new(fs::File::create(path).unwrap());
         for class in classes {
             let resource = format!("{class}.class");
@@ -106,6 +111,12 @@ impl Classpath {
             archive
                 .write_all(&fs::read(self.0.join(resource)).unwrap())
                 .unwrap();
+        }
+        for &(name, source) in sources {
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(source.as_bytes()).unwrap();
         }
         archive.finish().unwrap();
     }
@@ -1439,6 +1450,476 @@ fn missing_classpath_metadata_stays_incomplete_and_new_classpath_invalidates_reu
     assert!(refreshed.ok && refreshed.complete, "{refreshed:#?}");
     assert_eq!(refreshed.stats.reused_parses, 1);
     assert_eq!(refreshed.stats.checked_functions, 1);
+}
+
+#[test]
+fn cli_and_serve_use_only_the_selected_cached_project_jars() {
+    let classes = Classpath::new("project-manifest");
+    let root = classes.0.canonicalize().unwrap();
+    let class = "fixtures/Counter";
+    let entries = [class, "java/lang/Object"];
+    let write_jar = |path: &Path, descriptor| {
+        classes.write(
+            class,
+            Some("java/lang/Object"),
+            &[],
+            &[(1, "advance", descriptor)],
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        classes.archive_with_sources(path, &entries, &[("vendor/outside.clj", "(")]);
+    };
+    let base_jar = root.join("m2/vendor/counter/1.0/counter-1.0.jar");
+    let selected_jar = root.join("m2/vendor/counter/2.0/counter-2.0.jar");
+    write_jar(&base_jar, "(Z)I");
+    write_jar(&selected_jar, "(J)I");
+
+    // The editor can find a core JAR through a local CLI install's deps.edn.
+    // Check and serve must not use that fallback, even when it supplies the class.
+    let install = root.join("installed");
+    let bin = install.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("clojure"), "not executable").unwrap();
+    fs::write(
+        install.join("deps.edn"),
+        r#"{:deps {org.clojure/clojure {:mvn/version "1.13.0-alpha11"}}}"#,
+    )
+    .unwrap();
+    write_jar(
+        &root.join("m2/org/clojure/clojure/1.13.0-alpha11/clojure-1.13.0-alpha11.jar"),
+        "(Z)I",
+    );
+
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :mvn/local-repo "m2"
+            :deps {vendor/counter {:mvn/version "1.0"}}
+            :aliases {:test {:extra-deps {vendor/counter {:mvn/version "2.0"}}}}}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    let source = r#"(ns demo (:import [fixtures Counter]))
+(defn version {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))"#;
+    fs::write(root.join("src/demo.clj"), source).unwrap();
+    fs::write(root.join("classpath.txt"), "src\n").unwrap();
+
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_parenox"));
+        command
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", root.join("no-home"))
+            .env("PATH", &bin);
+        command
+    };
+    let check = |args: &[&str]| {
+        let out = command()
+            .args(["check", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|error| panic!("expected a JSON report: {error}; output: {out:?}"));
+        (out.status.code(), report)
+    };
+    let (status, base) = check(&[]);
+    assert_eq!(status, Some(0), "{base}");
+    assert_eq!(base["complete"], true, "{base}");
+    let (status, selected) = check(&["--alias", "test"]);
+    assert_eq!(status, Some(1), "{selected}");
+    assert_eq!(selected["complete"], true);
+    let [finding] = selected["diagnostics"].as_array().unwrap().as_slice() else {
+        panic!("expected just the Java type mismatch: {selected}");
+    };
+    assert_eq!(finding["code"], "PNX2322");
+    assert_eq!(finding["contract"]["name"], "fixtures.Counter/.advance");
+
+    let incomplete = |report: &Value| {
+        assert_eq!(report["complete"], false, "{report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|finding| finding["code"] != "PNX2322"),
+            "{report}"
+        );
+    };
+    incomplete(&check(&["src/demo.clj"]).1);
+    incomplete(&check(&["--classpath", "classpath.txt"]).1);
+
+    let mut child = command()
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |request: Value| {
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], request["id"], "{response}");
+        let result = &response["result"];
+        assert_eq!(
+            result["files"].as_array().map(Vec::len),
+            Some(1),
+            "{response}"
+        );
+        result.clone()
+    };
+    let explicit = request(json!({
+        "op":"open_project", "id":1, "root":root, "classpath":"classpath.txt"
+    }));
+    incomplete(&explicit["files"][0]);
+    let opened = request(json!({
+        "op":"open_project", "id":2, "root":root, "aliases":["test"]
+    }));
+    let tracked = &opened["files"][0];
+    assert_eq!(tracked["complete"], selected["complete"]);
+    assert_eq!(tracked["ok"], selected["ok"]);
+    let [tracked_finding] = tracked["diagnostics"].as_array().unwrap().as_slice() else {
+        panic!("expected just the Java type mismatch: {tracked}");
+    };
+    for key in ["code", "message", "span", "contract"] {
+        assert_eq!(tracked_finding[key], finding[key]);
+    }
+
+    let unchanged = request(json!({"op":"update", "id":3}));
+    assert_eq!(unchanged["stats"]["reused_functions"], 1, "{unchanged}");
+    assert_eq!(unchanged["stats"]["checked_functions"], 0);
+
+    // An explicit disk refresh reloads class metadata under the inferred
+    // project directories, while retaining the existing syntax parses.
+    let refreshed = request(json!({"op":"refresh_project", "id":4}));
+    assert_eq!(refreshed["files"][0]["diagnostics"], tracked["diagnostics"]);
+    assert_eq!(refreshed["stats"]["reused_parses"], 1);
+    assert_eq!(refreshed["stats"]["checked_functions"], 1);
+
+    let replacement = root.join("replacement.jar");
+    write_jar(&replacement, "(Z)I");
+    fs::rename(&replacement, &selected_jar).unwrap();
+    let replaced = request(json!({"op":"refresh_project", "id":5}));
+    assert_eq!(replaced["ok"], true, "{replaced}");
+    assert_eq!(replaced["complete"], true);
+    assert_eq!(replaced["stats"]["reused_parses"], 1);
+    assert_eq!(replaced["stats"]["checked_functions"], 1);
+
+    fs::remove_file(selected_jar).unwrap();
+    let removed = request(json!({"op":"refresh_project", "id":6}));
+    incomplete(&removed["files"][0]);
+    assert_eq!(removed["stats"]["reused_parses"], 1);
+    assert_eq!(removed["stats"]["checked_functions"], 1);
+
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(root.join("src/demo.clj")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn inferred_deps_classpath_uses_project_directories_in_manifest_order_before_jars() {
+    let owned = Classpath::new("manifest-directory-priority");
+    let root = &owned.0;
+    let class = "fixtures/Counter";
+    let jar = root.join("dep.jar");
+    owned.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Z)I")],
+    );
+    owned.archive(&jar, &[class, "java/lang/Object"]);
+    // The first declared directory is last alphabetically and contains the
+    // only definition that rejects the call.
+    let first = Classpath(root.join("z-classes"));
+    let second = Classpath(root.join("a-classes"));
+    first.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(J)I")],
+    );
+    second.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Z)I")],
+    );
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/demo.clj"),
+        "(ns demo (:import [fixtures Counter]))\n(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))",
+    )
+    .unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["z-classes" "src" "a-classes"]
+            :deps {vendor/counter {:local/root "dep.jar"}}}"#,
+    )
+    .unwrap();
+    let classpath = std::env::join_paths(["z-classes", "src", "a-classes", "dep.jar"]).unwrap();
+    fs::write(root.join("explicit.txt"), classpath.as_encoded_bytes()).unwrap();
+
+    let check = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(root)
+            .args(["check", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("expected a JSON report: {error}; output: {output:?}"));
+        (output.status.code(), report)
+    };
+    for args in [&[][..], &["--classpath", "explicit.txt"]] {
+        let (status, report) = check(args);
+        assert_eq!(status, Some(1), "{report}");
+        assert_eq!(report["complete"], true, "{report}");
+        let [finding] = report["diagnostics"].as_array().unwrap().as_slice() else {
+            panic!("expected one Java mismatch: {report}");
+        };
+        assert_eq!(finding["code"], "PNX2322", "{report}");
+        assert_eq!(finding["contract"]["name"], "fixtures.Counter/.advance");
+    }
+
+    let (_, explicit_source) = check(&["src/demo.clj"]);
+    assert_eq!(explicit_source["complete"], false);
+    assert!(
+        explicit_source["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["code"] != "PNX2322"),
+        "{explicit_source}"
+    );
+}
+
+#[test]
+fn extern_export_uses_java_metadata_from_the_explicit_classpath() {
+    let classes = Classpath::new("export-classpath");
+    let root = &classes.0;
+    let class = "fixtures/Counter";
+    let jar = root.join("dep.jar");
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Z)I")],
+    );
+    classes.archive(&jar, &[class, "java/lang/Object"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/demo.clj"),
+        "(ns demo (:import [fixtures Counter]))\n(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))",
+    )
+    .unwrap();
+    let classpath = std::env::join_paths(["src", "dep.jar"]).unwrap();
+    fs::write(root.join("explicit.txt"), classpath.as_encoded_bytes()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(root)
+        .args(["export-externs", "--json", "--classpath", "explicit.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("demo/run"));
+}
+
+#[test]
+fn manifest_classpath_overrides_replace_or_remove_cached_classes_without_adding_sources() {
+    let classes = Classpath::new("manifest-classpath-overrides");
+    let root = &classes.0;
+    let class = "fixtures/Counter";
+    let entries = [class, "java/lang/Object"];
+    let cached = root.join("m2/vendor/counter/1.0/counter-1.0.jar");
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(Z)I")],
+    );
+    classes.archive(&cached, &entries);
+    classes.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(J)I")],
+    );
+    let replacement = root.join("replacement.jar");
+    classes.archive(&replacement, &entries);
+    let directory = Classpath(root.join("classes"));
+    directory.write(
+        class,
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "advance", "(J)I")],
+    );
+    directory.write("java/lang/Object", None, &[], &[]);
+    fs::write(directory.0.join("unexpected.clj"), "(").unwrap();
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :mvn/local-repo "m2"
+            :deps {vendor/counter {:mvn/version "1.0"}}
+            :aliases {:jar {:classpath-overrides {vendor/counter "replacement.jar"}}
+                      :dir {:classpath-overrides {vendor/counter "classes"}}
+                      :remove {:classpath-overrides {vendor/counter ""}}
+                      :missing {:classpath-overrides {vendor/counter "not-cached.jar"}}
+                      :invalid {:classpath-overrides {vendor/counter 1}}
+                      :transitive {:classpath-overrides {vendor/other "replacement.jar"}}}}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/demo.clj"),
+        "(ns demo (:import [fixtures Counter]))\n(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))",
+    )
+    .unwrap();
+    let explicit = std::env::join_paths([Path::new("src"), &cached, &replacement]).unwrap();
+    fs::write(root.join("explicit.txt"), explicit.to_str().unwrap()).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(root)
+            .args(["check", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let checked = |args: &[&str]| {
+        let output = run(args);
+        let report: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("expected a JSON report: {error}; output: {output:?}"));
+        (output.status.code(), report)
+    };
+    for args in [&[][..], &["--classpath", "explicit.txt"]] {
+        let (status, report) = checked(args);
+        assert_eq!(status, Some(0), "{args:?}: {report}");
+        assert_eq!(report["complete"], true);
+    }
+    for args in [
+        &["--alias", "jar"][..],
+        &["--alias", "dir"],
+        &["--alias", "remove", "--alias", "jar"],
+    ] {
+        let (status, report) = checked(args);
+        assert_eq!(status, Some(1), "{args:?}: {report}");
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(report["diagnostics"][0]["code"], "PNX2322");
+    }
+    for args in [
+        &["--alias", "remove"][..],
+        &["--alias", "missing"],
+        &["--alias", "jar", "--alias", "remove"],
+    ] {
+        let (_, report) = checked(args);
+        assert_eq!(report["complete"], false, "{args:?}: {report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|finding| finding["code"] != "PNX2322")
+        );
+    }
+    for alias in ["invalid", "transitive"] {
+        let output = run(&["--alias", alias]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("use --classpath"));
+    }
+
+    let write_directory_class = |descriptor| {
+        directory.write(
+            class,
+            Some("java/lang/Object"),
+            &[],
+            &[(1, "advance", descriptor)],
+        );
+    };
+    write_directory_class("(Z)I");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(root)
+        .arg("serve")
+        .env("JAVA_HOME", root.join("no-jdk"))
+        .env("PATH", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |request: Value| {
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], request["id"], "{response}");
+        let result = &response["result"];
+        assert_eq!(
+            result["files"].as_array().map(Vec::len),
+            Some(1),
+            "{response}"
+        );
+        result.clone()
+    };
+    let opened = request(json!({"op":"open_project", "id":1,"root":root,"aliases":["dir"]}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["complete"], true, "{opened}");
+
+    // Rebuilding changes the descriptor but not the classpath or Clojure source.
+    write_directory_class("(J)I");
+    let refreshed = request(json!({"op":"refresh_project", "id":2}));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(refreshed["ok"], false, "{refreshed}");
+    assert_eq!(refreshed["complete"], true, "{refreshed}");
+    assert_eq!(refreshed["files"][0]["diagnostics"][0]["code"], "PNX2322");
+    assert_eq!(refreshed["stats"]["parsed_files"], 0);
+    assert_eq!(refreshed["stats"]["reused_parses"], 1);
+    assert_eq!(refreshed["stats"]["checked_functions"], 1);
+}
+
+#[test]
+fn direct_project_jar_order_compares_library_namespace_before_name() {
+    let classes = Classpath::new("manifest-classpath-order");
+    let root = &classes.0;
+    let class = "fixtures/Counter";
+    for (jar, descriptor) in [("preferred.jar", "(J)I"), ("other.jar", "(Z)I")] {
+        classes.write(
+            class,
+            Some("java/lang/Object"),
+            &[],
+            &[(1, "advance", descriptor)],
+        );
+        classes.archive(&root.join(jar), &[class, "java/lang/Object"]);
+    }
+    fs::write(
+        root.join("deps.edn"),
+        r#"{:paths ["src"] :deps {vendor/counter {:local/root "preferred.jar"}
+                                  vendor-extra/counter {:local/root "other.jar"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/demo.clj"),
+        "(ns demo (:import [fixtures Counter]))\n(defn run {:t/sig '[t/any :-> int?]} [^Counter c] (.advance c true))",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(root)
+        .args(["check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "PNX2322");
 }
 
 #[test]

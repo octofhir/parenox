@@ -7,17 +7,20 @@ pub(super) mod file_rename;
 pub(super) mod inspection;
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use parenox::formatter::{self, FormatOptions, Language};
+use parenox::formatter::{FormatOptions, FormatSnapshot, Language};
 use parenox::{
     ContractKind, Definition, Diagnostic, DocumentHover, Session, Source,
     output::{callback_contract_note, contract_note},
     reader::validate_edn,
 };
+use parenox_linter::{Config as LintConfig, Finding};
 use parenox_lsp::diagnostics::{self, RelatedInformation};
 use parenox_lsp::structural::{self, FoldingOptions};
 use parenox_lsp::{
@@ -31,10 +34,12 @@ use super::WATCH_REQUEST_ID;
 use super::completion;
 use super::contract_locations::ContractLocations;
 use super::extern_buffers::{ExternBuffers, physical_path};
+use super::lint;
 use super::protocol::write_message;
 use super::symbols;
 use super::text::{Lines, Position, Range, file_path, file_uri, normalize};
 use crate::cli::ProjectOptions;
+use crate::lint_cli;
 use crate::workspace::{DiskProject, FileSnapshot, is_clojure_source};
 
 pub(super) struct Workspace {
@@ -52,13 +57,19 @@ pub(super) struct Workspace {
     documents: BTreeMap<String, Document>,
     externs: Vec<FileSnapshot>,
     extern_buffers: Option<ExternBuffers>,
+    lint: Option<Rc<LintConfig>>,
     session: Session,
     session_ready: bool,
-    load_error: Option<String>,
+    load_issue: Option<ProjectLoadIssue>,
+}
+
+enum ProjectLoadIssue {
+    Fatal(String),
+    Classpath(String),
 }
 
 struct Document {
-    source: String,
+    source: FormatSnapshot<'static>,
     indexed: bool,
     standalone: Option<Box<Session>>,
     editor: Option<Editor>,
@@ -68,6 +79,7 @@ struct Editor {
     uri: String,
     version: i64,
     published: Option<Vec<Value>>,
+    lint_findings: OnceCell<Vec<Finding>>,
     test_tree: Option<Value>,
 }
 
@@ -126,6 +138,14 @@ pub(super) struct SelectionQuery {
 pub(super) struct RangeQuery {
     text_document: DocumentUri,
     range: Range,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OnTypeQuery {
+    text_document: DocumentUri,
+    position: Position,
+    ch: String,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +211,7 @@ impl Workspace {
         versioned_edits: bool,
         test_tree: bool,
         extern_buffers: Option<ExternBuffers>,
+        lint: Option<Rc<LintConfig>>,
     ) -> Self {
         let mut workspace = Self {
             root,
@@ -207,11 +228,15 @@ impl Workspace {
             documents: BTreeMap::new(),
             externs: Vec::new(),
             extern_buffers,
+            lint,
             session: Session::default(),
             session_ready: false,
-            load_error: None,
+            load_issue: None,
         };
-        workspace.load_error = workspace.reload().err();
+        workspace.load_issue = match workspace.reload() {
+            Ok((_, warning)) => warning.map(ProjectLoadIssue::Classpath),
+            Err(error) => Some(ProjectLoadIssue::Fatal(error)),
+        };
         workspace
     }
 
@@ -240,13 +265,13 @@ impl Workspace {
                 }),
             )?;
         }
-        if let Some(message) = self.load_error.take() {
-            log_load_error(output, &message)?;
+        if let Some(issue) = self.load_issue.take() {
+            log_load_issue(output, issue)?;
         }
         Ok(())
     }
 
-    fn reload(&mut self) -> Result<bool, String> {
+    fn reload(&mut self) -> Result<(bool, Option<String>), String> {
         let mut settings = self.options.load_for_format(&self.root)?;
         let suppressions = std::mem::take(&mut settings.suppressions);
         let format_options = settings.format.clone();
@@ -259,13 +284,20 @@ impl Workspace {
             .analysis_paths()
             .map(|path| normalize(Path::new(path)))
             .collect();
-        let classpath = settings.classpath.take().unwrap_or_else(|| {
-            source_roots
-                .iter()
-                .cloned()
-                .chain(self.options.dependency_jars(&self.root))
-                .collect()
-        });
+        let (classpath, classpath_warning) = match settings.classpath.take() {
+            Some(explicit) => (explicit, None),
+            None => {
+                let mut classpath = source_roots.clone();
+                let warning = match self.options.dependency_classpath(&self.root) {
+                    Ok(entries) => {
+                        classpath.extend(entries);
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+                (classpath, warning)
+            }
+        };
         let source_aliases: Vec<_> = source_roots
             .iter()
             .filter_map(|root| {
@@ -284,7 +316,7 @@ impl Workspace {
                 (
                     path,
                     Document {
-                        source,
+                        source: FormatSnapshot::new(source, Language::Clojure),
                         indexed: true,
                         standalone: None,
                         editor: None,
@@ -293,7 +325,7 @@ impl Workspace {
             })
             .collect();
         for (path, mut document) in std::mem::take(&mut self.documents) {
-            if let Some(editor) = &document.editor {
+            if let Some(editor) = &mut document.editor {
                 let editor_path = file_path(&editor.uri);
                 let indexed = editor_path
                     .as_deref()
@@ -302,6 +334,14 @@ impl Workspace {
                 let key = indexed
                     .or_else(|| editor_path.map(|path| path.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| path.clone());
+                if Path::new(&key).extension() != Path::new(&path).extension() {
+                    editor.lint_findings.take();
+                }
+                if key != path
+                    && let Some(language) = Language::for_path(Path::new(&key))
+                {
+                    document.source.set_language(language);
+                }
                 if document.indexed
                     || in_source_roots(Path::new(&key), &source_roots, &source_aliases)
                 {
@@ -332,7 +372,7 @@ impl Workspace {
         let classpath_changed = self.session.set_java_classpath(classpath.clone());
         self.dependency_completions = completion::DependencyCompletions::new(classpath);
         self.session_ready = false;
-        Ok(externs_changed || classpath_changed)
+        Ok((externs_changed || classpath_changed, classpath_warning))
     }
 
     pub fn open(
@@ -356,13 +396,17 @@ impl Workspace {
         self.documents.insert(
             path.clone(),
             Document {
-                source: text,
+                source: FormatSnapshot::new(
+                    text,
+                    Language::for_path(file).unwrap_or(Language::Clojure),
+                ),
                 indexed,
                 standalone: standalone.then(Box::default),
                 editor: Some(Editor {
                     uri,
                     version,
                     published: None,
+                    lint_findings: OnceCell::new(),
                     test_tree: None,
                 }),
             },
@@ -393,7 +437,7 @@ impl Workspace {
         let mut snapshot = None;
         for change in params.content_changes {
             if let Some(range) = change.range {
-                let source = snapshot.get_or_insert_with(|| document.source.clone());
+                let source = snapshot.get_or_insert_with(|| document.source.to_string());
                 let Some(bytes) = Lines::new(source).byte_range(range) else {
                     return Ok(false);
                 };
@@ -405,7 +449,10 @@ impl Workspace {
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        document.source = snapshot;
+        if editor.lint_findings.get().is_none() || snapshot != *document.source {
+            document.source.replace_text(snapshot);
+            editor.lint_findings.take();
+        }
         editor.version = version;
         editor.published = None;
         self.check_document(&path, track_contract_changes, output)
@@ -544,11 +591,19 @@ impl Workspace {
         output: &mut impl Write,
     ) -> io::Result<bool> {
         match self.reload() {
-            Ok(project_inputs_changed) => {
+            Ok((project_inputs_changed, classpath_warning)) => {
+                if let Some(message) = classpath_warning {
+                    log_load_issue(output, ProjectLoadIssue::Classpath(message))?;
+                }
                 let contracts_changed =
                     self.check_with_contract_changes(track_contract_changes, None, output)?;
                 for (path, document) in &mut self.documents {
-                    document.check_standalone(path, self.extern_buffers.as_ref(), output)?;
+                    document.check_standalone(
+                        path,
+                        self.extern_buffers.as_ref(),
+                        self.lint.as_deref(),
+                        output,
+                    )?;
                 }
                 if self.test_tree {
                     let paths: Vec<_> = self
@@ -566,7 +621,7 @@ impl Workspace {
                 Ok(project_inputs_changed || contracts_changed)
             }
             Err(message) => {
-                log_load_error(output, &message)?;
+                log_load_issue(output, ProjectLoadIssue::Fatal(message))?;
                 Ok(false)
             }
         }
@@ -591,7 +646,7 @@ impl Workspace {
         if document.indexed
             && let Ok(source) = fs::read_to_string(&path)
         {
-            document.source = source;
+            document.source.replace_text(source);
         } else {
             self.documents.remove(&path);
             self.session.forget_file(&path);
@@ -775,9 +830,14 @@ impl Workspace {
         let path = self.document_key(&params.text_document.uri)?;
         let document = self.documents.get(&path)?;
         let language = Language::for_path(Path::new(&path))?;
+        let syntax = if document.editor.is_some() {
+            document.source.syntax()
+        } else {
+            FormatSnapshot::new(&*document.source, language).syntax()
+        };
         Some(structural::selection_ranges(
             &document.source,
-            language == Language::Edn,
+            &syntax,
             &params.positions,
         ))
     }
@@ -944,12 +1004,16 @@ impl Workspace {
         let document = self.documents.get(&path)?;
         document.editor.as_ref()?;
         let lines = Lines::new(&document.source);
+        let offset = lines.offset(params.position)?;
         completion::complete(
             self.session_for(&path)?,
             &path,
             &params.text_document.uri,
-            &lines,
-            lines.offset(params.position)?,
+            completion::CompletionPosition {
+                lines: &lines,
+                syntax: &document.source.syntax(),
+                offset,
+            },
             snippets,
             &self.dependency_completions,
         )
@@ -974,24 +1038,40 @@ impl Workspace {
         self.format(&params.text_document.uri, Some(params.range))
     }
 
+    pub fn indent_after_enter(&self, params: OnTypeQuery) -> Option<Value> {
+        if params.ch != "\n" {
+            return None;
+        }
+        let path = self.document_key(&params.text_document.uri)?;
+        Language::for_path(Path::new(&path))?;
+        let document = self.documents.get(&path)?;
+        document.editor.as_ref()?;
+        let lines = Lines::new(&document.source);
+        let cursor = lines.offset(params.position)?;
+        if lines.position(cursor)? != params.position {
+            return None;
+        }
+        let (range, indent) = document
+            .source
+            .indent_after_enter(&self.format_options, cursor)?;
+        Some(json!([lines.text_edit(range, &indent)?]))
+    }
+
     fn format(&self, uri: &str, range: Option<Range>) -> Option<Value> {
         let path = self.document_key(uri)?;
-        let language = Language::for_path(Path::new(&path))?;
+        Language::for_path(Path::new(&path))?;
         let document = self.documents.get(&path)?;
         document.editor.as_ref()?;
         let lines = Lines::new(&document.source);
         let text = if let Some(range) = range {
-            formatter::format_lines(
-                &document.source,
-                language,
-                &self.format_options,
-                lines.line_selection(range)?,
-            )
+            document
+                .source
+                .format_lines(&self.format_options, lines.line_selection(range)?)
         } else {
-            formatter::format(&document.source, language, &self.format_options)
+            document.source.format(&self.format_options)
         }
         .ok()?;
-        if text == document.source {
+        if text == *document.source {
             return None;
         }
         Some(json!(lines.formatting_edits(&text)))
@@ -1148,15 +1228,19 @@ impl Workspace {
         output: &mut impl Write,
     ) -> io::Result<bool> {
         let document = self.documents.get_mut(path).unwrap();
+        let lint = self.lint.as_deref();
         let mut contracts_changed = false;
         if is_edn(Path::new(path)) {
             let diagnostic = validate_edn(&document.source).err().map(Diagnostic::from);
-            document.publish(diagnostic.as_slice(), output)?;
+            document.publish(path, diagnostic.as_slice(), None, output)?;
             return Ok(false);
         } else if !is_clojure_source(Path::new(path)) {
+            if lint.is_some() && lint_cli::language(Path::new(path)).is_some() {
+                document.publish(path, &[], lint, output)?;
+            }
             return Ok(false);
         } else if document.standalone.is_some() {
-            document.check_standalone(path, self.extern_buffers.as_ref(), output)?;
+            document.check_standalone(path, self.extern_buffers.as_ref(), lint, output)?;
         } else {
             contracts_changed =
                 self.check_with_contract_changes(track_contract_changes, Some(path), output)?;
@@ -1229,17 +1313,27 @@ impl Workspace {
             )
         };
         self.session_ready = true;
+        for path in open {
+            if let Some(syntax) = self.session.take_editor_syntax(path) {
+                self.documents[path].source.adopt_checked_syntax(syntax);
+            }
+        }
         let mut locations =
             ContractLocations::new(&self.session, &self.externs, self.extern_buffers.as_ref());
         for file in report.files {
             if let Some(document) = self.documents.get(&file.path) {
-                let rendered = document.render_diagnostics(&file.diagnostics, |finding| {
-                    locations.related(finding, |path| {
-                        self.documents
-                            .get(path)
-                            .map_or_else(|| file_uri(path), |doc| doc.uri(path))
-                    })
-                });
+                let rendered = document.render_diagnostics(
+                    &file.path,
+                    &file.diagnostics,
+                    self.lint.as_deref(),
+                    |finding| {
+                        locations.related(finding, |path| {
+                            self.documents
+                                .get(path)
+                                .map_or_else(|| file_uri(path), |doc| doc.uri(path))
+                        })
+                    },
+                );
                 self.documents
                     .get_mut(&file.path)
                     .unwrap()
@@ -1323,35 +1417,67 @@ impl Document {
         &mut self,
         path: &str,
         buffers: Option<&ExternBuffers>,
+        lint: Option<&LintConfig>,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let Some(session) = self.standalone.as_deref_mut() else {
             return Ok(());
         };
-        let report = session.check(path, &self.source);
+        let project = session.check_project_documents(
+            &[Source {
+                path,
+                source: &self.source,
+            }],
+            &[],
+            &BTreeSet::from([path]),
+        );
+        if let Some(syntax) = session.take_editor_syntax(path) {
+            self.source.adopt_checked_syntax(syntax);
+        }
+        let report = &project.files[0];
         let mut locations =
             ContractLocations::new(self.standalone.as_deref().unwrap(), &[], buffers);
-        let rendered = self.render_diagnostics(&report.diagnostics, |finding| {
+        let rendered = self.render_diagnostics(path, &report.diagnostics, lint, |finding| {
             locations.related(finding, |path| self.uri(path))
         });
         self.publish_rendered(rendered, output)
     }
 
-    fn publish(&mut self, diagnostics: &[Diagnostic], output: &mut impl Write) -> io::Result<()> {
-        let rendered = self.render_diagnostics(diagnostics, |_| Vec::new());
+    fn publish(
+        &mut self,
+        path: &str,
+        diagnostics: &[Diagnostic],
+        lint: Option<&LintConfig>,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        let rendered = self.render_diagnostics(path, diagnostics, lint, |_| Vec::new());
         self.publish_rendered(rendered, output)
     }
 
     fn render_diagnostics(
         &self,
+        path: &str,
         diagnostics: &[Diagnostic],
+        lint: Option<&LintConfig>,
         mut related: impl FnMut(&Diagnostic) -> Vec<RelatedInformation>,
     ) -> Vec<Value> {
-        if self.editor.is_none() || diagnostics.is_empty() {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let findings = lint
+            .and_then(|config| {
+                let language = lint_cli::language(Path::new(path))?;
+                let findings = editor.lint_findings.get_or_init(|| {
+                    parenox_linter::lint_with_config(&self.source, language, config)
+                });
+                Some(findings.as_slice())
+            })
+            .unwrap_or_default();
+        if diagnostics.is_empty() && findings.is_empty() {
             return Vec::new();
         }
         let lines = Lines::new(&self.source);
-        diagnostics
+        let mut rendered: Vec<_> = diagnostics
             .iter()
             .filter_map(|diagnostic| {
                 Some(diagnostics::render(
@@ -1361,7 +1487,13 @@ impl Document {
                     related(diagnostic),
                 ))
             })
-            .collect()
+            .collect();
+        rendered.extend(
+            findings
+                .iter()
+                .filter_map(|finding| lint::render(finding, diagnostics, &lines)),
+        );
+        rendered
     }
 
     fn publish_rendered(
@@ -1427,13 +1559,24 @@ fn publish(output: &mut impl Write, params: Value) -> io::Result<()> {
     )
 }
 
-fn log_load_error(output: &mut impl Write, message: &str) -> io::Result<()> {
+fn log_load_issue(output: &mut impl Write, issue: ProjectLoadIssue) -> io::Result<()> {
+    let (level, message) = match issue {
+        ProjectLoadIssue::Fatal(message) => {
+            (1, format!("Could not load Parenox project ({message})"))
+        }
+        ProjectLoadIssue::Classpath(message) => (
+            2,
+            format!(
+                "Could not resolve Parenox dependency classpath ({message}); using project sources without inferred dependencies"
+            ),
+        ),
+    };
     write_message(
         output,
         &json!({
             "jsonrpc":"2.0",
             "method":"window/logMessage",
-            "params":{"type":1,"message":format!("Could not load Parenox project ({message})")}
+            "params":{"type":level,"message":message}
         }),
     )
 }

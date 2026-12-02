@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
+use super::{Builtin, vm::Closure};
+
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub(super) enum Value {
     Vector(Collection<Value>),
     List(Collection<Value>),
     Map(Collection<(Value, Value)>),
+    Closure(Arc<Closure>),
+    Builtin(Builtin),
     Var {
         namespace: Arc<str>,
         name: Arc<str>,
@@ -100,10 +104,11 @@ impl Value {
         Collection::checked(entries, child_depth).map(Self::Map)
     }
 
-    fn depth(&self) -> usize {
+    pub(super) fn depth(&self) -> usize {
         match self {
             Self::Vector(collection) | Self::List(collection) => collection.depth,
             Self::Map(collection) => collection.depth,
+            Self::Closure(closure) => closure.depth,
             _ => 0,
         }
     }
@@ -174,6 +179,8 @@ impl fmt::Display for PrintedValue<'_> {
                 f.write_str("}")
             }
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),
+            Value::Closure(closure) => closure.fmt(f),
+            Value::Builtin(_) => f.write_str("#<builtin>"),
         }
     }
 }

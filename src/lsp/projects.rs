@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
+use parenox_linter::Config as LintConfig;
 use parenox_lsp::{project_tree, structural::FoldingOptions};
 use serde_json::Value;
 
@@ -21,6 +23,7 @@ pub(super) struct Projects {
     owners: BTreeMap<PathBuf, PathBuf>,
     client: ClientFeatures,
     extern_buffers: Option<ExternBuffers>,
+    lint: Option<Rc<LintConfig>>,
 }
 
 pub(super) struct ClientFeatures {
@@ -40,6 +43,7 @@ impl Projects {
         options: &ProjectOptions,
         watch: bool,
         client: ClientFeatures,
+        lint: Option<Rc<LintConfig>>,
     ) -> Self {
         let root = normalize(&root);
         let extern_buffers = client.related_information.then(ExternBuffers::default);
@@ -51,12 +55,14 @@ impl Projects {
                 client.versioned_edits,
                 client.test_tree,
                 extern_buffers.clone(),
+                lint.clone(),
             ),
             root,
             nested: BTreeMap::new(),
             owners: BTreeMap::new(),
             client,
             extern_buffers,
+            lint,
         }
     }
 
@@ -223,6 +229,7 @@ impl Projects {
                 self.client.versioned_edits,
                 self.client.test_tree,
                 self.extern_buffers.clone(),
+                self.lint.clone(),
             );
             project.initialized(output)?;
             self.nested.insert(root.clone(), project);

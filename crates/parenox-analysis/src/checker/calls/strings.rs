@@ -5,7 +5,7 @@ use super::{
 };
 use crate::Diagnostic;
 use crate::reader::Form;
-use crate::types::{IntegerType, MAX_TUPLE_ITEMS};
+use crate::types::{IntegerRange, IntegerType, MAX_TUPLE_ITEMS};
 
 const MAX_CONCATENATED_STRING_BYTES: usize = 1024;
 
@@ -110,6 +110,50 @@ impl Checker<'_> {
             Type::Str(part) => Some(part),
             _ => None,
         }))
+    }
+
+    pub(super) fn split_string(&mut self, args: &[(Value, Span)]) -> Type {
+        let [(text, text_span), (pattern, pattern_span), limit @ ..] = args else {
+            unreachable!("string split arity was checked");
+        };
+        self.expect(
+            text,
+            &Type::String,
+            *text_span,
+            "Argument 1 of clojure.string/split",
+        );
+        self.expect(
+            pattern,
+            &Type::Pattern,
+            *pattern_span,
+            "Argument 2 of clojure.string/split",
+        );
+        if let [(limit, span)] = limit {
+            const CONTEXT: &str = "Argument 3 of clojure.string/split";
+            self.expect(limit, &Type::Number, *span, CONTEXT);
+            // Pattern.split accepts a JVM int. Only rule out conversions
+            // already proved to overflow; in-range ratios and decimals work.
+            if !self.globals.project_namespaces.contains("clojure.string")
+                && !self.globals.has_modeled_root_write("clojure.string/split")
+                && let Type::Integral(integer) = &limit.known
+                && limit.known.has_stable_integer_conversion()
+            {
+                match integer.range {
+                    IntegerRange::OutsideInt32 | IntegerRange::ExactLong(_) => {
+                        self.arithmetic_exception();
+                    }
+                    IntegerRange::OutsideInt64 => self.illegal_argument(),
+                    _ => return Type::Vector(Box::new(Type::String)),
+                }
+                self.error(
+                    "PNX2801",
+                    *span,
+                    format!("{CONTEXT} is outside the signed 32-bit range"),
+                );
+                return Type::Never;
+            }
+        }
+        Type::Vector(Box::new(Type::String))
     }
 
     pub(super) fn substring(

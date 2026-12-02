@@ -38,6 +38,15 @@ fn rejects_unsupported_values_and_ambiguous_configs() {
         ("{} {}", "Expected one lint configuration map"),
         ("[]", "Expected a lint configuration map"),
         ("{:hooks {}}", "Unknown lint configuration key"),
+        (
+            "{:cljc-branches :all}",
+            "Expected :cljc-branches to be :clj, :cljs or :both",
+        ),
+        (
+            "{:cljc-branches \"both\"}",
+            "Expected :cljc-branches to be :clj, :cljs or :both",
+        ),
+        ("{:cljc-branches :clj :cljc-branches :both}", "Duplicate"),
         ("{:rules []}", "Expected a map of rule levels"),
         ("{:rules {\"empty-do\" :off}}", "Expected a rule keyword"),
         (
@@ -50,6 +59,61 @@ fn rejects_unsupported_values_and_ambiguous_configs() {
             "Expected a rule level",
         ),
         ("{:rules {:empty-do :off :empty-do :error}}", "Duplicate"),
+    ] {
+        let error = Config::from_edn(source).expect_err(source);
+        assert!(error.message.contains(message), "{source}: {error:?}");
+        assert!(error.span.start.line > 0);
+    }
+}
+
+#[test]
+fn rejects_malformed_namespace_rule_overrides() {
+    for (source, message) in [
+        (
+            "{:namespace-rules []}",
+            "Expected a map from namespace symbols",
+        ),
+        (
+            "{:namespace-rules {\"example.core\" {}}}",
+            "Expected an unqualified namespace symbol",
+        ),
+        (
+            "{:namespace-rules {:example.core {}}}",
+            "Expected an unqualified namespace symbol",
+        ),
+        (
+            "{:namespace-rules {example/core {}}}",
+            "Expected an unqualified namespace symbol",
+        ),
+        (
+            "{:namespace-rules {example.core :off}}",
+            "Expected a map of rule levels",
+        ),
+        (
+            "{:namespace-rules {example.core {:empty-do :warn}}}",
+            "Expected a rule level",
+        ),
+        (
+            "{:namespace-rules {example.core {:reader-error :off}}}",
+            "Unknown lint rule :reader-error",
+        ),
+        (
+            "{:namespace-rules {example.core {:reader-unsupported :off}}}",
+            "Unknown lint rule :reader-unsupported",
+        ),
+        (
+            "{:namespace-rules {example.core {:unknown :off}}}",
+            "Unknown lint rule :unknown",
+        ),
+        (
+            "{:namespace-rules {example.core {} example.core {}}}",
+            "Duplicate",
+        ),
+        (
+            "{:namespace-rules {example.core {:empty-do :off :empty-do :warning}}}",
+            "Duplicate",
+        ),
+        ("{:namespace-rules {} :namespace-rules {}}", "Duplicate"),
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");

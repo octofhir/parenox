@@ -1,0 +1,19 @@
+use parenox_formatter::{FormatOptions, Language, indent_after_enter};
+
+#[test]
+fn enter_aligns_calls_and_data_using_surrounding_source_columns() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("(f :x\r\n|\r\n  )", "(f :x\r\n   \r\n  )"),
+        ("(let [x 1\r   |", "(let [x 1\r      "),
+        ("(list '(when 1\n    |:a))", "(list '(when 1\n        :a))"),
+        ("(list :x\r\n    |)", "(list :x\r\n)"),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let mut source = buffer.replacen('|', "", 1);
+        let (range, indent) =
+            indent_after_enter(&source, Language::Clojure, &options, cursor).unwrap();
+        source.replace_range(range, &indent);
+        assert_eq!(source, expected, "{buffer:?}");
+    }
+}

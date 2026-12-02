@@ -1,0 +1,161 @@
+use super::{CORE_FORMAT, Checker, Span, Type, Value, has_closed_scalar_class};
+use crate::types::{Compatibility, IntegerClass};
+use crate::{ContractOrigin, Diagnostic};
+
+#[derive(Clone, Copy)]
+enum Field {
+    Display,
+    Integer(char),
+}
+
+// Recognize the whole template before assigning any arguments. An unsupported
+// specifier (e.g. explicit argument indexing) can change later field positions.
+fn fields(mut remaining: &str) -> Option<Vec<Field>> {
+    let mut fields = Vec::new();
+    while let Some((_, tail)) = remaining.split_once('%') {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let (width, tail) = tail.split_at(digits);
+        let mut tail = tail.chars();
+        let specifier = tail.next()?;
+        match specifier {
+            '%' | 'n' if width.is_empty() => {}
+            's' | 'd' | 'x' | 'X' => {
+                if !width.is_empty() {
+                    let width = match width.strip_prefix('0') {
+                        Some(_) if specifier == 's' => return None,
+                        Some(width) => width,
+                        None => width,
+                    };
+                    // A second zero repeats the flag; zero alone needs a width.
+                    if width.starts_with('0') || width.parse::<i32>().is_err() {
+                        return None;
+                    }
+                }
+                fields.push(if specifier == 's' {
+                    Field::Display
+                } else {
+                    Field::Integer(specifier)
+                });
+            }
+            _ => return None,
+        }
+        remaining = tail.as_str();
+    }
+    Some(fields)
+}
+
+fn cannot_be_string(ty: &Type) -> bool {
+    match ty {
+        Type::String | Type::Str(_) => false,
+        Type::Union(parts) => parts.iter().all(cannot_be_string),
+        ty => has_closed_scalar_class(ty),
+    }
+}
+
+fn integer_compatibility(ty: &Type) -> Compatibility {
+    match ty {
+        Type::Nil | Type::Integer(_) => Compatibility::Proven,
+        Type::Integral(integer) => match integer.class {
+            IntegerClass::Fixed | IntegerClass::IntOrLong => Compatibility::Proven,
+            IntegerClass::BigInt => Compatibility::Mismatch,
+            IntegerClass::Any | IntegerClass::Arbitrary => Compatibility::Unproven,
+        },
+        Type::JvmObject { class, .. }
+            if matches!(
+                class.as_ref(),
+                "java.lang.Byte"
+                    | "java.lang.Short"
+                    | "java.lang.Integer"
+                    | "java.lang.Long"
+                    | "java.math.BigInteger"
+            ) =>
+        {
+            Compatibility::Proven
+        }
+        Type::Union(parts) => {
+            let mut checks = parts.iter().map(integer_compatibility);
+            match checks.next() {
+                Some(first) if checks.all(|check| check == first) => first,
+                _ => Compatibility::Unproven,
+            }
+        }
+        ty if has_closed_scalar_class(ty) => Compatibility::Mismatch,
+        _ => Compatibility::Unproven,
+    }
+}
+
+impl Checker<'_> {
+    pub(super) fn format_string(&mut self, args: &[(Value, Span)]) -> Value {
+        if !self.path_reachable {
+            return Value::new(Type::Never);
+        }
+        let (template, span) = &args[0];
+        let Type::Str(template) = &template.known else {
+            if cannot_be_string(&template.known) {
+                self.expect(
+                    template,
+                    &Type::String,
+                    *span,
+                    "clojure.core/format template",
+                );
+                return Value::new(Type::Never);
+            }
+            self.format_gap(
+                *span,
+                "Cannot verify a non-constant clojure.core/format template",
+            );
+            return Value::new(Type::String);
+        };
+        let Some(fields) = fields(template) else {
+            self.format_gap(
+                *span,
+                "clojure.core/format template has an unchecked specifier",
+            );
+            return Value::new(Type::String);
+        };
+        if fields.len() > args.len() - 1 {
+            self.error(
+                "PNX2554",
+                *span,
+                format!(
+                    "clojure.core/format template requires {} formatting arguments, got {}",
+                    fields.len(),
+                    args.len() - 1
+                ),
+            );
+            return Value::new(Type::Never);
+        }
+        for (index, (field, (argument, span))) in fields.into_iter().zip(&args[1..]).enumerate() {
+            if let Field::Integer(conversion) = field {
+                let compatibility = integer_compatibility(&argument.known);
+                if compatibility == Compatibility::Proven {
+                    continue;
+                }
+                let expected = "JVM fixed-width integer, java.math.BigInteger, or nil";
+                let context = format!(
+                    "Formatting argument {} of clojure.core/format (%{conversion})",
+                    index + 1
+                );
+                if compatibility == Compatibility::Mismatch {
+                    let mut diagnostic = Diagnostic::type_mismatch(
+                        *span,
+                        &context,
+                        expected.into(),
+                        argument.known.to_string(),
+                    );
+                    diagnostic.notes = argument.notes.clone();
+                    self.diagnostics.push(diagnostic);
+                    return Value::new(Type::Never);
+                }
+                self.format_gap(*span, format!("{context}: cannot verify {expected}"));
+            }
+        }
+        Value::new(Type::String)
+    }
+
+    fn format_gap(&mut self, span: Span, message: impl Into<String>) {
+        let mut diagnostic = Diagnostic::analysis_gap("PNX9001", span, message);
+        diagnostic.contract = Some(ContractOrigin::builtin(CORE_FORMAT));
+        self.diagnostics.push(diagnostic);
+    }
+}

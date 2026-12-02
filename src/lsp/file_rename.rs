@@ -142,6 +142,9 @@ impl Workspace {
             {
                 editor.uri.clone_from(&file.new_uri);
                 editor.published = None;
+                if Path::new(&old_key).extension() != new.extension() {
+                    editor.lint_findings.take();
+                }
                 editor.test_tree = None;
                 self.documents.insert(new_key.into(), document);
             }

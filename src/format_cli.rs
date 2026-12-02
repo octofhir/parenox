@@ -4,12 +4,52 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use parenox::formatter::{self, Language};
+use parenox::formatter::{self, FormatOptions, Language};
 
 use crate::cli::FmtOptions;
+use crate::stdin_buffer;
 use crate::workspace::matching_paths;
 
 pub(super) fn run(options: FmtOptions) -> Result<u8, String> {
+    let label = stdin_buffer::filename(
+        &options.project.paths,
+        options.stdin_filename.as_deref(),
+        "fmt",
+    )?;
+    let stdin = label
+        .map(|path| {
+            let language = Language::for_path(path).ok_or_else(|| {
+                format!(
+                    "{}: --stdin-filename needs a .clj, .cljs, .cljc or .edn extension",
+                    path.display(),
+                )
+            })?;
+            Ok::<_, String>((path, language))
+        })
+        .transpose()?;
+    if let Some((path, language)) = stdin {
+        let [config, _] = options.project.manifests(Path::new(""));
+        let format = if stdin_buffer::same_location(path, &config) {
+            if options.project.config.is_some() {
+                return Err(format!(
+                    "{}: stdin filename conflicts with --config",
+                    path.display()
+                ));
+            }
+            FormatOptions::default()
+        } else {
+            options.project.load_for_format(Path::new(""))?.format
+        };
+        let source = stdin_buffer::read(path)?;
+        let Some(formatted) = format_input(path, &source, language, &format) else {
+            return Ok(1);
+        };
+        if options.check {
+            return Ok(u8::from(would_change(path, &source, &formatted)));
+        }
+        write_stdout(&formatted)?;
+        return Ok(0);
+    }
     let settings = options.project.load_for_format(Path::new(""))?;
     let files = matching_paths(&settings.paths, |path| Language::for_path(path).is_some())?;
     if files.is_empty() {
@@ -24,33 +64,21 @@ pub(super) fn run(options: FmtOptions) -> Result<u8, String> {
     for path in files {
         let label = path.display();
         let source = fs::read_to_string(&path).map_err(|error| format!("{label}: {error}"))?;
-        let formatted = match formatter::format(
+        let Some(formatted) = format_input(
+            &path,
             &source,
             Language::for_path(&path).unwrap(),
             &settings.format,
-        ) {
-            Ok(formatted) => formatted,
-            Err(error) => {
-                eprintln!(
-                    "{label}:{}:{}: {}",
-                    error.span.start.line, error.span.start.column, error.message
-                );
-                invalid = true;
-                continue;
-            }
+        ) else {
+            invalid = true;
+            continue;
         };
         if !options.check && !options.write {
-            io::stdout()
-                .lock()
-                .write_all(formatted.as_bytes())
-                .map_err(|error| error.to_string())?;
+            write_stdout(&formatted)?;
+        } else if options.check {
+            changed |= would_change(&path, &source, &formatted);
         } else if formatted != source {
-            changed = true;
-            if options.check {
-                eprintln!("{label}: would reformat");
-            } else {
-                writes.push((path, formatted));
-            }
+            writes.push((path, formatted));
         }
     }
     // Don't rewrite valid files in a batch that contains invalid source.
@@ -60,5 +88,41 @@ pub(super) fn run(options: FmtOptions) -> Result<u8, String> {
     for (path, text) in writes {
         fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    Ok(u8::from(options.check && changed))
+    Ok(u8::from(changed))
+}
+
+fn format_input(
+    path: &Path,
+    source: &str,
+    language: Language,
+    options: &FormatOptions,
+) -> Option<String> {
+    match formatter::format(source, language, options) {
+        Ok(formatted) => Some(formatted),
+        Err(error) => {
+            eprintln!(
+                "{}:{}:{}: {}",
+                path.display(),
+                error.span.start.line,
+                error.span.start.column,
+                error.message
+            );
+            None
+        }
+    }
+}
+
+fn would_change(path: &Path, source: &str, formatted: &str) -> bool {
+    let changed = formatted != source;
+    if changed {
+        eprintln!("{}: would reformat", path.display());
+    }
+    changed
+}
+
+fn write_stdout(formatted: &str) -> Result<(), String> {
+    io::stdout()
+        .lock()
+        .write_all(formatted.as_bytes())
+        .map_err(|error| error.to_string())
 }

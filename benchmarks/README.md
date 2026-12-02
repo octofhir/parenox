@@ -339,15 +339,215 @@ Both builds produced zero diagnostics in the control, which also varied.
 The benchmark checks that an edit rechecks only one function. Timings
 exclude process startup and JSON transport.
 
+## Full body checks on Clojure LSP and 512 files
+
+The project check with `--check-unannotated` finished on the pinned
+Clojure LSP checkout (`1e93ac5`, alias `test`, no dependency source
+or externs). It checked 1,486 functions across 129 files and reported
+45 errors and 957 warnings with `--allow-incomplete`. These counts
+describe analysis results, not validated bugs in Clojure LSP. Both
+revisions returned exit 1 and identical CLI JSON except for timings.
+
+On macOS arm64, Rust 1.100.0 and OpenJDK 21.0.13.1, the median of three
+paired run medians (8 checks per phase in each run, alternating order)
+was:
+
+| Workload | Cold before → after | Warm before → after | Edit before → after |
+|---|---:|---:|---:|
+| Clojure LSP, 129 files | 117.75 → 119.86 ms | 77.99 → 10.21 ms | 79.76 → 12.47 ms |
+| Array workload without contracts, 512 files | 104.67 → 104.69 ms | 81.25 → 9.24 ms | 80.99 → 9.58 ms |
+| Control: same arrays with contracts, 512 files | 110.20 → 109.53 ms | 3.74 → 3.47 ms | 3.56 → 3.43 ms |
+
+These are checker times from a fresh or reused release `Session`,
+excluding process startup, source-file I/O and JSON. Cold timings
+overlapped and do not establish a speedup. The original Clojure LSP
+session rechecked all 1,486 bodies in every phase. The new session
+reuses all bodies on an unchanged snapshot and rechecks 69 after
+editing an extension test in `shared.clj`. The unannotated array
+workload covers 16,385 bodies and reports 512 coverage warnings in
+both builds. After editing a literal, the new session rechecks 33
+bodies in one file instead of all 16,385. The typed control reports
+no diagnostics and still rechecks just one body after the edit.
+Reports matched exactly across revisions after removing timing and
+combining checked and reused counts, including counts for each file.
+Each incremental edit also matched a fresh check of the edited snapshot.
+
+The baseline (`f05e543`) profile used macOS `sample` for three seconds
+at 1 ms intervals over a loop of cold, warm and edit phases. The
+body-check call inside `check_unannotated_bodies` appeared in 723 of
+2,328 main-thread samples on Clojure LSP and 610 of 2,388 on the
+unannotated array workload. The first cache kept raw findings for
+unchanged files while the project inputs matched. It invalidated all
+unannotated bodies when exports, specs, externs, runtime loads, root
+writes or classpath changed. That speedup was for repeated checks and
+local edits. It did not widen or narrow analysis coverage.
+
+To reproduce, build the CLI and the benchmark in release mode. For the
+baseline, copy the benchmark example and its shared array generator into
+a separate `f05e543` checkout before building. Run both benchmark
+binaries from the repository that contains the pilot sources:
+
+```sh
+just pilot-fetch
+cargo build --locked --release --bin parenox --example unannotated_bench
+./target/release/parenox check --deps playground/clojure-lsp/deps.edn \
+  --alias test --check-unannotated --allow-incomplete --json > /tmp/parenox-pilot.json
+./target/release/examples/unannotated_bench --iterations 8 \
+  --pilot-report /tmp/parenox-pilot.json --reports /tmp/parenox-pilot-results.json
+./target/release/examples/unannotated_bench --iterations 8 \
+  --reports /tmp/parenox-array-results.json
+./target/release/examples/unannotated_bench --iterations 8 --typed-arrays
+```
+
+Set `JAVA_HOME` to the same JDK for all runs. Build with
+`CARGO_PROFILE_RELEASE_DEBUG=1` for sampling. Compare the files from
+`--reports` with `cmp`; the benchmark checks the incremental and fresh
+results locally before writing them.
+
+### A source contract edit
+
+Run the same example with `--contract-edit`. This replaces the first
+array file with a typed provider and adds one call in a consumer.
+The edit changes the provider's return contract and value from an
+integer to a string. The consumer must report an error.
+
+On the same machine, taking the median of three paired run medians
+with eight checks per phase and alternating build order:
+
+| Workload | Cold before → after | Warm before → after | Edit before → after |
+|---|---:|---:|---:|
+| 512 files, change source contract | 100.35 → 102.36 ms | 8.56 → 8.63 ms | 78.54 → 8.68 ms |
+| Clojure LSP, same local edit as above | 107.95 → 111.70 ms | 8.56 → 8.77 ms | 10.62 → 10.65 ms |
+| 512 files, local edit without a contract | 101.80 → 106.34 ms | 9.10 → 9.20 ms | 9.36 → 9.29 ms |
+
+These compare the first, whole-project invalidation cache with the
+cache that tracks reads of published source interfaces. The contract
+edit rechecks 34 of the same 16,354 bodies (one provider and the bodies
+in the affected consumer file). Both builds start with 511 findings
+and report the same new argument error after the edit. The controls
+also produce identical reports. Tracking adds some work on a cold
+check; the change targets latency after source contract edits.
+
+### Integrated revision against `f05e543`
+
+A clean build of `f05e543` and the integrated revision ran four alternating
+pairs with 16 checks per phase. These are medians of the per-run median
+release `Session` times on the same macOS arm64 host and JDK 21.0.13.1,
+without CLI startup or I/O.
+
+| Workload | Cold before → after | Warm before → after | Edit before → after |
+|---|---:|---:|---:|
+| Clojure LSP, 129 files | 107.82 → 110.16 ms | 72.95 → 8.77 ms | 73.62 → 10.73 ms |
+| Unannotated arrays, 512 files | 100.02 → 102.82 ms | 78.07 → 8.98 ms | 77.89 → 8.90 ms |
+| Source contract edit, 512 files | 101.88 → 103.87 ms | 79.63 → 8.99 ms | 79.33 → 9.02 ms |
+
+The typed array control stayed near 3.5 ms warm and 3.4 ms after an
+edit. All synthetic reports matched exactly after normalizing timings
+and combining checked and reused counts. Both real-project builds
+covered the same 1,486 functions, including matching per-file counts.
+Errors fell from 45 to 40 and warnings went from 957 to 958. The changed
+findings come from checker rules, not from dropping bodies. The timings
+show faster rechecks, not a cold speedup.
+
+### Long-lived Clojure LSP session
+
+Use the same pinned checkout and CLI JSON report as above. In soak mode,
+`--iterations` counts single edits, not pairs: the first edit replaces
+the split limit `2` at `feature/rename.clj:15` with `2147483648`; the next
+restores it. One live session sees both snapshots. The example reads the
+project once and never writes to the checkout.
+
+```sh
+perl -e 'alarm shift; exec @ARGV' 60 ./target/release/examples/unannotated_bench \
+  --soak --pilot-report /tmp/parenox-pilot.json --iterations 300 --checkpoint-every 50
+perl -e 'alarm shift; exec @ARGV' 600 ./target/release/examples/unannotated_bench \
+  --soak --pilot-report /tmp/parenox-pilot.json --iterations 20000
+```
+
+Each edit checks the coverage and error counts and verifies the exact
+`PNX2801` location on overflow and its absence on restore. Checkpoints
+compare full findings and per-file coverage against fresh checks of
+both snapshots, including the first and last two edits. By default
+they run every 250 edit pairs. Only checkpoints serialize reports.
+
+The 300-edit run checked eight complete reports. Each edit covered
+1,486 functions across 129 files, rechecking 13 and reusing 1,473.
+The error count alternated between 41 and 40. Output separates cold
+check times from overflow and restore timings and includes the wall
+time spent checking and comparing reports, excluding source-file reads.
+
+The final release build completed 80,000 edits and 322 full report
+checkpoints on Clojure LSP `1e93ac5` in 15 min 21 s. Every edit
+rechecked 13 functions, reused 1,473, and covered the same 129 files.
+The error count and the edited finding restored on every other step.
+The checkout was unchanged. Observed p50/p95 were 11.22/13.21 ms for
+overflow and 11.23/13.23 ms for restore. This tests long-lived session
+correctness, not a before/after speedup.
+
 ## Built-in script runner versus Babashka
 
 `just bench-own-run /path/to/bb` compares `parenox run --backend parenox`
 with `bb` in an empty project. Both processes read the same files:
 [a small script](own-run/hello.clj), a generated `let` with 512
-successive bindings, and an integer accumulator using `loop`/`recur`.
+successive bindings, an integer accumulator using `loop`/`recur`, and
+an accumulator that calls a captured closure on each iteration of a
+compiled function.
 Every timed launch must have identical stdout,
 empty stderr and exit 0. The order alternates; the filesystem cache is
 warm but every launch starts a new process.
+
+The benchmark now separates launch to the first `:ready` line from
+`:ready` to the result line, and also reports time through process exit.
+These are observed from the parent, so they include pipe overhead. A
+runtime may read or compile code on either side of the marker; the work
+interval is not an isolated instruction throughput measurement.
+
+On macOS 26.7.1 arm64, `just bench-own-run /path/to/bb 30 512 100000`
+gave these medians with Babashka 1.13.228:
+
+| Script | Startup, Parenox / Babashka | Work, Parenox / Babashka |
+|---|---:|---:|
+| Small script | 3.78 / 12.68 ms | 0.003 / 1.55 ms |
+| 512 sequential bindings | 4.20 / 13.09 ms | 0.08 / 3.82 ms |
+| Integer loop, 100,000 iterations | 3.85 / 12.69 ms | 1.35 / 3.54 ms |
+| Captured closure, 100,000 calls | 4.01 / 13.25 ms | 10.45 / 7.64 ms |
+
+On the closure workload, Parenox starts sooner but takes longer between
+the markers. All launches printed the same result and exited with
+status 0. These timings do not establish Clojure compatibility.
+
+### Compiled calls with a deadline
+
+On the same closure script, macOS sampled the timed VM loop for three
+seconds. The per-instruction clock check accounted for 1,726 of 2,199
+main-thread samples. The VM now polls in groups of up to 128
+instructions, and still checks before entering, returning successfully
+or starting output.
+
+On macOS arm64 with Babashka 1.13.228, the median of three alternating
+30-launch round medians was:
+
+| Parenox mode | Startup before → after | Work before → after |
+|---|---:|---:|
+| `--timeout-ms 2000` | 4.37 → 4.05 ms | 38.10 → 10.79 ms |
+| No deadline | 4.13 → 3.99 ms | 10.62 → 10.05 ms |
+
+This isolates the timed path on one script with 100,000 closure calls.
+It does not establish an untimed speedup or general compatibility.
+For each binary, run the same benchmark with and without
+`--parenox-timeout-ms 2000`:
+
+```sh
+./target/release/examples/script_bench --binary /path/to/parenox \
+  --babashka /path/to/bb --iterations 30 --loop-iterations 100000 \
+  --parenox-timeout-ms 2000
+```
+
+The timer is set only for Parenox. Babashka remains an independent
+output check, not a timed baseline; every launch must still produce
+the expected output and exit 0.
+
+The following comparisons predate the marker and cover the entire launch.
 
 Before lowering integer loops, on an Apple M3 Pro with
 [Babashka 1.13.228](https://github.com/babashka/babashka/releases/tag/v1.13.228),
@@ -390,5 +590,13 @@ not measure the new equality path.
 After adding short-circuit forms, the same sum control was 6.78 → 5.88 ms
 under the same protocol in a separate session. The sum does not exercise
 the new forms.
+
+After adding template macros and threading, the existing controls used
+two alternating pairs of 30 launches. Parenox's per-run p50 work times
+for 512 sequential bindings were 84.5–85.0 µs before and 93.0–96.0 µs
+after. For the 100,000-iteration integer loop they overlapped
+(1.34–1.36 ms before, 1.33–1.38 ms after). Every launch still passed the
+same output and exit checks against Babashka. These scripts measure
+existing runtime paths, not macro expansion or Pliers throughput.
 
 These are not comparisons with checkers for other languages.

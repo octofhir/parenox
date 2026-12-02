@@ -13,8 +13,13 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::start_with_args(&[])
+    }
+
+    fn start_with_args(args: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_parenox"))
             .arg("serve")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -49,6 +54,30 @@ impl Drop for Client {
     }
 }
 
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("parenox {name} {}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 const CONSUMER: &str = r#"(ns app (:require [store :as store]))
     (defn title {:t/sig '[string? :-> string?]} [name]
       (db/title (store/normalize name)))"#;
@@ -58,15 +87,7 @@ const EXTERNS: &str = "{db/title [string? :-> string?]}";
 
 #[test]
 fn opens_project_configuration_and_keeps_edits_in_memory() {
-    struct Fixture(PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let path = std::env::temp_dir().join(format!("parenox agent project {}", std::process::id()));
-    fs::create_dir(&path).unwrap();
-    let root = Fixture(path.canonicalize().unwrap());
+    let root = Fixture::new("agent project");
     fs::create_dir(root.0.join("src")).unwrap();
     fs::create_dir(root.0.join("test")).unwrap();
     for (path, source) in [
@@ -86,11 +107,7 @@ fn opens_project_configuration_and_keeps_edits_in_memory() {
     let opened = client.result(json!({
         "op": "open_project", "root": root.0, "aliases": ["test"]
     }));
-    let cli = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .current_dir(&root.0)
-        .args(["check", "--alias", "test", "--json"])
-        .output()
-        .unwrap();
+    let cli = root.cli(&["check", "--alias", "test", "--json"]);
     assert!(cli.status.success());
     assert_eq!(opened["ok"], true, "{opened}");
     assert_eq!(opened["complete"], true);
@@ -188,6 +205,125 @@ fn opens_project_configuration_and_keeps_edits_in_memory() {
     assert_eq!(hover["documentation"], "Normalize a patient label.");
     assert_eq!(hover["arglists"], json!(["[label]"]));
     assert_eq!(fs::read_to_string(provider).unwrap(), PROVIDER);
+}
+
+#[test]
+fn full_agent_checks_reuse_unchanged_unannotated_bodies() {
+    let mut client = Client::start_with_args(&["--check-unannotated"]);
+    let opened = client.result(json!({
+        "op": "open", "files": [
+            {"path": "app.clj", "source": "(ns app) (defn answer [] (inc nil))"},
+            {"path": "side.clj", "source": "(ns side) (defn other [] 42)"}
+        ]
+    }));
+    assert_eq!(opened["stats"]["checked_functions"], 2, "{opened}");
+    let has_mismatch = |report: &Value| {
+        report["files"][0]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "PNX2322")
+    };
+    assert!(has_mismatch(&opened), "{opened}");
+    let repeated = client.result(json!({"op": "update"}));
+    assert_eq!(repeated["stats"]["checked_functions"], 0, "{repeated}");
+    assert_eq!(repeated["stats"]["reused_functions"], 2, "{repeated}");
+    assert_eq!(
+        repeated["files"][0]["diagnostics"],
+        opened["files"][0]["diagnostics"]
+    );
+    let edited = client.result(json!({
+        "op": "update", "changes": [
+            {"path": "app.clj", "source": "(ns app) (defn answer [] (inc 41))"}
+        ]
+    }));
+    assert_eq!(edited["stats"]["checked_functions"], 1, "{edited}");
+    assert_eq!(edited["stats"]["reused_functions"], 1, "{edited}");
+    assert!(!has_mismatch(&edited), "{edited}");
+}
+
+#[test]
+fn edits_checks_and_formats_a_project_then_runs_a_local_namespace() {
+    let root = Fixture::new("CI workflow");
+    fs::create_dir_all(root.0.join("src/ci")).unwrap();
+    fs::create_dir_all(root.0.join("commands/ci")).unwrap();
+    fs::write(
+        root.0.join("deps.edn"),
+        r#"{:paths ["src"] :aliases {:report {:extra-paths ["commands"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("src/ci/inputs.cljc"),
+        "(ns ci.inputs)\n(def base #?(:clj 41 :cljs 0))\n",
+    )
+    .unwrap();
+    let path = root.0.join("src/build.clj");
+    let broken = concat!(
+        "(ns build (:require [ci.inputs :as input]))\n",
+        "(defn answer {:t/sig '[:-> int?]} []\n",
+        "    (inc   \"bad\"))\n(do)\n",
+    );
+    fs::write(&path, broken).unwrap();
+    let mut client = Client::start();
+    let opened = client.result(json!({"op": "open_project", "root": root.0}));
+    assert_eq!(opened["ok"], false, "{opened}");
+    assert_eq!(opened["files"][0]["diagnostics"][0]["code"], "PNX2322");
+
+    let fixed = broken.replace("\"bad\"", "input/base");
+    let updated = client.result(json!({
+        "op": "update", "changes": [{"path": path, "source": fixed}]
+    }));
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_eq!(updated["complete"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    fs::write(&path, &fixed).unwrap();
+
+    let checked = root.cli(&["check", "--json"]);
+    assert!(checked.status.success(), "{checked:?}");
+    let checked: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(
+        checked["files"][0]["source_hash"],
+        updated["files"][0]["source_hash"]
+    );
+    assert_eq!(
+        checked["files"][0]["diagnostics"],
+        updated["files"][0]["diagnostics"]
+    );
+
+    assert_eq!(root.cli(&["fmt", "--check"]).status.code(), Some(1));
+    let formatted = root.cli(&["fmt", "--write"]);
+    assert!(formatted.status.success(), "{formatted:?}");
+    assert!(root.cli(&["fmt", "--check"]).status.success());
+    assert_ne!(fs::read_to_string(&path).unwrap(), fixed);
+    assert!(root.cli(&["check"]).status.success());
+
+    let lint = root.cli(&["lint", "--fail-level", "error", "--format", "json"]);
+    assert!(lint.status.success(), "{lint:?}");
+    let lint: Value = serde_json::from_slice(&lint.stdout).unwrap();
+    assert_eq!(lint["findings"][0]["code"], "empty-do");
+    assert_eq!(lint["findings"][0]["level"], "warning");
+
+    // Load the same portable source the checker found through deps.edn.
+    fs::write(
+        root.0.join("commands/ci/report.clj"),
+        concat!(
+            "(ns ci.report (:require [ci.inputs :as input]))\n",
+            "(defn -main [] (prn ((fn [] (inc input/base)))))\n",
+        ),
+    )
+    .unwrap();
+    let run = root.cli(&[
+        "run",
+        "--backend",
+        "parenox",
+        "--alias",
+        "report",
+        "--main",
+        "ci.report",
+    ]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"42\n");
+    assert!(run.stderr.is_empty(), "{run:?}");
 }
 
 #[test]

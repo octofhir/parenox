@@ -1,7 +1,7 @@
 //! Lexical tail-position checks for loops in the built-in evaluator.
 use parenox_frontend::reader::{Form, Kind, Span};
 
-use super::core::Builtin;
+use super::{binding_name, core::Builtin, symbol_location};
 
 type Checked = Result<(), (Span, String)>;
 
@@ -15,64 +15,66 @@ pub(super) fn check_arity(expected: Option<usize>, actual: usize) -> Result<(), 
     }
 }
 
-const TRACKED: [&str; 6] = ["loop", "let", "and", "or", "when", "when-not"];
-
 #[derive(Clone, Copy)]
-struct Scope(u8);
-
-impl Scope {
-    fn new(is_core: impl Fn(&'static str) -> bool) -> Self {
-        let mut scope = 0;
-        for (index, name) in TRACKED.into_iter().enumerate() {
-            if is_core(name) {
-                scope |= 1 << index;
-            }
-        }
-        Self(scope)
-    }
-
-    fn bind(&mut self, form: &Form) {
-        if let Some(index) = form.symbol().and_then(tracked_index) {
-            self.0 &= !(1 << index);
-        }
-    }
-
-    fn core_name(self, operator: &str) -> Option<&str> {
-        if let Some((namespace, name)) = operator.split_once('/') {
-            return (namespace == "clojure.core").then_some(name);
-        }
-        tracked_index(operator)
-            .is_none_or(|index| (self.0 & (1 << index)) != 0)
-            .then_some(operator)
-    }
+struct Scope<'a> {
+    is_bound: &'a dyn Fn(&str) -> bool,
+    core_excluded: &'a dyn Fn(&str) -> bool,
 }
 
-fn tracked_index(operator: &str) -> Option<usize> {
-    TRACKED.into_iter().position(|name| name == operator)
+impl Scope<'_> {
+    fn core_name(self, operator: &str) -> Option<&str> {
+        match symbol_location(operator) {
+            (Some("clojure.core"), name) => Some(name),
+            (None, name) if !(self.is_bound)(name) && !(self.core_excluded)(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn validate_loop(
     pairs: &[[Form; 2]],
     body: &[Form],
-    is_core: impl Fn(&'static str) -> bool,
+    is_bound: impl Fn(&str) -> bool,
+    core_excluded: impl Fn(&str) -> bool,
 ) -> Checked {
-    bindings(pairs, body, Some(pairs.len()), Scope::new(is_core))
+    let scope = Scope {
+        is_bound: &is_bound,
+        core_excluded: &core_excluded,
+    };
+    bindings(pairs, body, Some(pairs.len()), scope)
 }
 
 fn bindings(
     pairs: &[[Form; 2]],
     body_forms: &[Form],
     tail: Option<usize>,
-    mut scope: Scope,
+    scope: Scope<'_>,
 ) -> Checked {
+    let mut locals = Vec::new();
     for [name, init] in pairs {
-        form(init, None, scope)?;
-        scope.bind(name);
+        form(
+            init,
+            None,
+            Scope {
+                is_bound: &|operator| locals.contains(&operator) || (scope.is_bound)(operator),
+                ..scope
+            },
+        )?;
+        if let Some(name) = binding_name(name) {
+            locals.push(name);
+        }
     }
-    body(body_forms, tail, scope)
+    body(
+        body_forms,
+        tail,
+        Scope {
+            is_bound: &|operator| locals.contains(&operator) || (scope.is_bound)(operator),
+            ..scope
+        },
+    )
 }
 
-fn body(forms: &[Form], tail: Option<usize>, scope: Scope) -> Checked {
+fn body(forms: &[Form], tail: Option<usize>, scope: Scope<'_>) -> Checked {
     if let Some((last, prefix)) = forms.split_last() {
         for expr in prefix {
             form(expr, None, scope)?;
@@ -82,17 +84,18 @@ fn body(forms: &[Form], tail: Option<usize>, scope: Scope) -> Checked {
     Ok(())
 }
 
-fn form(expr: &Form, tail: Option<usize>, scope: Scope) -> Checked {
+fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
     match &expr.kind {
         Kind::List(items) => {
             let Some((head, args)) = items.split_first() else {
                 return Ok(());
             };
             let Kind::Symbol(operator) = &head.kind else {
-                return Ok(());
+                form(head, None, scope)?;
+                return body(args, None, scope);
             };
             match operator.as_str() {
-                "quote" => return Ok(()),
+                "quote" | "fn*" => return Ok(()),
                 "recur" => {
                     check_arity(tail, args.len()).map_err(|error| (head.span, error))?;
                     return body(args, None, scope);
@@ -120,6 +123,7 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope) -> Checked {
                 return bindings(pairs, forms, tail, scope);
             }
             match core {
+                Some("fn") => return Ok(()),
                 Some("and" | "or") => return body(args, tail, scope),
                 Some("when" | "when-not") => {
                     if let Some((test, forms)) = args.split_first() {
@@ -128,8 +132,8 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope) -> Checked {
                     }
                     return Ok(());
                 }
-                // A shadowed core name is a regular call, not a macro.
-                None if tracked_index(operator).is_some() => return body(args, None, scope),
+                // A resolved var or local is a regular call, not a macro.
+                None if (scope.is_bound)(operator) => return body(args, None, scope),
                 _ => {}
             }
             // Do not guess whether unsupported macros evaluate their

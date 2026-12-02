@@ -1,0 +1,208 @@
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const VERSION: &str = "1.13.0-alpha11";
+const SCRIPT: &str = "generated.clj";
+const ROUNDS: usize = 64;
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new() -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "parenox-native-differential-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let project = Self(directory);
+        for dir in ["clj-config", "empty"] {
+            fs::create_dir(project.0.join(dir)).unwrap();
+        }
+
+        // Use the ordinary Maven cache by default, or an explicitly seeded
+        // one. The empty local repositories prevent fetching missing files.
+        let cache = std::env::var_os("PARENOX_DIFFERENTIAL_MAVEN_CACHE")
+            .map(PathBuf::from)
+            .or_else(parenox_classpath::default_maven_repository)
+            .expect("set PARENOX_DIFFERENTIAL_MAVEN_CACHE to a seeded Maven cache")
+            .canonicalize()
+            .expect("pinned JVM Clojure must be in an existing local Maven cache");
+        let cache = serde_json::to_string(cache.to_str().expect("UTF-8 Maven cache path")).unwrap();
+        let empty = reqwest::Url::from_directory_path(project.0.join("empty")).unwrap();
+        fs::write(
+            project.0.join("deps.edn"),
+            format!(
+                r#"{{:paths []
+                     :deps {{org.clojure/clojure {{:mvn/version "{VERSION}"}}}}
+                     :mvn/local-repo {cache}
+                     :mvn/repos {{"central" {{:url "{empty}"}} "clojars" {{:url "{empty}"}}}}}}
+"#
+            ),
+        )
+        .unwrap();
+        project
+    }
+
+    fn cli(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_parenox"));
+        command.current_dir(&self.0);
+        command
+    }
+
+    fn run(&self, backend: &str) -> Output {
+        let mut command = self.cli();
+        command.args(["run", "--backend", backend, "--timeout-ms", "30000"]);
+        if backend == "parenox" {
+            command
+                .env_clear()
+                .env("PATH", self.0.join("empty"))
+                .arg("--offline");
+        } else {
+            command.env("CLJ_CONFIG", self.0.join("clj-config"));
+        }
+        command.arg(SCRIPT).output().unwrap()
+    }
+
+    fn format(&self) -> Vec<u8> {
+        let output = self
+            .cli()
+            .args(["fmt", "--write", SCRIPT])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fmt --write failed: {output:?}");
+        fs::read(self.0.join(SCRIPT)).unwrap()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn generate() -> (String, Vec<String>) {
+    // Enumerate small integers, truthiness inputs and argument counts. The
+    // same input shapes exercise interpreted and compiled call sites.
+    let mut cases = Vec::new();
+    for i in 0..ROUNDS as i32 {
+        let x = i % 17 - 8;
+        let y = (i * 11) % 19 - 9;
+        let n = i % 6;
+        let flag = ["nil", "false", "true", "0", "\"\"", "[]", ":yes"][i as usize % 7];
+        let rest = match i % 4 {
+            0 => String::new(),
+            1 => format!(" {y}"),
+            2 => format!(" {y} nil"),
+            _ => format!(" {y} nil \"λ🙂\""),
+        };
+        cases.extend([
+            format!("(let [x {x}, y {y}] (if (< x y) (+ x y) (- x y)))"),
+            format!("(let [flag {flag}] (if flag [true {x}] [false {y}]))"),
+            format!("((fn [a b] (+ (* a a) (* b b))) {x} {y})"),
+            format!(
+                "(let [outer {x} make (fn [x] (fn [arg] [outer (+ x arg)]))\n\
+                 capture (make {y}) outer (+ outer 1)] (capture outer))"
+            ),
+            format!("((fn again [n acc] (if (< 0 n) (again (- n 1) (+ acc n)) acc)) {n} {x})"),
+            format!("((fn [n acc] (if (< 0 n) (recur (- n 1) (- acc n)) acc)) {n} {y})"),
+            format!("((fn [& xs] [(if xs :present :empty) (first xs) (count xs) xs]){rest})"),
+            format!(
+                "(let [build (fn [base & xs] (fn [n] [(+ base n) xs (count xs)]))]\n\
+                  ((build {x}{rest}) {y}))"
+            ),
+            format!(
+                "((fn [base] (let [f (fn [x & xs] [(+ base x) (= xs '({y})) xs])]\n\
+                   (f {x}{rest}))) {n})"
+            ),
+            format!(
+                "(let [arg {x}] (-> arg ((fn [x] (+ x {y}))) (* 2) ((fn [x] [x '(:literal 0)]))))"
+            ),
+        ]);
+    }
+
+    let mut source = String::from(";; Generated from bounded, portable Clojure forms.\n\n");
+    for (id, expression) in cases.iter().enumerate() {
+        writeln!(source, "(prn   [:case {id}\n{expression}])").unwrap();
+    }
+    (source, cases)
+}
+
+fn output_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes.split_inclusive(|byte| *byte == b'\n')
+}
+
+fn assert_same(stage: &str, expected: &Output, actual: &Output, cases: &[String]) {
+    if expected.stdout != actual.stdout {
+        let reference: Vec<_> = output_lines(&expected.stdout).collect();
+        let observed: Vec<_> = output_lines(&actual.stdout).collect();
+        let id = (0..reference.len().max(observed.len()))
+            .find(|&id| reference.get(id) != observed.get(id))
+            .expect("stdout bytes differ");
+        panic!(
+            "{stage}: first differing case {id}: {}\nJVM: {:?}\nObserved: {:?}\nObserved exit: {}; stderr: {}",
+            cases
+                .get(id)
+                .map_or("unexpected extra output", String::as_str),
+            reference.get(id).map(|line| String::from_utf8_lossy(line)),
+            observed.get(id).map(|line| String::from_utf8_lossy(line)),
+            actual.status,
+            String::from_utf8_lossy(&actual.stderr),
+        );
+    }
+    assert_eq!(
+        actual.status,
+        expected.status,
+        "{stage}: different exit status after matching case outputs; stderr: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(
+        actual.stderr,
+        expected.stderr,
+        "{stage}: different stderr after matching case outputs: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn generated_native_cases_match_pinned_jvm_before_and_after_formatting() {
+    let project = Project::new();
+    let (source, cases) = generate();
+    fs::write(project.0.join(SCRIPT), &source).unwrap();
+    let jvm = project.run("jvm");
+    assert!(
+        jvm.status.success() && jvm.stderr.is_empty(),
+        "pinned JVM failed; last case output: {:?}; stderr: {}",
+        String::from_utf8_lossy(&jvm.stdout).lines().last(),
+        String::from_utf8_lossy(&jvm.stderr)
+    );
+    assert_eq!(output_lines(&jvm.stdout).count(), cases.len());
+    assert_same(
+        "original native script",
+        &jvm,
+        &project.run("parenox"),
+        &cases,
+    );
+
+    let formatted = project.format();
+    assert_ne!(
+        formatted,
+        source.as_bytes(),
+        "fixture was already formatted"
+    );
+    let jvm_after = project.run("jvm");
+    assert_same("formatted JVM script", &jvm, &jvm_after, &cases);
+    assert_same(
+        "formatted native script",
+        &jvm_after,
+        &project.run("parenox"),
+        &cases,
+    );
+    assert_eq!(
+        project.format(),
+        formatted,
+        "a second --write changed the generated script"
+    );
+}

@@ -4,6 +4,7 @@ mod native_main;
 mod process;
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,13 +13,15 @@ use std::time::Duration;
 use parenox::reader::Conditionals;
 use parenox_runtime::{
     Clojurust, CommandExecutor, Engine, JvmMain, JvmProject, Phase, RunError, TestReport,
-    TestSelection,
+    TestSelection, valid_native_namespace,
 };
 use serde_json::json;
 
 use crate::cli::{
     BackendOptions, EvalOptions, JvmOptions, RunOptions, RuntimeBackend, RuntimeFormat, TestOptions,
 };
+use crate::config::{NativeRunProject, native_run_project};
+use crate::deps_fetch::download_source_jar;
 
 const NATIVE_CONDITIONALS: Conditionals<'static> =
     Conditionals::SelectFeatures(&[":cljrs", ":rust"]);
@@ -32,15 +35,16 @@ impl JvmOptions {
 
 impl BackendOptions {
     fn validate_own(&self, jvm: &JvmOptions) -> Result<(), RunError> {
-        if jvm.clojure.is_some()
-            || !jvm.aliases.is_empty()
-            || self.cljrs.is_some()
-            || self.deps_paths
-            || !self.source_paths.is_empty()
-        {
+        if jvm.clojure.is_some() || self.cljrs.is_some() {
             return Err(RunError::new(
                 Phase::Selection,
-                "--backend parenox does not accept external runtime or dependency options",
+                "--backend parenox does not accept external runtime options",
+            ));
+        }
+        if self.deps_paths {
+            return Err(RunError::new(
+                Phase::Selection,
+                "--deps-paths requires --backend clojurust; Parenox run reads deps.edn automatically",
             ));
         }
         Ok(())
@@ -53,10 +57,16 @@ impl BackendOptions {
                 "--deps-paths requires --backend clojurust",
             ));
         }
-        if self.cljrs.is_some() || !self.source_paths.is_empty() {
+        if self.cljrs.is_some() {
             return Err(RunError::new(
                 Phase::Selection,
-                "--cljrs and --src-path require --backend clojurust",
+                "--cljrs requires --backend clojurust",
+            ));
+        }
+        if !self.source_paths.is_empty() {
+            return Err(RunError::new(
+                Phase::Selection,
+                "--src-path requires --backend clojurust or run --backend parenox",
             ));
         }
         Ok(())
@@ -129,6 +139,18 @@ pub(super) fn eval(options: EvalOptions) -> Result<u8, String> {
 
 fn own_eval(options: &EvalOptions) -> Result<String, RunError> {
     options.runtime.validate_own(&options.jvm)?;
+    if !options.jvm.aliases.is_empty() {
+        return Err(RunError::new(
+            Phase::Selection,
+            "--alias with --backend parenox requires run",
+        ));
+    }
+    if !options.runtime.source_paths.is_empty() {
+        return Err(RunError::new(
+            Phase::Selection,
+            "--src-path with --backend parenox requires run",
+        ));
+    }
     if !options.jvm.project.is_dir() {
         return Err(RunError::new(
             Phase::Project,
@@ -146,6 +168,9 @@ fn own_eval(options: &EvalOptions) -> Result<String, RunError> {
 }
 
 pub(super) fn run(options: RunOptions) -> Result<u8, String> {
+    if options.offline && !matches!(options.runtime.backend, RuntimeBackend::Parenox) {
+        return Err("--offline requires --backend parenox".into());
+    }
     let command = match options.runtime.backend {
         RuntimeBackend::Jvm => jvm_run(&options)?,
         RuntimeBackend::Clojurust => native_run(&options)?,
@@ -163,20 +188,115 @@ fn own_run(options: &RunOptions) -> Result<u8, String> {
         .runtime
         .validate_own(&options.jvm)
         .map_err(|error| error.to_string())?;
-    let script = options.script.as_deref().ok_or(
-        "--backend parenox run requires a script file; namespace entry points are unsupported",
-    )?;
-    let result = Engine::default().run_script(
-        &options.jvm.project,
-        script,
-        &options.args,
-        &mut io::stdout().lock(),
-        options.timeout_ms.map(Duration::from_millis),
+    if let Some(namespace) = &options.main
+        && !valid_native_namespace(namespace)
+    {
+        return Err(format!(
+            "Expected a local Clojure namespace for --main, got {namespace:?}"
+        ));
+    }
+    let resolved = own_project(options)?;
+    let roots = resolved.as_ref().map_or_else(
+        || options.runtime.source_paths.as_slice(),
+        |project| project.paths.as_slice(),
     );
+    let mut engine = Engine::default();
+    let mut output = io::stdout().lock();
+    let project = &options.jvm.project;
+    let args = &options.args;
+    let timeout = options.timeout_ms.map(Duration::from_millis);
+    let alias_main = resolved.as_ref().and_then(|project| project.main.as_ref());
+    let result = match (
+        options.main.as_deref(),
+        options.script.as_deref(),
+        alias_main,
+    ) {
+        (Some(namespace), _, _) => {
+            engine.run_main_with_source_paths(project, roots, namespace, args, &mut output, timeout)
+        }
+        (_, Some(script), _) if script.as_os_str() == "-" => engine.run_stdin_with_source_paths(
+            project,
+            roots,
+            &mut io::stdin().lock(),
+            args,
+            &mut output,
+            timeout,
+        ),
+        (_, Some(script), _) => {
+            engine.run_script_with_source_paths(project, roots, script, args, &mut output, timeout)
+        }
+        (_, _, Some(main)) => {
+            let args: Vec<OsString> = main
+                .args
+                .iter()
+                .map(OsString::from)
+                .chain(args.iter().cloned())
+                .collect();
+            engine.run_main_with_source_paths(
+                project,
+                roots,
+                &main.namespace,
+                &args,
+                &mut output,
+                timeout,
+            )
+        }
+        _ => return Err(own_missing_entry()),
+    };
     match result {
         Ok(()) => Ok(0),
         Err(error) => report_error(error),
     }
+}
+
+fn own_project(options: &RunOptions) -> Result<Option<NativeRunProject>, String> {
+    let aliases = &options.jvm.aliases;
+    let explicit_entry = options.main.is_some() || options.script.is_some();
+    let manifest = if !options.runtime.source_paths.is_empty() {
+        if !aliases.is_empty() {
+            return Err("--alias and --src-path cannot be combined with --backend parenox".into());
+        }
+        None
+    } else {
+        if !explicit_entry && aliases.is_empty() {
+            return Err(own_missing_entry());
+        }
+        let manifest = options.jvm.project.join("deps.edn");
+        let exists = manifest
+            .try_exists()
+            .map_err(|error| format!("{}: {error}", manifest.display()))?;
+        if !exists && !aliases.is_empty() {
+            return Err(format!(
+                "{}: --alias requires a project deps.edn",
+                manifest.display()
+            ));
+        }
+        exists.then_some(manifest)
+    };
+    if let Some(script) = &options.script
+        && script.as_os_str() != "-"
+    {
+        Engine::validate_script(&options.jvm.project, script).map_err(|error| error.to_string())?;
+    }
+    let Some(manifest) = manifest else {
+        return explicit_entry.then_some(None).ok_or_else(own_missing_entry);
+    };
+    let mut fetch = download_source_jar;
+    native_run_project(
+        &manifest,
+        aliases,
+        explicit_entry,
+        if options.offline {
+            None
+        } else {
+            Some(&mut fetch)
+        },
+    )
+    .map(Some)
+}
+
+fn own_missing_entry() -> String {
+    "--backend parenox run requires a script, --main NAMESPACE or an alias with :main-opts".into()
 }
 
 fn jvm_run(options: &RunOptions) -> Result<Command, String> {

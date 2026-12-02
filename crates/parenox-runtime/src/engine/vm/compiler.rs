@@ -1,0 +1,531 @@
+//! Lower shared reader forms to instructions with resolved lexical slots.
+use std::sync::Arc;
+
+use parenox_frontend::reader::{Form, Kind, Span};
+
+use super::{
+    Arity, Builtin, Evaluation, Function, Instruction, Op, Prototype, RunError, Slot, Value,
+};
+use crate::engine::{binding_name, macros::Rewrite, map_pairs, recur, symbol_location};
+
+const MAX_ARITY: usize = 20;
+
+trait Lexical {
+    fn lookup(&mut self, name: &str) -> Option<Slot>;
+}
+
+struct Outer<'a>(&'a [(String, Value)]);
+
+impl Lexical for Outer<'_> {
+    fn lookup(&mut self, name: &str) -> Option<Slot> {
+        self.0
+            .iter()
+            .rposition(|(local, _)| local == name)
+            .map(Slot::Local)
+    }
+}
+
+pub(in crate::engine) fn compile<'a>(
+    eval: &Evaluation<'a, '_, '_>,
+    span: Span,
+    forms: &[Form],
+    var: Option<&'a str>,
+) -> Result<Value, RunError> {
+    let cx = Context {
+        eval,
+        path: eval.path.into(),
+        var,
+    };
+    cx.function(&mut Outer(&eval.locals), span, forms, var)?
+        .instantiate(|slot| match slot {
+            Slot::Local(index) => eval.locals[index].1.clone(),
+            _ => unreachable!("outer evaluator only exposes local slots"),
+        })
+        .ok_or_else(|| eval.error(span, super::nesting_limit()))
+}
+
+struct Context<'a, 'eval, 'session, 'log> {
+    eval: &'eval Evaluation<'a, 'session, 'log>,
+    path: Arc<str>,
+    // This Var is installed by the surrounding def/defn, not captured.
+    var: Option<&'a str>,
+}
+
+impl<'a> Context<'a, '_, '_, '_> {
+    fn function(
+        &self,
+        enclosing: &mut dyn Lexical,
+        span: Span,
+        forms: &[Form],
+        var: Option<&str>,
+    ) -> Result<Prototype, RunError> {
+        let (this, forms) = match forms {
+            [name, remaining @ ..] if name.symbol().is_some() => {
+                let name = binding_name(name).ok_or_else(|| {
+                    self.eval
+                        .error(name.span, "fn requires a simple symbol name")
+                })?;
+                (Some(name), remaining)
+            }
+            _ => (None, forms),
+        };
+        let forms = match forms {
+            [
+                Form {
+                    kind: Kind::List(clause),
+                    ..
+                },
+            ] => clause,
+            _ => forms,
+        };
+        let Some((params, body)) = forms.split_first() else {
+            return Err(self.eval.error(span, "fn requires a parameter vector"));
+        };
+        let Kind::Vector(params_vec) = &params.kind else {
+            return Err(self.eval.error(
+                params.span,
+                "Parenox does not support multiple arities or metadata on function signatures; expected a parameter vector",
+            ));
+        };
+        let (required, rest) = match params_vec
+            .iter()
+            .position(|param| matches!(&param.kind, Kind::Symbol(name) if name == "&"))
+        {
+            Some(marker) => {
+                let [rest] = &params_vec[marker + 1..] else {
+                    return Err(self.eval.error(
+                        params_vec[marker].span,
+                        "Parenox requires exactly one rest parameter after &",
+                    ));
+                };
+                (&params_vec[..marker], Some(rest))
+            }
+            None => (&params_vec[..], None),
+        };
+        if required.len() > MAX_ARITY {
+            return Err(self
+                .eval
+                .error(params.span, "Parenox supports up to 20 fixed parameters"));
+        }
+        if let [map, _, ..] = body
+            && let Kind::Map(entries) = &map.kind
+            && entries.iter().step_by(2).any(
+                |key| matches!(&key.kind, Kind::Keyword(name) if name == ":pre" || name == ":post"),
+            )
+        {
+            return Err(self.eval.error(
+                map.span,
+                "Parenox does not support function pre/post conditions",
+            ));
+        }
+        let arity = if rest.is_some() {
+            Arity::Variadic(required.len())
+        } else {
+            Arity::Fixed(required.len())
+        };
+        let mut compiler = Compiler {
+            cx: self,
+            enclosing,
+            code: Vec::new(),
+            locals: this
+                .into_iter()
+                .map(|name| (name.to_owned(), Slot::This))
+                .collect(),
+            local_count: 0,
+            captures: Vec::new(),
+            arity,
+        };
+        for param in required.iter().chain(rest) {
+            let name = binding_name(param).ok_or_else(|| {
+                self.eval
+                    .error(param.span, "Parenox requires simple symbol parameters")
+            })?;
+            compiler.bind(name);
+        }
+        compiler.body(body, true, span)?;
+        compiler.emit(Op::Return, span);
+        Ok(Prototype {
+            captures: compiler
+                .captures
+                .into_iter()
+                .map(|(_, slot)| slot)
+                .collect(),
+            function: Arc::new(Function {
+                name: this.or(var).unwrap_or("<anonymous>").into(),
+                path: self.path.clone(),
+                arity,
+                code: compiler.code,
+            }),
+        })
+    }
+}
+
+struct Compiler<'a, 'borrow, 'eval, 'session, 'log> {
+    cx: &'borrow Context<'a, 'eval, 'session, 'log>,
+    enclosing: &'borrow mut dyn Lexical,
+    code: Vec<Instruction>,
+    locals: Vec<(String, Slot)>,
+    local_count: usize,
+    captures: Vec<(Arc<str>, Slot)>,
+    arity: Arity,
+}
+
+impl Lexical for Compiler<'_, '_, '_, '_, '_> {
+    fn lookup(&mut self, name: &str) -> Option<Slot> {
+        if let Some((_, slot)) = self.locals.iter().rev().find(|(local, _)| local == name) {
+            return Some(*slot);
+        }
+        if let Some(index) = self
+            .captures
+            .iter()
+            .position(|(local, _)| local.as_ref() == name)
+        {
+            return Some(Slot::Capture(index));
+        }
+        let source = self.enclosing.lookup(name)?;
+        let slot = Slot::Capture(self.captures.len());
+        self.captures.push((name.into(), source));
+        Some(slot)
+    }
+}
+
+enum Name {
+    Lexical(Slot),
+    Global(Arc<str>, Arc<str>),
+    Builtin(Builtin),
+}
+
+impl Name {
+    fn load(self) -> Op {
+        match self {
+            Self::Lexical(slot) => Op::Load(slot),
+            Self::Global(namespace, name) => Op::Global(namespace, name),
+            Self::Builtin(builtin) => Op::Constant(Value::Builtin(builtin)),
+        }
+    }
+}
+
+impl<'a> Compiler<'a, '_, '_, '_, '_> {
+    fn resolve(&mut self, symbol: &str) -> Option<Name> {
+        let (namespace, name) = symbol_location(symbol);
+        if namespace.is_none()
+            && let Some(slot) = self.lookup(name)
+        {
+            return Some(Name::Lexical(slot));
+        }
+        let eval = self.cx.eval;
+        let current = &eval.engine.namespace;
+        let target = namespace
+            .map(|name| eval.namespace_alias(current, name).unwrap_or(name))
+            .unwrap_or(current);
+        if eval.resolve_global(target, name).is_some()
+            || (target == &**current && self.cx.var == Some(name))
+        {
+            return Some(Name::Global(target.into(), name.into()));
+        }
+        let core = eval.core_reference(symbol)?;
+        if namespace.is_none() && eval.resolve_global("clojure.core", core).is_some() {
+            return Some(Name::Global("clojure.core".into(), name.into()));
+        }
+        if eval.find_macro(symbol).is_some() {
+            return None;
+        }
+        Builtin::named(core).map(Name::Builtin)
+    }
+
+    fn emit(&mut self, op: Op, span: Span) -> usize {
+        let index = self.code.len();
+        self.code.push(Instruction { op, span });
+        index
+    }
+
+    fn patch_jump(&mut self, index: usize) {
+        let next = self.code.len();
+        match &mut self.code[index].op {
+            Op::Jump(target) | Op::JumpIf { target, .. } => *target = next,
+            _ => unreachable!("branch instruction"),
+        }
+    }
+
+    fn bind(&mut self, name: &str) {
+        let index = self.local_count;
+        self.local_count += 1;
+        self.locals.push((name.to_owned(), Slot::Local(index)));
+    }
+
+    fn body(&mut self, forms: &[Form], tail: bool, span: Span) -> Result<(), RunError> {
+        let Some((last, prefix)) = forms.split_last() else {
+            self.emit(Op::Constant(Value::Nil), span);
+            return Ok(());
+        };
+        for form in prefix {
+            self.expression(form, false)?;
+            self.emit(Op::Pop, form.span);
+        }
+        self.expression(last, tail)
+    }
+
+    fn expressions(&mut self, forms: &[Form]) -> Result<(), RunError> {
+        for form in forms {
+            self.expression(form, false)?;
+        }
+        Ok(())
+    }
+
+    fn expression(&mut self, form: &Form, tail: bool) -> Result<(), RunError> {
+        let eval = self.cx.eval;
+        eval.deadline.check()?;
+        let op = match &form.kind {
+            Kind::Symbol(symbol) => self
+                .resolve(symbol)
+                .ok_or_else(|| {
+                    eval.error(form.span, format!("Unable to resolve symbol: {symbol}"))
+                })?
+                .load(),
+            Kind::Quote(quoted) => Op::Constant(eval.quoted(quoted)?),
+            Kind::List(items) => return self.list(form.span, items, tail),
+            Kind::Vector(items) => {
+                self.expressions(items)?;
+                Op::Vector(items.len())
+            }
+            Kind::Map(entries) => {
+                let pairs = map_pairs(entries).map_err(|error| eval.error(form.span, error))?;
+                for [key, value] in pairs {
+                    self.expression(key, false)?;
+                    self.expression(value, false)?;
+                    self.emit(Op::CheckMapKey, key.span);
+                }
+                Op::Map(pairs.len())
+            }
+            _ => Op::Constant(eval.scalar(form)?),
+        };
+        self.emit(op, form.span);
+        Ok(())
+    }
+
+    fn list(&mut self, span: Span, items: &[Form], tail: bool) -> Result<(), RunError> {
+        let eval = self.cx.eval;
+        let Some((head, args)) = items.split_first() else {
+            self.emit(Op::Constant(Value::list(Vec::new()).unwrap()), span);
+            return Ok(());
+        };
+        let mut name = None;
+        if let Kind::Symbol(symbol) = &head.kind {
+            match symbol.as_str() {
+                "quote" => {
+                    let [quoted] = args else {
+                        return Err(eval.error(span, "quote requires one argument"));
+                    };
+                    self.emit(Op::Constant(eval.quoted(quoted)?), span);
+                    return Ok(());
+                }
+                "if" => {
+                    let [test, yes, fallback @ ..] = args else {
+                        return Err(eval.error(span, "if requires two or three arguments"));
+                    };
+                    if fallback.len() > 1 {
+                        return Err(eval.error(span, "if requires two or three arguments"));
+                    }
+                    return self.conditional(
+                        test,
+                        false,
+                        std::slice::from_ref(yes),
+                        fallback,
+                        tail,
+                        span,
+                    );
+                }
+                "do" => return self.body(args, tail, span),
+                "let*" => return self.bindings(args, span, tail),
+                "fn*" => return self.closure(args, head.span),
+                "recur" => {
+                    let Arity::Fixed(arity) = self.arity else {
+                        return Err(eval.error(
+                            head.span,
+                            "Parenox does not support recur in variadic functions",
+                        ));
+                    };
+                    recur::check_arity(tail.then_some(arity), args.len())
+                        .map_err(|message| eval.error(head.span, message))?;
+                    self.expressions(args)?;
+                    self.emit(Op::Recur(arity), span);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            if let Some(template) = eval.find_macro(symbol).cloned()
+                && (symbol_location(symbol).0.is_some() || self.lookup(symbol).is_none())
+            {
+                return self.expand(Rewrite::User(symbol, template), head.span, args, tail);
+            }
+            match self.resolve(symbol) {
+                Some(Name::Builtin(builtin)) => {
+                    builtin
+                        .check_inline_arity(args.len())
+                        .map_err(|message| eval.error(span, message))?;
+                    self.expressions(args)?;
+                    self.emit(Op::Builtin(builtin, args.len()), span);
+                    return Ok(());
+                }
+                Some(target) => {
+                    self.emit(target.load(), head.span);
+                    name = Some(symbol.as_str().into());
+                }
+                None => match eval.core_reference(symbol) {
+                    Some("fn") => return self.closure(args, head.span),
+                    Some(core @ ("->" | "->>")) => {
+                        return self.expand(Rewrite::Thread(core == "->"), head.span, args, tail);
+                    }
+                    Some("let") => return self.bindings(args, span, tail),
+                    Some(core @ ("and" | "or")) => {
+                        return self.short_circuit(args, core == "and", span, tail);
+                    }
+                    Some(core @ ("when" | "when-not")) => {
+                        let Some((test, body)) = args.split_first() else {
+                            return Err(eval.error(span, format!("{core} requires a test")));
+                        };
+                        return self.conditional(test, core == "when-not", body, &[], tail, span);
+                    }
+                    None if eval.core_excluded(symbol) => {
+                        return Err(
+                            eval.error(head.span, format!("Unable to resolve symbol: {symbol}"))
+                        );
+                    }
+                    _ => {
+                        return Err(eval.error(
+                            head.span,
+                            format!("Unsupported function or macro: {symbol}"),
+                        ));
+                    }
+                },
+            }
+        } else {
+            self.expression(head, false)?;
+        };
+        self.expressions(args)?;
+        self.emit(
+            Op::Call {
+                count: args.len(),
+                name,
+                head: head.span,
+            },
+            span,
+        );
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        rewrite: Rewrite<'_>,
+        span: Span,
+        args: &[Form],
+        tail: bool,
+    ) -> Result<(), RunError> {
+        let eval = self.cx.eval;
+        let guard = eval
+            .expansions
+            .enter()
+            .map_err(|error| eval.error(span, error))?;
+        let form = rewrite
+            .expand(&guard, args, span)
+            .map_err(|(span, error)| eval.error(span, error))?;
+        self.expression(&form, tail)
+    }
+
+    fn closure(&mut self, forms: &[Form], span: Span) -> Result<(), RunError> {
+        let prototype = self.cx.function(self, span, forms, None)?;
+        self.emit(Op::Closure(prototype), span);
+        Ok(())
+    }
+
+    fn bindings(&mut self, args: &[Form], span: Span, tail: bool) -> Result<(), RunError> {
+        let eval = self.cx.eval;
+        let Some((
+            Form {
+                kind: Kind::Vector(bindings),
+                ..
+            },
+            body,
+        )) = args.split_first()
+        else {
+            return Err(eval.error(span, "let requires a binding vector"));
+        };
+        let (pairs, []) = bindings.as_chunks::<2>() else {
+            return Err(eval.error(span, "let requires a value for each binding"));
+        };
+        let scope = self.locals.len();
+        for [name, value] in pairs {
+            let name = binding_name(name)
+                .ok_or_else(|| eval.error(name.span, "Parenox requires simple symbol bindings"))?;
+            self.expression(value, false)?;
+            self.bind(name);
+            self.emit(Op::Bind, value.span);
+        }
+        self.body(body, tail, span)?;
+        self.locals.truncate(scope);
+        self.local_count -= pairs.len();
+        if !pairs.is_empty() {
+            self.emit(Op::Leave(pairs.len()), span);
+        }
+        Ok(())
+    }
+
+    fn conditional(
+        &mut self,
+        condition: &Form,
+        skip_if: bool,
+        yes: &[Form],
+        no: &[Form],
+        tail: bool,
+        span: Span,
+    ) -> Result<(), RunError> {
+        self.expression(condition, false)?;
+        let skip = self.emit(
+            Op::JumpIf {
+                test: skip_if,
+                target: 0,
+            },
+            condition.span,
+        );
+        self.body(yes, tail, span)?;
+        let done = self.emit(Op::Jump(0), span);
+        self.patch_jump(skip);
+        self.body(no, tail, span)?;
+        self.patch_jump(done);
+        Ok(())
+    }
+
+    fn short_circuit(
+        &mut self,
+        forms: &[Form],
+        and: bool,
+        span: Span,
+        tail: bool,
+    ) -> Result<(), RunError> {
+        let Some((last, prefix)) = forms.split_last() else {
+            self.emit(
+                Op::Constant(if and { Value::Bool(true) } else { Value::Nil }),
+                span,
+            );
+            return Ok(());
+        };
+        let mut jumps = Vec::new();
+        for form in prefix {
+            self.expression(form, false)?;
+            self.emit(Op::Dup, form.span);
+            jumps.push(self.emit(
+                Op::JumpIf {
+                    test: !and,
+                    target: 0,
+                },
+                form.span,
+            ));
+            self.emit(Op::Pop, form.span);
+        }
+        self.expression(last, tail)?;
+        for jump in jumps {
+            self.patch_jump(jump);
+        }
+        Ok(())
+    }
+}

@@ -83,7 +83,7 @@ impl LongLoop {
 pub(super) fn compile<'a>(
     eval: &Evaluation<'a, '_, '_>,
     locals_start: usize,
-    body: &'a [Form],
+    body: &[Form],
 ) -> Option<LongLoop> {
     let active = &eval.locals[locals_start..];
     let [tail] = body else {
@@ -121,7 +121,7 @@ pub(super) fn compile<'a>(
 
 struct Compiler<'e, 'a, 's, 'l> {
     eval: &'e Evaluation<'a, 's, 'l>,
-    active: &'e [(&'a str, Value)],
+    active: &'e [(String, Value)],
     instructions: Vec<Op>,
 }
 
@@ -135,7 +135,7 @@ impl<'a> Compiler<'_, 'a, '_, '_> {
         Some(index)
     }
 
-    fn tail(&mut self, form: &'a Form) -> Option<()> {
+    fn tail(&mut self, form: &Form) -> Option<()> {
         match call(form) {
             Some(("if", [test, yes, no])) => {
                 let (operator, [left, right]) = call(test)? else {
@@ -167,10 +167,10 @@ impl<'a> Compiler<'_, 'a, '_, '_> {
         Some(())
     }
 
-    fn integer(&mut self, form: &'a Form) -> Option<()> {
+    fn integer(&mut self, form: &Form) -> Option<()> {
         let op = match &form.kind {
             Kind::Symbol(symbol) => {
-                Op::Load(self.active.iter().rposition(|(name, _)| *name == symbol)?)
+                Op::Load(self.active.iter().rposition(|(name, _)| name == symbol)?)
             }
             Kind::Number => match self.eval.scalar(form).ok()? {
                 Value::Integer(value) => Op::Literal(value),

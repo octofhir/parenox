@@ -21,6 +21,9 @@ pub(crate) enum Command {
     Check {
         #[command(flatten)]
         options: CheckOptions,
+        /// Label the Clojure source read when '-' is the only input path.
+        #[arg(long, value_name = "FILE")]
+        stdin_filename: Option<PathBuf>,
         /// Accept analysis-coverage warnings and report incomplete checks.
         #[arg(long)]
         allow_incomplete: bool,
@@ -32,6 +35,11 @@ pub(crate) enum Command {
     Eval(EvalOptions),
     /// Run a Clojure script, namespace main or deps.edn alias.
     Run(RunOptions),
+    /// Prepare project dependencies without running Clojure code.
+    Deps {
+        #[command(subcommand)]
+        command: DepsCommand,
+    },
     /// Run clojure.test namespaces on the project's JVM.
     Test(TestOptions),
     /// Send explicit requests to an existing local nREPL server.
@@ -65,7 +73,11 @@ pub(crate) enum Command {
         path: String,
     },
     /// Check in-memory source snapshots over the JSON Lines protocol.
-    Serve,
+    Serve {
+        /// Check recognized function and method bodies without a declared signature.
+        #[arg(long)]
+        check_unannotated: bool,
+    },
     /// Serve editor diagnostics and navigation using LSP over stdio.
     Lsp(LspOptions),
     /// Measure repeated checks of a single source file.
@@ -77,9 +89,22 @@ pub(crate) enum Command {
     },
 }
 
+#[derive(Subcommand)]
+pub(crate) enum DepsCommand {
+    /// Fetch supported source JARs from deps.edn into the local Maven cache.
+    Fetch {
+        /// Project directory containing deps.edn.
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        project: PathBuf,
+        /// Select a deps.edn alias. Repeat to combine aliases in order.
+        #[arg(long = "alias", value_name = "NAME")]
+        aliases: Vec<String>,
+    },
+}
+
 #[derive(Args)]
 pub(crate) struct JvmOptions {
-    /// Project directory. JVM commands and --deps-paths use its deps.edn.
+    /// Project directory. JVM commands, Parenox run and --deps-paths read deps.edn here.
     #[arg(long, value_name = "DIR", default_value = ".")]
     pub(crate) project: PathBuf,
     /// Select a deps.edn alias. Repeat to combine aliases in order.
@@ -121,10 +146,13 @@ pub(crate) struct RunOptions {
     /// Invoke the namespace's -main.
     #[arg(long, value_name = "NAMESPACE", conflicts_with = "script")]
     pub(crate) main: Option<String>,
+    /// Do not download missing dependencies with --backend parenox.
+    #[arg(long)]
+    pub(crate) offline: bool,
     /// Terminate execution if the run exceeds this many milliseconds.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) timeout_ms: Option<u64>,
-    /// Script path relative to the project directory.
+    /// Script path relative to the project directory, or '-' for stdin with Parenox or JVM.
     #[arg(value_name = "SCRIPT")]
     pub(crate) script: Option<PathBuf>,
     /// Arguments passed to the program.
@@ -140,7 +168,7 @@ pub(crate) struct BackendOptions {
     /// External clojurust executable (defaults to cljrs).
     #[arg(long, value_name = "EXECUTABLE")]
     pub(crate) cljrs: Option<PathBuf>,
-    /// Source root for clojurust namespace loading. Repeat to add more roots.
+    /// Local source root for clojurust or Parenox run. Parenox also accepts source JARs.
     #[arg(long = "src-path", value_name = "DIR")]
     pub(crate) source_paths: Vec<PathBuf>,
     /// Use local source roots from deps.edn for clojurust, including selected alias paths.
@@ -256,12 +284,21 @@ pub(crate) struct LspOptions {
     /// Use cached ClojureDocs without downloading updates.
     #[arg(long)]
     pub(crate) clojuredocs_offline: bool,
+    /// Publish built-in lint findings for open Clojure buffers.
+    #[arg(long)]
+    pub(crate) lint: bool,
+    /// Enable lint diagnostics with rule levels from this explicit EDN file.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) lint_config: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct FmtOptions {
     #[command(flatten)]
     pub(crate) project: ProjectOptions,
+    /// Label the Clojure or EDN source read when '-' is the only input path.
+    #[arg(long, value_name = "FILE", conflicts_with = "write")]
+    pub(crate) stdin_filename: Option<PathBuf>,
     /// Exit 1 if formatting would change any file; do not write.
     #[arg(long)]
     pub(crate) check: bool,
@@ -275,28 +312,42 @@ pub(crate) enum Format {
     Pretty,
     Plain,
     Json,
+    Sarif,
 }
 
 #[derive(Args)]
 pub(crate) struct LintOptions {
-    /// Source files or directories (.clj, .cljs, .cljc), or one '-' for stdin.
-    #[arg(value_name = "PATH", required = true)]
+    /// Source files, directories or '-' for stdin; defaults to project paths.
+    #[arg(value_name = "PATH")]
     pub(crate) paths: Vec<PathBuf>,
+    /// Include paths from a deps.edn alias. Repeat to combine aliases in order.
+    #[arg(long = "alias", value_name = "NAME", conflicts_with = "paths")]
+    pub(crate) aliases: Vec<String>,
     /// Use this filename for stdin diagnostics and dialect selection; do not open it.
     #[arg(long, value_name = "FILE")]
     pub(crate) stdin_filename: Option<PathBuf>,
-    /// Read built-in rule levels from this EDN file. No config is auto-loaded.
+    /// Read rule levels from an explicit EDN file. Rule config is never auto-loaded.
     #[arg(long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
     /// Finding output format.
     #[arg(long, value_enum, default_value_t = LintFormat::Plain)]
     pub(crate) format: LintFormat,
+    /// Minimum finding level that makes lint exit with status 1.
+    #[arg(long, value_enum, default_value_t = LintFailLevel::Warning)]
+    pub(crate) fail_level: LintFailLevel,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum LintFailLevel {
+    Warning,
+    Error,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum LintFormat {
     Plain,
     Json,
+    Sarif,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
