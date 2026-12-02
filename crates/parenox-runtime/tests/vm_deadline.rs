@@ -68,3 +68,17 @@ fn rechecks_before_inline_and_indirect_vm_output_even_in_a_short_function() {
 fn a_compiled_result_cannot_escape_after_its_deadline() {
     only_first_print_is_observable("(prn ((fn [] (prn :before) :after)))");
 }
+
+#[test]
+fn does_not_print_the_next_builtin_reduction_step_after_its_deadline() {
+    let mut output = SlowFirstLine::default();
+    let error = Engine::default()
+        .eval(
+            &["(reduce prn :seed [:before :after])".to_owned()],
+            &mut output,
+            Some(BUDGET),
+        )
+        .unwrap_err();
+    assert_eq!(error.exit_code(), Some(124), "{error}");
+    assert_eq!(output.bytes, b":seed :before\n");
+}

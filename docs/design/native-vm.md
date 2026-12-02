@@ -69,6 +69,21 @@ a call argument, then prove it is reclaimed after the last root is gone.
 Also test allocation while the caller has live locals, captured values
 and staged arguments. No such cycles exist in this slice.
 
+## Reduction
+
+The native `reduce` accepts lists, vectors and `nil`. Without an initial
+value, it starts with the first item, or calls the reducer with zero
+arguments if the input is empty. With an initial value and no items,
+it returns that value unchanged. Each step runs the reducer on the
+same VM stack, under the same depth and time limits.
+
+`reduced` wraps a value; `ensure-reduced` leaves an existing wrapper
+unchanged. `reduced?` tests for a wrapper and `unreduced` removes one
+layer. A wrapper returned by a two-argument step ends the reduction and
+loses one layer. An initial value, a singleton input without an initial
+value, or a result from the zero-argument call is not unwrapped.
+Maps, sets, strings and arbitrary seqable objects are not supported here.
+
 ## Verification and limits
 
 Run the [closure fixture](../../tests/fixtures/native-closures.clj) on both
@@ -178,9 +193,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner no longer stops at the arity clauses of `find-first`.
-It stops while compiling the transducer body at
-`medley/core.cljc:17:12: Unsupported function or macro: ensure-reduced`.
+the native runner compiles `find-first`, including its reduction calls.
+It stops while compiling `dissoc-in` at
+`medley/core.cljc:27:5: Unsupported function or macro: if-let`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

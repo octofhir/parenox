@@ -761,6 +761,18 @@ impl Evaluation<'_, '_, '_> {
                         format!("Unsupported function or macro: {symbol}"),
                     )
                 })?;
+                if builtin == Builtin::Reduce {
+                    let values = self.values(args)?;
+                    return vm::call(
+                        self,
+                        Value::Builtin(builtin),
+                        values,
+                        head.span,
+                        form.span,
+                        Some(symbol),
+                    )
+                    .map(Outcome::Value);
+                }
                 builtin
                     .check_inline_arity(args.len())
                     .map_err(|message| self.error(form.span, message))?;

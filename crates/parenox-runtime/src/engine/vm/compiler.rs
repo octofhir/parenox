@@ -400,7 +400,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 return self.expand(Rewrite::User(symbol, template), head.span, args, tail);
             }
             match self.resolve(symbol) {
-                Some(Name::Builtin(builtin)) => {
+                Some(Name::Builtin(builtin)) if builtin != Builtin::Reduce => {
                     builtin
                         .check_inline_arity(args.len())
                         .map_err(|message| eval.error(span, message))?;

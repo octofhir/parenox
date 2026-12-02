@@ -20,6 +20,11 @@ pub(super) enum Builtin {
     Contains,
     Assoc,
     Dissoc,
+    Reduce,
+    Reduced,
+    IsReduced,
+    EnsureReduced,
+    Unreduced,
     Println,
     Prn,
 }
@@ -41,6 +46,11 @@ impl Builtin {
             "contains?" => Self::Contains,
             "assoc" => Self::Assoc,
             "dissoc" => Self::Dissoc,
+            "reduce" => Self::Reduce,
+            "reduced" => Self::Reduced,
+            "reduced?" => Self::IsReduced,
+            "ensure-reduced" => Self::EnsureReduced,
+            "unreduced" => Self::Unreduced,
             "println" => Self::Println,
             "prn" => Self::Prn,
             _ => Self::Arithmetic(IntegerBinary::named(name)?),
@@ -163,6 +173,22 @@ impl Builtin {
             Self::Dissoc => match args {
                 [collection, keys @ ..] => update::dissoc(collection, keys),
                 _ => Err(arity("dissoc", args.len())),
+            },
+            Self::Reduce => unreachable!("reduce invokes its reducer in the VM"),
+            Self::Reduced | Self::EnsureReduced => match args {
+                [value] if self == Self::EnsureReduced && value.is_reduced() => Ok(value.clone()),
+                [value] => Value::reduced(value.clone())
+                    .ok_or_else(|| "Parenox value nesting limit exceeded".into()),
+                _ if self == Self::EnsureReduced => Err(arity("ensure-reduced", args.len())),
+                _ => Err(arity("reduced", args.len())),
+            },
+            Self::IsReduced => match args {
+                [value] => Ok(Value::Bool(value.is_reduced())),
+                _ => Err(arity("reduced?", args.len())),
+            },
+            Self::Unreduced => match args {
+                [value] => Ok(value.clone().unreduced()),
+                _ => Err(arity("unreduced", args.len())),
             },
             Self::Println | Self::Prn => {
                 print_line(output, args, matches!(self, Self::Prn))

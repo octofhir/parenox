@@ -156,7 +156,9 @@ fn published_cached_medley_maven() {
     assert!(own.stdout.is_empty(), "{own:?}");
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
-        error.contains("medley-1.9.0.jar!/medley/core.cljc:17:12: Unsupported function or macro: ensure-reduced"),
+        error.contains(
+            "medley-1.9.0.jar!/medley/core.cljc:27:5: Unsupported function or macro: if-let"
+        ),
         "{error}"
     );
 }

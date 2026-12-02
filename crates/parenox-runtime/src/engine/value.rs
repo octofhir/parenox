@@ -24,12 +24,28 @@ pub(super) enum Value {
     List(Collection<Value>),
     Map(Collection<(Value, Value)>),
     Closure(Arc<Closure>),
+    Reduced(Arc<Reduced>),
     Builtin(Builtin),
     Var {
         namespace: Arc<str>,
         name: Arc<str>,
     },
 }
+
+#[derive(Clone, Debug)]
+pub(super) struct Reduced {
+    value: Value,
+    depth: usize,
+}
+
+impl PartialEq for Reduced {
+    fn eq(&self, other: &Self) -> bool {
+        // Reduced is a wrapper object, not another structural collection.
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Reduced {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Collection<T> {
@@ -104,11 +120,28 @@ impl Value {
         Collection::checked(entries, child_depth).map(Self::Map)
     }
 
+    pub(super) fn reduced(value: Self) -> Option<Self> {
+        let depth = value.depth() + 1;
+        (depth <= MAX_NESTING_DEPTH).then(|| Self::Reduced(Arc::new(Reduced { value, depth })))
+    }
+
+    pub(super) fn is_reduced(&self) -> bool {
+        matches!(self, Self::Reduced(_))
+    }
+
+    pub(super) fn unreduced(self) -> Self {
+        match self {
+            Self::Reduced(reduced) => Arc::unwrap_or_clone(reduced).value,
+            other => other,
+        }
+    }
+
     pub(super) fn depth(&self) -> usize {
         match self {
             Self::Vector(collection) | Self::List(collection) => collection.depth,
             Self::Map(collection) => collection.depth,
             Self::Closure(closure) => closure.depth,
+            Self::Reduced(reduced) => reduced.depth,
             _ => 0,
         }
     }
@@ -180,6 +213,7 @@ impl fmt::Display for PrintedValue<'_> {
             }
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),
             Value::Closure(closure) => closure.fmt(f),
+            Value::Reduced(_) => f.write_str("#<reduced>"),
             Value::Builtin(_) => f.write_str("#<builtin>"),
         }
     }

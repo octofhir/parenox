@@ -331,3 +331,90 @@ fn offline_runtime_scope_is_not_treated_as_provided() {
         assert!(!project.0.join("repository/demo/base").exists());
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn reduce_list_vector_and_nil_match_pinned_jvm() {
+    let project = Project::pinned("reduce");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-reduce.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:sources 6 6 16 16 0 10]\n",
+            ":zero-call\n",
+            "[:no-steps true :empty true true :unused :single]\n",
+            "[:wrappers true false true true :wrapped :plain]\n",
+            "[:step 2]\n[:step 3]\n[:stopped-list 6]\n",
+            "[:step 3]\n[:stopped-vector 13]\n",
+            "[:one-unwrap true]\n[:nil-result nil]\n[:nested 4]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn reduce_arity_failures_match_pinned_jvm() {
+    let project = Project::pinned("reduce-arity");
+    for (fixture, expected_output, diagnostic, callee) in [
+        (
+            include_str!("fixtures/native-reduce-wrong.clj"),
+            b":reducer\n:init\n:collection\n".as_slice(),
+            "Wrong number of args (2) passed to:",
+            "only-one",
+        ),
+        (
+            "(reduce (do (prn :reducer) +))",
+            b":reducer\n".as_slice(),
+            "Wrong number of args (1) passed to:",
+            "reduce",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), fixture).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{jvm:?}");
+        assert_eq!(own.status, jvm.status, "{own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+        for output in [jvm, own] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.contains(diagnostic) && line.ends_with(callee)),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reduce_rejects_unsupported_collection_without_calling_the_reducer() {
+    let project = Project::new("reduce-unsupported");
+    // The pinned JVM also accepts maps; this is a native subset boundary.
+    fs::write(
+        project.0.join(SCRIPT),
+        "(reduce (fn [_ x] (prn :callback x)) nil (do (prn :collection) {:x 1}))",
+    )
+    .unwrap();
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status.code(), Some(1), "{own:?}");
+    assert_eq!(own.stdout, b":collection\n", "{own:?}");
+    let stderr = String::from_utf8_lossy(&own.stderr);
+    assert!(
+        stderr.contains("Parenox reduce supports nil, lists and vectors"),
+        "{stderr}"
+    );
+}

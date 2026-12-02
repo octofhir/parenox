@@ -1,5 +1,6 @@
 //! In-process VM for compiled function bodies.
 mod compiler;
+mod reduce;
 
 use std::fmt;
 use std::io::Write;
@@ -13,6 +14,7 @@ use super::{
 };
 
 pub(super) use compiler::compile;
+use reduce::{Reduction, Step};
 
 const MAX_FRAMES: usize = 1024;
 const INSTRUCTIONS_PER_POLL: u8 = 128;
@@ -143,7 +145,12 @@ enum Op {
     Return,
 }
 
-struct Frame {
+enum Frame {
+    Code(CodeFrame),
+    Reduce(Box<Reduction>),
+}
+
+struct CodeFrame {
     closure: Arc<Closure>,
     pc: usize,
     entry: usize,
@@ -151,7 +158,7 @@ struct Frame {
     locals: Vec<Value>,
 }
 
-impl Frame {
+impl CodeFrame {
     fn new(closure: Arc<Closure>, mut locals: Vec<Value>, base: usize) -> Result<Self, String> {
         let method = closure.function.select(locals.len()).ok_or_else(|| {
             format!(
@@ -194,26 +201,21 @@ pub(super) fn call(
     span: Span,
     name: Option<&str>,
 ) -> Result<Value, RunError> {
-    match target {
-        Value::Closure(closure) => {
-            let frame = Frame::new(closure, args, 0).map_err(|error| eval.error(span, error))?;
-            run(
-                eval.engine,
-                eval.script.as_ref().map(|script| script.bindings),
-                eval.output,
-                eval.deadline,
-                frame,
-            )
-        }
-        Value::Builtin(builtin) => {
-            if writes_output(builtin) {
-                eval.deadline.check()?;
-            }
-            builtin
-                .apply(&args, eval.output)
-                .map_err(|error| eval.error(span, error))
-        }
-        _ => Err(eval.error(head, not_callable(name))),
+    let site = CallSite {
+        path: eval.path,
+        head,
+        span,
+        name,
+    };
+    match invoke::<true>(target, args, site, (0, 0), eval.deadline, eval.output)? {
+        Dispatch::Value(value) => Ok(value),
+        Dispatch::Frame(frame) => run(
+            eval.engine,
+            eval.script.as_ref().map(|script| script.bindings),
+            eval.output,
+            eval.deadline,
+            frame,
+        ),
     }
 }
 
@@ -226,10 +228,78 @@ pub(super) fn call_main(
     args: Vec<Value>,
 ) -> Result<(), RunError> {
     let path = closure.function.path.clone();
-    let frame = Frame::new(closure, args, 0)
+    let frame = CodeFrame::new(closure, args, 0)
         .map_err(|error| RunError::new(Phase::Execution, error).at_file(path.to_string(), None))?;
-    run(engine, Some(bindings), output, deadline, frame)?;
+    run(engine, Some(bindings), output, deadline, Frame::Code(frame))?;
     deadline.check()
+}
+
+struct CallSite<'a> {
+    path: &'a str,
+    head: Span,
+    span: Span,
+    name: Option<&'a str>,
+}
+
+impl CallSite<'_> {
+    fn error(&self, span: Span, message: String) -> RunError {
+        RunError::new(Phase::Execution, message).at_file(self.path.to_owned(), Some(span))
+    }
+
+    fn check_depth(&self, depth: usize) -> Result<(), RunError> {
+        if depth == MAX_FRAMES {
+            return Err(self.error(
+                self.span,
+                format!("Parenox call depth limit ({MAX_FRAMES}) exceeded"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+enum Dispatch {
+    Value(Value),
+    Frame(Frame),
+}
+
+impl Dispatch {
+    fn schedule(self, frames: &mut Vec<Frame>, stack: &mut Vec<Value>) {
+        match self {
+            Self::Value(value) => stack.push(value),
+            Self::Frame(frame) => frames.push(frame),
+        }
+    }
+}
+
+fn invoke<const TIMED: bool>(
+    target: Value,
+    args: Vec<Value>,
+    site: CallSite<'_>,
+    (depth, base): (usize, usize),
+    deadline: Deadline,
+    output: &mut dyn Write,
+) -> Result<Dispatch, RunError> {
+    let error = |message| site.error(site.span, message);
+    match target {
+        Value::Closure(closure) => {
+            site.check_depth(depth)?;
+            let frame = CodeFrame::new(closure, args, base).map_err(error)?;
+            Ok(Dispatch::Frame(Frame::Code(frame)))
+        }
+        Value::Builtin(Builtin::Reduce) => {
+            site.check_depth(depth)?;
+            let reduction = Reduction::new(args, &site, base).map_err(error)?;
+            Ok(Dispatch::Frame(Frame::Reduce(Box::new(reduction))))
+        }
+        Value::Builtin(builtin) => {
+            if TIMED && writes_output(builtin) {
+                deadline.check()?;
+            }
+            let value = builtin.apply(&args, output).map_err(error)?;
+            Ok(Dispatch::Value(value))
+        }
+        _ => Err(site.error(site.head, not_callable(site.name))),
+    }
 }
 
 fn run(
@@ -270,7 +340,35 @@ fn run_instructions<const TIMED: bool>(
             remaining -= 1;
         }
         let depth = frames.len();
-        let frame = frames.last_mut().expect("active frame");
+        let frame = match frames.last_mut() {
+            Some(Frame::Code(frame)) => frame,
+            Some(Frame::Reduce(reduction)) => {
+                match reduction.resume(&mut stack) {
+                    Step::Call(args) => {
+                        debug_assert_eq!(stack.len(), reduction.base);
+                        invoke::<TIMED>(
+                            reduction.reducer.clone(),
+                            args,
+                            reduction.site(),
+                            (depth, stack.len()),
+                            deadline,
+                            output,
+                        )?
+                        .schedule(&mut frames, &mut stack);
+                    }
+                    Step::Done(value) => {
+                        debug_assert_eq!(stack.len(), reduction.base);
+                        frames.pop();
+                        if frames.is_empty() {
+                            return Ok(value);
+                        }
+                        stack.push(value);
+                    }
+                }
+                continue;
+            }
+            None => unreachable!("active frame"),
+        };
         let function = &frame.closure.function;
         let instruction = &function.code[frame.pc];
         let error = |message: String| error_at(function, instruction.span, message);
@@ -325,24 +423,15 @@ fn run_instructions<const TIMED: bool>(
             }
             Op::Call { count, name, head } => {
                 let args = take(&mut stack, *count);
-                match pop(&mut stack) {
-                    Value::Closure(closure) => {
-                        if depth == MAX_FRAMES {
-                            return Err(error(format!(
-                                "Parenox call depth limit ({MAX_FRAMES}) exceeded"
-                            )));
-                        }
-                        let next = Frame::new(closure, args, stack.len()).map_err(error)?;
-                        frames.push(next);
-                    }
-                    Value::Builtin(builtin) => {
-                        if TIMED && writes_output(builtin) {
-                            deadline.check()?;
-                        }
-                        stack.push(builtin.apply(&args, output).map_err(error)?);
-                    }
-                    _ => return Err(error_at(function, *head, not_callable(name.as_deref()))),
-                }
+                let target = pop(&mut stack);
+                let site = CallSite {
+                    path: &function.path,
+                    head: *head,
+                    span: instruction.span,
+                    name: name.as_deref(),
+                };
+                invoke::<TIMED>(target, args, site, (depth, stack.len()), deadline, output)?
+                    .schedule(&mut frames, &mut stack);
             }
             Op::Recur(arity) => {
                 debug_assert_eq!(stack.len(), frame.base + arity);
