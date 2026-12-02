@@ -12,8 +12,8 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> bool {
     loop {
         match (left, right) {
             (
-                Value::List(left) | Value::Vector(left),
-                Value::List(right) | Value::Vector(right),
+                Value::List(left) | Value::Vector(left) | Value::MapEntry(left),
+                Value::List(right) | Value::Vector(right) | Value::MapEntry(right),
             ) => {
                 let (left, right) = (left.items(), right.items());
                 if left.len() != right.len() {

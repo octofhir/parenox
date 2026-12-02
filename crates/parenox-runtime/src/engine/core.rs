@@ -1,7 +1,7 @@
 //! Core functions supported by the Parenox evaluator.
 use std::io::Write;
 
-use super::{Engine, Value, equality, lookup, update};
+use super::{Engine, Value, collection_ops, equality, lookup, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
@@ -12,6 +12,8 @@ pub(super) enum Builtin {
     Not,
     IsNil,
     IsInstance,
+    IsZero,
+    IsRecord,
     Inc,
     Str,
     Keyword,
@@ -22,15 +24,26 @@ pub(super) enum Builtin {
     Next,
     Nnext,
     IsEmpty,
+    Empty,
+    Into,
     Get,
     GetIn,
+    Find,
+    Key,
+    Val,
+    MapEntry,
     Contains,
     Assoc,
     Dissoc,
     Transient,
     AssocMut,
     Persistent,
+    Meta,
+    WithMeta,
     Reduce,
+    ReduceKv,
+    Apply,
+    Vector,
     Reduced,
     IsReduced,
     EnsureReduced,
@@ -48,6 +61,8 @@ impl Builtin {
             "not" => Self::Not,
             "nil?" => Self::IsNil,
             "instance?" => Self::IsInstance,
+            "zero?" => Self::IsZero,
+            "record?" => Self::IsRecord,
             "inc" => Self::Inc,
             "str" => Self::Str,
             "keyword" => Self::Keyword,
@@ -58,15 +73,26 @@ impl Builtin {
             "next" => Self::Next,
             "nnext" => Self::Nnext,
             "empty?" => Self::IsEmpty,
+            "empty" => Self::Empty,
+            "into" => Self::Into,
             "get" => Self::Get,
             "get-in" => Self::GetIn,
+            "find" => Self::Find,
+            "key" => Self::Key,
+            "val" => Self::Val,
+            "clojure.lang.MapEntry." => Self::MapEntry,
             "contains?" => Self::Contains,
             "assoc" => Self::Assoc,
             "dissoc" => Self::Dissoc,
             "transient" => Self::Transient,
             "assoc!" => Self::AssocMut,
             "persistent!" => Self::Persistent,
+            "meta" => Self::Meta,
+            "with-meta" => Self::WithMeta,
             "reduce" => Self::Reduce,
+            "reduce-kv" => Self::ReduceKv,
+            "apply" => Self::Apply,
+            "vector" => Self::Vector,
             "reduced" => Self::Reduced,
             "reduced?" => Self::IsReduced,
             "ensure-reduced" => Self::EnsureReduced,
@@ -82,7 +108,7 @@ impl Builtin {
     }
 
     pub(super) fn uses_state(self) -> bool {
-        self.writes_state() || matches!(self, Self::Count | Self::Get)
+        self.writes_state() || matches!(self, Self::Count | Self::Get | Self::Find)
     }
 
     pub(super) fn apply_with_state(
@@ -92,10 +118,9 @@ impl Builtin {
         engine: &mut Engine,
     ) -> Result<Value, String> {
         match (self, args) {
-            (Self::Transient, [Value::Map(map)]) => engine
-                .transients
-                .create(map.items())
-                .map(Value::TransientMap),
+            (Self::Transient, [Value::Map(map)]) => {
+                engine.transients.create(map).map(Value::TransientMap)
+            }
             (Self::Transient, [_]) => Err("Parenox transient supports maps only".into()),
             (Self::Transient, _) => Err(arity("transient", args.len())),
             (Self::AssocMut, [Value::TransientMap(id), pairs @ ..]) if pairs.len() >= 2 => {
@@ -118,6 +143,9 @@ impl Builtin {
                     .or_else(|| fallback.first())
                     .cloned()
                     .unwrap_or(Value::Nil))
+            }
+            (Self::Find, [Value::TransientMap(id), key]) => {
+                found_entry(key, engine.transients.get(*id, key)?)
             }
             _ => self.apply(args, output),
         }
@@ -174,6 +202,16 @@ impl Builtin {
                 ),
                 _ => Err(arity("instance?", args.len())),
             },
+            Self::IsZero => match args {
+                [value] => Ok(Value::Bool(integer(value)? == 0)),
+                _ => Err(arity("zero?", args.len())),
+            },
+            Self::IsRecord => match args {
+                // The native runtime cannot construct records; its maps and
+                // map entries are not records on the JVM either.
+                [_] => Ok(Value::Bool(false)),
+                _ => Err(arity("record?", args.len())),
+            },
             Self::Inc => match args {
                 [value] => integer(value)?
                     .checked_add(1)
@@ -203,7 +241,9 @@ impl Builtin {
                 let count = match args {
                     [Value::Nil] => 0,
                     [Value::String(text)] => text.encode_utf16().count(),
-                    [Value::Vector(values) | Value::List(values)] => values.items().len(),
+                    [Value::Vector(values) | Value::List(values) | Value::MapEntry(values)] => {
+                        values.items().len()
+                    }
                     [Value::Map(entries)] => entries.items().len(),
                     [_] => {
                         return Err(
@@ -222,7 +262,7 @@ impl Builtin {
                 };
                 match args {
                     [Value::Nil] => Ok(Value::Nil),
-                    [Value::Vector(values) | Value::List(values)] => {
+                    [Value::Vector(values) | Value::List(values) | Value::MapEntry(values)] => {
                         Ok(values.items().get(index).cloned().unwrap_or(Value::Nil))
                     }
                     [_] => Err(format!("Parenox {name} supports nil, vectors and lists")),
@@ -238,7 +278,7 @@ impl Builtin {
                 };
                 match args {
                     [Value::Nil] => Ok(Value::Nil),
-                    [Value::List(items) | Value::Vector(items)] => {
+                    [Value::List(items) | Value::Vector(items) | Value::MapEntry(items)] => {
                         Ok(items.nonempty_suffix(skip).map_or(Value::Nil, Value::List))
                     }
                     [_] => Err(format!("Parenox {name} supports nil, lists and vectors")),
@@ -248,7 +288,9 @@ impl Builtin {
             Self::IsEmpty => {
                 let empty = match args {
                     [Value::Nil] => true,
-                    [Value::List(items) | Value::Vector(items)] => items.items().is_empty(),
+                    [Value::List(items) | Value::Vector(items) | Value::MapEntry(items)] => {
+                        items.items().is_empty()
+                    }
                     [Value::Map(items)] => items.items().is_empty(),
                     [_] => {
                         return Err("Parenox empty? supports nil, lists, vectors and maps".into());
@@ -257,6 +299,17 @@ impl Builtin {
                 };
                 Ok(Value::Bool(empty))
             }
+            Self::Empty => match args {
+                [value] => collection_ops::empty(value),
+                _ => Err(arity("empty", args.len())),
+            },
+            Self::Into => match args {
+                [] => Ok(Value::vector(Vec::new()).expect("empty vector fits")),
+                [target] => Ok(target.clone()),
+                [target, source] => collection_ops::into(target, source),
+                [_, _, _] => Err("Parenox into does not support transducers".into()),
+                _ => Err(arity("into", args.len())),
+            },
             Self::Get => match args {
                 [collection, key, fallback @ ..] if fallback.len() <= 1 => {
                     Ok(lookup::get(collection, key)?
@@ -275,6 +328,26 @@ impl Builtin {
                 }
                 _ => Err(arity("get-in", args.len())),
             },
+            Self::Find => match args {
+                [collection, key] => found_entry(key, lookup::find(collection, key)?),
+                _ => Err(arity("find", args.len())),
+            },
+            Self::Key | Self::Val => {
+                let (name, index) = if self == Self::Key {
+                    ("key", 0)
+                } else {
+                    ("val", 1)
+                };
+                match args {
+                    [Value::MapEntry(items)] => Ok(items.items()[index].clone()),
+                    [_] => Err(format!("Parenox {name} requires a map entry")),
+                    _ => Err(arity(name, args.len())),
+                }
+            }
+            Self::MapEntry => match args {
+                [key, value] => make_entry(key, value),
+                _ => Err(arity("clojure.lang.MapEntry.", args.len())),
+            },
             Self::Contains => match args {
                 [collection, key] => lookup::contains(collection, key).map(Value::Bool),
                 _ => Err(arity("contains?", args.len())),
@@ -290,7 +363,19 @@ impl Builtin {
             Self::Transient | Self::AssocMut | Self::Persistent => {
                 unreachable!("transient operations require session state")
             }
-            Self::Reduce => unreachable!("reduce invokes its reducer in the VM"),
+            Self::Meta => match args {
+                [value] => value.meta(),
+                _ => Err(arity("meta", args.len())),
+            },
+            Self::WithMeta => match args {
+                [value, metadata] => value.with_meta(metadata),
+                _ => Err(arity("with-meta", args.len())),
+            },
+            Self::Reduce | Self::ReduceKv | Self::Apply => {
+                unreachable!("builtin requires VM dispatch")
+            }
+            Self::Vector => Value::vector(args.to_vec())
+                .ok_or_else(|| "Parenox value nesting limit exceeded".into()),
             Self::Reduced | Self::EnsureReduced => match args {
                 [value] if self == Self::EnsureReduced && value.is_reduced() => Ok(value.clone()),
                 [value] => Value::reduced(value.clone())
@@ -366,6 +451,15 @@ fn integer(value: &Value) -> Result<i64, String> {
 
 pub(super) fn overflow() -> String {
     "long overflow".into()
+}
+
+fn make_entry(key: &Value, value: &Value) -> Result<Value, String> {
+    Value::map_entry(key.clone(), value.clone())
+        .ok_or_else(|| "Parenox value nesting limit exceeded".into())
+}
+
+fn found_entry(key: &Value, value: Option<&Value>) -> Result<Value, String> {
+    value.map_or(Ok(Value::Nil), |value| make_entry(key, value))
 }
 
 fn arity(name: &str, count: usize) -> String {

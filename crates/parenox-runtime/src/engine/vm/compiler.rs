@@ -9,7 +9,7 @@ use super::{
 };
 use crate::engine::{
     binding_name,
-    bindings::{IfLet, Shape},
+    bindings::{BindingForm, IfLet, Pattern, Shape},
     macros::Rewrite,
     map_pairs, recur, symbol_location,
 };
@@ -336,6 +336,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         let op = match &form.kind {
             Kind::Symbol(symbol) => self
                 .resolve(symbol, form.span)?
+                .filter(|name| !matches!(name, Name::Builtin(Builtin::MapEntry)))
                 .map(Name::load)
                 .or_else(|| {
                     Value::class_literal(symbol)
@@ -399,7 +400,8 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     );
                 }
                 "do" => return self.body(args, tail, span),
-                "let*" | "loop*" => return self.bindings(args, span, tail, symbol == "loop*"),
+                "let*" => return self.bindings(args, span, tail, BindingForm::RawLet),
+                "loop*" => return self.bindings(args, span, tail, BindingForm::Loop),
                 "fn*" => return self.closure(args, head.span),
                 "recur" => {
                     let target = self.recur_target.expect("compiled body has a recur target");
@@ -417,7 +419,12 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 return self.expand(Rewrite::User(symbol, template), head.span, args, tail);
             }
             match self.resolve(symbol, head.span)? {
-                Some(Name::Builtin(builtin)) if builtin != Builtin::Reduce => {
+                Some(Name::Builtin(builtin))
+                    if !matches!(
+                        builtin,
+                        Builtin::Reduce | Builtin::ReduceKv | Builtin::Apply
+                    ) =>
+                {
                     builtin
                         .check_inline_arity(args.len())
                         .map_err(|message| eval.error(span, message))?;
@@ -439,9 +446,8 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     Some(core @ ("->" | "->>")) => {
                         return self.expand(Rewrite::Thread(core == "->"), head.span, args, tail);
                     }
-                    Some(core @ ("let" | "loop")) => {
-                        return self.bindings(args, span, tail, core == "loop");
-                    }
+                    Some("let") => return self.bindings(args, span, tail, BindingForm::Let),
+                    Some("loop") => return self.bindings(args, span, tail, BindingForm::Loop),
                     Some("if-let") => return self.if_let(args, span, tail),
                     Some(core @ ("and" | "or")) => {
                         return self.short_circuit(args, core == "and", span, tail);
@@ -509,10 +515,11 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         args: &[Form],
         span: Span,
         tail: bool,
-        looping: bool,
+        form: BindingForm,
     ) -> Result<(), RunError> {
         let eval = self.cx.eval;
-        let kind = if looping { "loop" } else { "let" };
+        let kind = form.name();
+        let looping = form == BindingForm::Loop;
         let Some((
             Form {
                 kind: Kind::Vector(bindings),
@@ -528,12 +535,12 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         };
         let scope = self.locals.len();
         let local_base = self.local_count;
-        for [name, value] in pairs {
-            let name = binding_name(name)
-                .ok_or_else(|| eval.error(name.span, "Parenox requires simple symbol bindings"))?;
+        for [binding, value] in pairs {
+            let pattern = form
+                .pattern(binding)
+                .map_err(|(span, message)| eval.error(span, message))?;
             self.expression(value, false)?;
-            self.bind(name);
-            self.emit(Op::Bind, value.span);
+            self.bind_pattern(pattern, binding.span);
         }
         let outer_target = self.recur_target;
         if looping {
@@ -546,9 +553,10 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         self.body(body, looping || tail, span)?;
         self.recur_target = outer_target;
         self.locals.truncate(scope);
+        let bound = self.local_count - local_base;
         self.local_count = local_base;
-        if !pairs.is_empty() {
-            self.emit(Op::Leave(pairs.len()), span);
+        if bound != 0 {
+            self.emit(Op::Leave(bound), span);
         }
         Ok(())
     }
@@ -574,15 +582,8 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         );
         let scope = self.locals.len();
         let local_count = self.local_count;
-        for name in pattern.names() {
-            self.bind(name);
-        }
+        self.bind_pattern(pattern, pattern_span);
         let count = self.local_count - local_count;
-        let bind = match pattern.shape() {
-            Shape::Symbol => Op::Bind,
-            shape @ Shape::Vector { .. } => Op::Unpack(shape),
-        };
-        self.emit(bind, pattern_span);
         self.expression(then, tail)?;
         self.locals.truncate(scope);
         self.local_count = local_count;
@@ -600,6 +601,17 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         }
         self.patch_jump(done);
         Ok(())
+    }
+
+    fn bind_pattern(&mut self, pattern: Pattern<'_>, span: Span) {
+        for name in pattern.names() {
+            self.bind(name);
+        }
+        let op = match pattern.shape() {
+            Shape::Symbol => Op::Bind,
+            shape @ Shape::Vector { .. } => Op::Unpack(shape),
+        };
+        self.emit(op, span);
     }
 
     fn conditional(

@@ -5,6 +5,32 @@ use super::{Value, binding_name};
 
 type SyntaxError = (Span, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingForm {
+    Let,
+    RawLet,
+    Loop,
+}
+
+impl BindingForm {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Let => "let",
+            Self::RawLet => "let*",
+            Self::Loop => "loop",
+        }
+    }
+
+    pub(super) fn pattern(self, form: &Form) -> Result<Pattern<'_>, SyntaxError> {
+        match self {
+            Self::Let => Pattern::parse(form, "let"),
+            Self::RawLet | Self::Loop => binding_name(form)
+                .map(Pattern::Symbol)
+                .ok_or_else(|| (form.span, "Parenox requires simple symbol bindings".into())),
+        }
+    }
+}
+
 pub(super) struct IfLet<'a> {
     pub(super) init: &'a Form,
     pub(super) then: &'a Form,
@@ -35,7 +61,7 @@ impl<'a> IfLet<'a> {
             then,
             otherwise: otherwise.first(),
             pattern_span: pattern.span,
-            pattern: Pattern::parse(pattern)?,
+            pattern: Pattern::parse(pattern, "if-let")?,
         })
     }
 }
@@ -49,20 +75,20 @@ pub(super) enum Pattern<'a> {
 }
 
 impl<'a> Pattern<'a> {
-    fn parse(pattern: &'a Form) -> Result<Self, SyntaxError> {
+    fn parse(pattern: &'a Form, context: &str) -> Result<Self, SyntaxError> {
         if let Some(name) = binding_name(pattern) {
             return Ok(Self::Symbol(name));
         }
         let Kind::Vector(items) = &pattern.kind else {
             return Err((
                 pattern.span,
-                "Parenox if-let requires a simple symbol or flat vector binding".into(),
+                format!("Parenox {context} requires a simple symbol or flat vector binding"),
             ));
         };
         let invalid = |form: &Form| {
             (
                 form.span,
-                "Parenox if-let vector binding requires simple symbol names".into(),
+                format!("Parenox {context} vector binding requires simple symbol names"),
             )
         };
         let rest_marker = items.iter().position(|form| form.symbol() == Some("&"));
@@ -70,7 +96,7 @@ impl<'a> Pattern<'a> {
             let [rest] = &items[index + 1..] else {
                 return Err((
                     items[index].span,
-                    "Parenox if-let vector binding requires one final name after &".into(),
+                    format!("Parenox {context} vector binding requires one final name after &"),
                 ));
             };
             let name = binding_name(rest).ok_or_else(|| invalid(rest))?;
@@ -125,22 +151,25 @@ impl Shape {
             // An empty pattern does not access the initializer at all.
             return Ok(());
         }
-        let items = match &value {
-            Value::Nil => &[],
-            Value::List(items) | Value::Vector(items) => items.items(),
-            _ => return Err("Parenox vector binding supports nil, lists and vectors".into()),
+        let sequence = match &value {
+            Value::Nil => None,
+            Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => Some(items),
+            _ => {
+                return Err(
+                    "Parenox vector binding supports nil, lists, vectors and map entries".into(),
+                );
+            }
         };
+        let items = sequence.map_or(&[][..], |items| items.items());
         for index in 0..fixed {
             bind(items.get(index).cloned().unwrap_or(Value::Nil));
         }
         if rest {
-            let value = match items.get(fixed..) {
-                None | Some([]) => Value::Nil,
-                Some(tail) => {
-                    Value::list(tail.to_vec()).expect("subsequence fits the value depth limit")
-                }
-            };
-            bind(value);
+            bind(
+                sequence
+                    .and_then(|items| items.nonempty_suffix(fixed))
+                    .map_or(Value::Nil, Value::List),
+            );
         }
         Ok(())
     }

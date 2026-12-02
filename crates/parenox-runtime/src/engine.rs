@@ -1,5 +1,6 @@
 //! The Parenox evaluator for the portable Clojure forms it implements.
 mod bindings;
+mod collection_ops;
 mod core;
 mod equality;
 mod java;
@@ -681,7 +682,9 @@ impl Evaluation<'_, '_, '_> {
         if self.find_macro(name).is_some() {
             return Err(self.error(span, format!("Cannot take the value of macro {name}")));
         }
-        if let Some(core) = self.core_reference(name).and_then(Builtin::named) {
+        if let Some(core) = self.core_reference(name).and_then(Builtin::named)
+            && core != Builtin::MapEntry
+        {
             return Ok(Value::Builtin(core));
         }
         if let Some(class) = Value::class_literal(name) {
@@ -758,8 +761,17 @@ impl Evaluation<'_, '_, '_> {
                 });
             }
             "do" => return self.body(args, top_level, recur_arity),
-            "let*" => return self.binding_form(form.span, args, recur_arity, false),
-            "loop*" => return self.binding_form(form.span, args, None, true),
+            "let*" => {
+                return self.binding_form(
+                    form.span,
+                    args,
+                    recur_arity,
+                    bindings::BindingForm::RawLet,
+                );
+            }
+            "loop*" => {
+                return self.binding_form(form.span, args, None, bindings::BindingForm::Loop);
+            }
             "fn*" => return vm::compile(self, head.span, args, None).map(Outcome::Value),
             "recur" => {
                 recur::check_arity(recur_arity, args.len())
@@ -785,8 +797,8 @@ impl Evaluation<'_, '_, '_> {
             return self.dynamic_call(head, args, form.span);
         };
         match core {
-            "let" => self.binding_form(form.span, args, recur_arity, false),
-            "loop" => self.binding_form(form.span, args, None, true),
+            "let" => self.binding_form(form.span, args, recur_arity, bindings::BindingForm::Let),
+            "loop" => self.binding_form(form.span, args, None, bindings::BindingForm::Loop),
             "if-let" => self.if_let(form.span, args, recur_arity),
             "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
             "defn" | "defn-" if top_level => self
@@ -819,7 +831,11 @@ impl Evaluation<'_, '_, '_> {
                         format!("Unsupported function or macro: {symbol}"),
                     )
                 })?;
-                if builtin == Builtin::Reduce || builtin.writes_state() {
+                if matches!(
+                    builtin,
+                    Builtin::Reduce | Builtin::ReduceKv | Builtin::Apply
+                ) || builtin.writes_state()
+                {
                     let values = self.values(args)?;
                     return vm::call(
                         self,
@@ -964,9 +980,10 @@ impl Evaluation<'_, '_, '_> {
         span: Span,
         args: &[Form],
         recur_arity: Option<usize>,
-        looping: bool,
+        kind: bindings::BindingForm,
     ) -> Result<Outcome, RunError> {
-        let name = if looping { "loop" } else { "let" };
+        let name = kind.name();
+        let looping = kind == bindings::BindingForm::Loop;
         let Some((bindings, body)) = args.split_first() else {
             return Err(self.error(span, format!("{name} requires a binding vector")));
         };
@@ -976,9 +993,11 @@ impl Evaluation<'_, '_, '_> {
         let (pairs, []) = bindings.as_chunks::<2>() else {
             return Err(self.error(span, format!("{name} requires a value for each binding")));
         };
-        if let Some([name, _]) = pairs.iter().find(|[name, _]| binding_name(name).is_none()) {
-            return Err(self.error(name.span, "Parenox requires simple symbol bindings"));
-        }
+        let patterns = pairs
+            .iter()
+            .map(|[pattern, init]| kind.pattern(pattern).map(|p| (p, pattern.span, init)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|(span, error)| self.error(span, error))?;
         if looping {
             // Validate even a dead branch in the compiled loop body before
             // evaluating any initializer.
@@ -992,10 +1011,16 @@ impl Evaluation<'_, '_, '_> {
         }
         let scope = self.locals.len();
         let result = (|| {
-            for [name, value] in pairs {
-                let value = self.form(value, false)?;
-                self.locals
-                    .push((binding_name(name).unwrap().to_owned(), value));
+            for (pattern, span, init) in patterns {
+                let value = self.form(init, false)?;
+                let mut names = pattern.names();
+                pattern
+                    .shape()
+                    .unpack(value, |value| {
+                        let name = names.next().expect("one name per bound value");
+                        self.locals.push((name.to_owned(), value));
+                    })
+                    .map_err(|error| self.error(span, error))?;
             }
             if !looping {
                 return self.body(body, false, recur_arity);
@@ -1058,6 +1083,15 @@ impl Evaluation<'_, '_, '_> {
         } else {
             signature
         };
+        let signature = if let Some((attributes, rest)) = signature.split_first()
+            && let Kind::Map(entries) = &attributes.kind
+        {
+            descriptive_function_attributes(attributes.span, entries)
+                .map_err(|(span, error)| self.error(span, error))?;
+            rest
+        } else {
+            signature
+        };
         if let Some(token) = signature.first()
             && token.symbol().is_some()
         {
@@ -1105,6 +1139,38 @@ impl Evaluation<'_, '_, '_> {
     fn error(&self, span: Span, message: impl Into<String>) -> RunError {
         RunError::new(Phase::Execution, message).at_file(self.path.to_owned(), Some(span))
     }
+}
+
+// Only descriptive literals are accepted. Compiler directives, computed
+// attributes and reflection on Var metadata are not part of this subset.
+fn descriptive_function_attributes(span: Span, entries: &[Form]) -> Result<(), (Span, String)> {
+    let pairs = map_pairs(entries).map_err(|message| (span, message))?;
+    let mut keys = BTreeSet::new();
+    for [key, value] in pairs {
+        let Some(name @ (":doc" | ":added" | ":arglists")) = key.keyword() else {
+            return Err((
+                key.span,
+                "Parenox defn only supports :doc, :added and :arglists attributes".into(),
+            ));
+        };
+        if !keys.insert(name) {
+            return Err((key.span, format!("duplicate defn attribute {name}")));
+        }
+        let valid = match name {
+            ":arglists" => matches!(
+                &value.kind,
+                Kind::Quote(literal) if matches!(literal.kind, Kind::List(_) | Kind::Vector(_))
+            ),
+            _ => matches!(value.kind, Kind::String(_)),
+        };
+        if !valid {
+            return Err((
+                value.span,
+                format!("Parenox defn requires a literal for {name}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn binding_name(form: &Form) -> Option<&str> {

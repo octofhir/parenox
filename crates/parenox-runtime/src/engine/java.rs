@@ -9,6 +9,7 @@ pub(super) enum Class {
     Long,
     Boolean,
     String,
+    MapEntry,
     EditableCollection,
 }
 
@@ -20,6 +21,7 @@ impl Class {
             "Long" | "java.lang.Long" => Self::Long,
             "Boolean" | "java.lang.Boolean" => Self::Boolean,
             "String" | "java.lang.String" => Self::String,
+            "clojure.lang.MapEntry" => Self::MapEntry,
             "clojure.lang.IEditableCollection" => Self::EditableCollection,
             _ => return None,
         })
@@ -32,6 +34,7 @@ impl Class {
             Self::Long => "java.lang.Long",
             Self::Boolean => "java.lang.Boolean",
             Self::String => "java.lang.String",
+            Self::MapEntry => "clojure.lang.MapEntry",
             Self::EditableCollection => "clojure.lang.IEditableCollection",
         }
     }
@@ -50,6 +53,7 @@ impl Class {
             Self::Long => matches!(value, Value::Integer(_)),
             Self::Boolean => matches!(value, Value::Bool(_)),
             Self::String => matches!(value, Value::String(_)),
+            Self::MapEntry => matches!(value, Value::MapEntry(_)),
             // Native vectors and maps represent ordinary persistent vectors
             // and array maps. Lists also represent seq views, not vectors.
             Self::EditableCollection => matches!(value, Value::Vector(_) | Value::Map(_)),

@@ -476,12 +476,12 @@ fn rejects_sequence_and_binding_shapes_outside_the_native_subset() {
         (
             "(if-let [[x] (do (prn :init) \"ab\")] (prn :then x) (prn :else))",
             ":init\n",
-            "Parenox vector binding supports nil, lists and vectors",
+            "Parenox vector binding supports nil, lists, vectors and map entries",
         ),
         (
             "((fn [xs] (if-let [[x] xs] (prn :then x) (prn :else))) true)",
             "",
-            "Parenox vector binding supports nil, lists and vectors",
+            "Parenox vector binding supports nil, lists, vectors and map entries",
         ),
         (
             "(prn (seq {:a 1}))",
@@ -826,6 +826,62 @@ fn sequence_steps_and_tail_views_match_pinned_jvm() {
             "[:direct (false) :keep (:tail)]\n",
             "[:visible-tail 3 20 true (20 30 40) 90]\n",
             "[:nested [(1 nil false :last) 1 (:last)] (false :last) nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn let_vector_destructuring_matches_pinned_jvm() {
+    let project = Project::pinned("let-destructure");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-let-destructure.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":initializer\n[:second 3]\n",
+            "[:interpreted [3 nil 5 (3 4)] [false nil] [nil nil nil] :empty-pattern 2]\n",
+            "[:compiled [1 2 3 (2 3 4)] [:first [1 (2 3)] :outer]]\n",
+            "[:tails 3 3]\n",
+            "[:map-entry [:k 41 nil] [:a (nil)]]\n",
+            "[:raw-let :symbol]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn compiled_transient_and_entry_pipeline_matches_pinned_jvm() {
+    let project = Project::pinned("wide-pipeline");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-wide-pipeline.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:pipeline {:total 42, :missing nil} {:source :example} {:total 10, :missing nil} [:missing nil] [:total 42] true]\n",
+            "[:collection 42 31 [[:total 42] [:missing nil]] {:total 42} {:source :example} false true]\n",
         )
         .as_bytes()
     );

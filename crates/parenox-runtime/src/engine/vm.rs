@@ -1,4 +1,5 @@
 //! In-process VM for compiled function bodies.
+mod apply;
 mod compiler;
 mod reduce;
 
@@ -287,8 +288,8 @@ impl Dispatch {
 }
 
 fn invoke<const TIMED: bool>(
-    target: Value,
-    args: Vec<Value>,
+    mut target: Value,
+    mut args: Vec<Value>,
     site: CallSite<'_>,
     (depth, base): (usize, usize),
     deadline: Deadline,
@@ -296,27 +297,35 @@ fn invoke<const TIMED: bool>(
     engine: &mut Engine,
 ) -> Result<Dispatch, RunError> {
     let error = |message| site.error(site.span, message);
-    match target {
-        Value::Closure(closure) => {
-            site.check_depth(depth)?;
-            let frame = CodeFrame::new(closure, args, base).map_err(error)?;
-            Ok(Dispatch::Frame(Frame::Code(frame)))
-        }
-        Value::Builtin(Builtin::Reduce) => {
-            site.check_depth(depth)?;
-            let reduction = Reduction::new(args, &site, base).map_err(error)?;
-            Ok(Dispatch::Frame(Frame::Reduce(Box::new(reduction))))
-        }
-        Value::Builtin(builtin) => {
-            if TIMED && (writes_output(builtin) || builtin.writes_state()) {
-                deadline.check()?;
+    loop {
+        return match target {
+            Value::Closure(closure) => {
+                site.check_depth(depth)?;
+                let frame = CodeFrame::new(closure, args, base).map_err(error)?;
+                Ok(Dispatch::Frame(Frame::Code(frame)))
             }
-            let value = builtin
-                .apply_with_state(&args, output, engine)
-                .map_err(error)?;
-            Ok(Dispatch::Value(value))
-        }
-        _ => Err(site.error(site.head, not_callable(site.name))),
+            Value::Builtin(Builtin::Apply) => {
+                // apply marshals arguments, not a VM frame. Continue with the
+                // same dispatcher and frame limit even when the target is apply.
+                (target, args) = apply::spread::<TIMED>(args, &site, deadline)?;
+                continue;
+            }
+            Value::Builtin(builtin @ (Builtin::Reduce | Builtin::ReduceKv)) => {
+                site.check_depth(depth)?;
+                let reduction = Reduction::new(builtin, args, &site, base).map_err(error)?;
+                Ok(Dispatch::Frame(Frame::Reduce(Box::new(reduction))))
+            }
+            Value::Builtin(builtin) => {
+                if TIMED && (writes_output(builtin) || builtin.writes_state()) {
+                    deadline.check()?;
+                }
+                let value = builtin
+                    .apply_with_state(&args, output, engine)
+                    .map_err(error)?;
+                Ok(Dispatch::Value(value))
+            }
+            _ => Err(site.error(site.head, not_callable(site.name))),
+        };
     }
 }
 

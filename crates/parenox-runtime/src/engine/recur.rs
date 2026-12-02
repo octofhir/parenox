@@ -1,7 +1,11 @@
 //! Lexical tail-position checks for loops in the built-in evaluator.
 use parenox_frontend::reader::{Form, Kind, Span};
 
-use super::{binding_name, bindings::IfLet, core::Builtin, symbol_location};
+use super::{
+    bindings::{BindingForm, IfLet},
+    core::Builtin,
+    symbol_location,
+};
 
 type Checked = Result<(), (Span, String)>;
 
@@ -41,7 +45,7 @@ pub(super) fn validate_loop(
         is_bound: &is_bound,
         core_excluded: &core_excluded,
     };
-    bindings(pairs, body, Some(pairs.len()), scope)
+    bindings(pairs, body, Some(pairs.len()), scope, BindingForm::Loop)
 }
 
 fn bindings(
@@ -49,9 +53,11 @@ fn bindings(
     body_forms: &[Form],
     tail: Option<usize>,
     scope: Scope<'_>,
+    kind: BindingForm,
 ) -> Checked {
     let mut locals = Vec::new();
     for [name, init] in pairs {
+        let pattern = kind.pattern(name)?;
         form(
             init,
             None,
@@ -60,9 +66,7 @@ fn bindings(
                 ..scope
             },
         )?;
-        if let Some(name) = binding_name(name) {
-            locals.push(name);
-        }
+        locals.extend(pattern.names());
     }
     body(
         body_forms,
@@ -113,14 +117,23 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
                 _ => {}
             }
             let core = scope.core_name(operator);
-            let looping = operator == "loop*" || core == Some("loop");
-            if (looping || operator == "let*" || core == Some("let"))
+            let binding = match (operator.as_str(), core) {
+                ("let*", _) => Some(BindingForm::RawLet),
+                ("loop*", _) | (_, Some("loop")) => Some(BindingForm::Loop),
+                (_, Some("let")) => Some(BindingForm::Let),
+                _ => None,
+            };
+            if let Some(kind) = binding
                 && let Some((vector, forms)) = args.split_first()
                 && let Kind::Vector(items) = &vector.kind
             {
                 let (pairs, _) = items.as_chunks::<2>();
-                let tail = if looping { Some(pairs.len()) } else { tail };
-                return bindings(pairs, forms, tail, scope);
+                let tail = if kind == BindingForm::Loop {
+                    Some(pairs.len())
+                } else {
+                    tail
+                };
+                return bindings(pairs, forms, tail, scope, kind);
             }
             match core {
                 Some("fn") => return Ok(()),

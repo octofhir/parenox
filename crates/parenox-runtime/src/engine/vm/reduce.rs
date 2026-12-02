@@ -2,17 +2,25 @@
 use std::mem;
 use std::sync::Arc;
 
-use super::{CallSite, Span, Value, pop};
-use crate::engine::value::Collection;
+use super::{Builtin, CallSite, Span, Value, pop};
+use crate::engine::value::{Collection, Map};
 
 pub(super) struct Reduction {
     pub(super) base: usize,
     pub(super) reducer: Value,
     path: Arc<str>,
     span: Span,
-    items: Option<Collection<Value>>,
+    items: Items,
+    kv: bool,
     index: usize,
     state: State,
+}
+
+enum Items {
+    Empty,
+    Values(Collection<Value>),
+    Indexed(Collection<Value>),
+    Entries(Map),
 }
 
 enum State {
@@ -28,28 +36,45 @@ pub(super) enum Step {
 }
 
 impl Reduction {
-    pub(super) fn new(args: Vec<Value>, site: &CallSite<'_>, base: usize) -> Result<Self, String> {
-        if !matches!(args.len(), 2 | 3) {
+    pub(super) fn new(
+        builtin: Builtin,
+        args: Vec<Value>,
+        site: &CallSite<'_>,
+        base: usize,
+    ) -> Result<Self, String> {
+        let kv = builtin == Builtin::ReduceKv;
+        let name = if kv { "reduce-kv" } else { "reduce" };
+        if !(args.len() == 3 || (!kv && args.len() == 2)) {
             return Err(format!(
-                "Wrong number of args ({}) passed to: reduce",
+                "Wrong number of args ({}) passed to: {name}",
                 args.len()
             ));
         }
         let mut args = args.into_iter();
         let reducer = args.next().expect("reduce callback");
-        let (initial, collection) = match (args.next(), args.next()) {
-            (Some(initial), Some(collection)) => (Some(initial), collection),
-            (Some(collection), None) => (None, collection),
-            _ => unreachable!("checked reduce arity"),
-        };
-        let items = match collection {
-            Value::Nil => None,
-            Value::List(items) | Value::Vector(items) => Some(items),
-            _ => return Err("Parenox reduce supports nil, lists and vectors".into()),
+        let collection = args.next_back().expect("checked reduce arity");
+        let initial = args.next();
+        let items = match (kv, collection) {
+            (_, Value::Nil) => Items::Empty,
+            (false, Value::List(items) | Value::Vector(items) | Value::MapEntry(items)) => {
+                Items::Values(items)
+            }
+            (true, Value::Map(map)) => Items::Entries(map),
+            (true, Value::Vector(items)) => Items::Indexed(items),
+            (false, _) => {
+                return Err(
+                    "Parenox reduce supports nil, lists and vectors, or map entries".into(),
+                );
+            }
+            (true, _) => {
+                return Err("Parenox reduce-kv supports nil, maps and vectors".into());
+            }
         };
         let (index, state) = if let Some(initial) = initial {
             (0, State::Seed(initial))
-        } else if let Some(first) = items.as_ref().and_then(|items| items.items().first()) {
+        } else if let Items::Values(items) = &items
+            && let Some(first) = items.items().first()
+        {
             (1, State::Seed(first.clone()))
         } else {
             (0, State::Empty)
@@ -60,6 +85,7 @@ impl Reduction {
             path: site.path.into(),
             span: site.span,
             items,
+            kv,
             index,
             state,
         })
@@ -70,7 +96,11 @@ impl Reduction {
             path: &self.path,
             head: self.span,
             span: self.span,
-            name: Some("reduce callback"),
+            name: Some(if self.kv {
+                "reduce-kv callback"
+            } else {
+                "reduce callback"
+            }),
         }
     }
 
@@ -90,16 +120,25 @@ impl Reduction {
                 value
             }
         };
-        match self
-            .items
-            .as_ref()
-            .and_then(|items| items.items().get(self.index))
-        {
-            Some(item) => {
-                self.index += 1;
-                Step::Call(vec![accumulator, item.clone()])
-            }
-            None => Step::Done(accumulator),
-        }
+        let next = match &self.items {
+            Items::Empty => None,
+            Items::Values(items) => items.items().get(self.index).map(|value| (None, value)),
+            Items::Indexed(items) => items
+                .items()
+                .get(self.index)
+                .map(|value| (Some(Value::Integer(self.index as i64)), value)),
+            Items::Entries(map) => map
+                .items()
+                .get(self.index)
+                .map(|(key, value)| (Some(key.clone()), value)),
+        };
+        let Some((key, value)) = next else {
+            return Step::Done(accumulator);
+        };
+        self.index += 1;
+        Step::Call(match key {
+            Some(key) => vec![accumulator, key, value.clone()],
+            None => vec![accumulator, value.clone()],
+        })
     }
 }

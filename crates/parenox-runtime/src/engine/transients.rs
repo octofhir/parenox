@@ -1,8 +1,10 @@
 //! Session-owned transient maps. A handle never owns or borrows the map,
 //! so even a value that contains its own handle cannot form an ownership cycle.
+use std::sync::Arc;
+
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Value, update::assoc_map_entry};
+use super::{Value, update::assoc_map_entry, value::Map};
 
 const MAX_TRANSIENTS: usize = 1024;
 
@@ -22,13 +24,18 @@ type Entries = Vec<(Value, Value)>;
 
 struct Slot {
     generation: u64,
-    entries: Option<Entries>,
+    editable: Option<EditableMap>,
+}
+
+struct EditableMap {
+    entries: Entries,
+    // Not exposed by meta until the map is persistent again.
+    metadata: Option<Arc<Map>>,
 }
 
 impl Transients {
-    pub(super) fn create(&mut self, entries: &[(Value, Value)]) -> Result<TransientId, String> {
+    pub(super) fn create(&mut self, map: &Map) -> Result<TransientId, String> {
         let index = if let Some(index) = self.vacant.pop() {
-            self.slots[index].entries = Some(entries.to_vec());
             index
         } else {
             if self.slots.len() == MAX_TRANSIENTS {
@@ -39,20 +46,25 @@ impl Transients {
             let index = self.slots.len();
             self.slots.push(Slot {
                 generation: 0,
-                entries: Some(entries.to_vec()),
+                editable: None,
             });
             index
         };
+        let slot = &mut self.slots[index];
+        slot.editable = Some(EditableMap {
+            entries: map.items().to_vec(),
+            metadata: map.cloned_metadata(),
+        });
         Ok(TransientId {
             index,
-            generation: self.slots[index].generation,
+            generation: slot.generation,
         })
     }
 
     pub(super) fn assoc(&mut self, id: TransientId, pairs: &[Value]) -> Result<(), String> {
-        let entries = self
+        let editable = self
             .slot_mut(id)?
-            .entries
+            .editable
             .as_mut()
             .expect("live transient slot");
         for pair in pairs.chunks(2) {
@@ -63,20 +75,21 @@ impl Transients {
             if value.depth() >= MAX_NESTING_DEPTH {
                 return Err("Parenox value nesting limit exceeded".into());
             }
-            assoc_map_entry(entries, key, value)?;
+            assoc_map_entry(&mut editable.entries, key, value)?;
         }
         Ok(())
     }
 
     pub(super) fn persistent(&mut self, id: TransientId) -> Result<Value, String> {
         let slot = self.slot_mut(id)?;
-        let entries = slot.entries.take().expect("live transient slot");
-        let value = Value::map(entries).expect("transient entries fit the value depth limit");
+        let editable = slot.editable.take().expect("live transient slot");
+        let map = Map::new(editable.entries, editable.metadata)
+            .expect("transient map fits the value depth limit");
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             self.vacant.push(id.index);
         }
-        Ok(value)
+        Ok(Value::Map(map))
     }
 
     pub(super) fn count(&self, id: TransientId) -> Result<usize, String> {
@@ -94,14 +107,14 @@ impl Transients {
         self.slots
             .get(id.index)
             .filter(|slot| slot.generation == id.generation)
-            .and_then(|slot| slot.entries.as_deref())
+            .and_then(|slot| slot.editable.as_ref().map(|map| map.entries.as_slice()))
             .ok_or_else(inactive)
     }
 
     fn slot_mut(&mut self, id: TransientId) -> Result<&mut Slot, String> {
         self.slots
             .get_mut(id.index)
-            .filter(|slot| slot.generation == id.generation && slot.entries.is_some())
+            .filter(|slot| slot.generation == id.generation && slot.editable.is_some())
             .ok_or_else(inactive)
     }
 }

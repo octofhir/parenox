@@ -50,6 +50,11 @@ Previously compiled references still read its current value. Redefining
 the Var with plain `def` or `defn` makes it public again. The native
 runner can call a private `-main`; it is not a source reference.
 
+`defn` and `defn-` accept a leading descriptive attribute map after
+the optional docstring: literal `:doc` and `:added` strings and quoted
+`:arglists`. These descriptions are not evaluated. Compiler directives
+and reading Var metadata remain unsupported.
+
 The VM holds the current closure, instruction index and locals per frame.
 It shares an operand stack across frames, with a base index per frame.
 Calls evaluate the target and arguments left to right before checking the
@@ -82,20 +87,23 @@ a call argument, then prove it is reclaimed after the last root is gone.
 Also test allocation while the caller has live locals, captured values
 and staged arguments. No such cycles exist in this slice.
 
-## Conditional bindings
+## Bindings and sequences
 
 `if-let` evaluates its initializer once and tests its truthiness before
 binding anything. An empty vector is truthy, but `(seq [])` is `nil`.
 Bindings are visible only in the then branch. Both branches keep the
 surrounding tail position for `recur`.
 
-The binding may be a simple symbol or a flat vector such as `[head & tail]`.
-Unpacking accepts lists and vectors, fills missing positions with `nil`,
-and binds a nonempty rest as a list, or `nil` for no remaining items.
-Nested patterns, map patterns and `:as` remain unsupported.
+Both `let` and `if-let` accept a simple symbol or a flat vector such as
+`[head & tail]`. Ordinary `let` evaluates each initializer in order,
+with earlier names in scope. Unpacking accepts lists, vectors, map
+entries and `nil`; missing positions are `nil` and a nonempty rest is
+a list. Nested patterns, map patterns and `:as` remain unsupported.
+The low-level `let*`, function parameters and loop bindings still
+require simple symbols.
 
-`seq`, `next` and `nnext` accept lists, vectors and `nil`. They
-return a nonempty list after skipping zero, one or two items, or
+`seq`, `next` and `nnext` accept lists, vectors, map entries and `nil`.
+They return a nonempty list after skipping zero, one or two items, or
 `nil` if no items remain. `second` returns the second item or `nil`.
 Items can themselves be `nil`. A tail normally shares its original
 array at a new offset instead of copying the remaining items. The
@@ -104,8 +112,8 @@ hidden prefix. `empty?` accepts lists, vectors, `nil` and maps.
 
 ## Reduction
 
-The native `reduce` accepts lists, vectors and `nil`. Without an initial
-value, it starts with the first item, or calls the reducer with zero
+The native `reduce` accepts lists, vectors, map entries and `nil`. Without
+an initial value, it starts with the first item, or calls the reducer with zero
 arguments if the input is empty. With an initial value and no items,
 it returns that value unchanged. Each step runs the reducer on the
 same VM stack, under the same depth and time limits.
@@ -117,6 +125,29 @@ loses one layer. An initial value, a singleton input without an initial
 value, or a result from the zero-argument call is not unwrapped.
 Maps, sets, strings and arbitrary seqable objects are not supported here.
 
+`reduce-kv` requires an initial value and accepts maps, vectors and
+`nil`. It calls the reducer with the accumulator, key and value.
+Vector keys are zero-based indices. Empty input returns the initial
+value; a `reduced` step ends the fold without calling later items.
+
+`apply` evaluates its arguments before spreading the final list,
+vector, map entry or `nil`. It forwards fixed arguments first.
+The resulting call uses the ordinary VM dispatcher and does not
+reenter the Rust stack.
+
+## Maps and metadata
+
+`find` returns a map entry, not a vector, and distinguishes an absent
+key from a present `nil`. `key` and `val` read entries. Entries can also
+be printed, compared and unpacked like vectors. `empty` and `into`
+work on supported persistent collections; `into` does not accept a
+transducer. `record?` is false for native values: records are not
+represented by this runtime.
+
+`meta` and `with-meta` support persistent map metadata. Plain map
+updates, `empty` and `into` preserve it, and `with-meta` with `nil`
+clears it. Metadata does not change equality or ordinary printing.
+
 ## Transient maps
 
 `transient` creates an editable map from a native persistent map without
@@ -127,6 +158,8 @@ a value gets `nil`. Use `get` and `count` while the map is live.
 that transient. Reading, updating or freezing an invalidated handle
 reports an error. The cooperative deadline is checked before each call
 that changes state; a single call is not interrupted partway through.
+The transient hides metadata while editable; the persistent map
+recovers it, matching Clojure 1.13.0-alpha11.
 
 The evaluator owns up to 1024 slots per session. Freezing a map lets the
 session reuse its slot with a new generation; abandoned maps keep their
@@ -140,15 +173,18 @@ supported.
 
 The native runner recognizes `java.lang.Object`, `Class`, `Long`,
 `Boolean` and `String`, with or without the `java.lang.` prefix, and
-the qualified `clojure.lang.IEditableCollection` interface. Ordinary
-bindings take precedence over these names. Class values can be passed
-to functions, compared, and given to `instance?`.
+the qualified `clojure.lang.IEditableCollection` and
+`clojure.lang.MapEntry`. Ordinary bindings take precedence over these
+names. Class values can be passed to functions, compared, and given
+to `instance?`.
 
 A native vector or map matches `IEditableCollection`, as its JVM
 counterpart does. A list or sequence view does not, and `nil` never
 matches any class. Only maps support transient operations in this subset.
-The native runner does not load arbitrary classes or invoke Java
-constructors or methods. Select the JVM backend for those operations.
+`(clojure.lang.MapEntry. key value)` constructs a native entry, not
+an arbitrary JVM object. The native runner does not load other classes
+or invoke arbitrary Java constructors or methods. Select the JVM
+backend for those operations.
 
 ## Verification and limits
 
@@ -173,7 +209,7 @@ optional `& rest` parameter. A function can have at most one variadic
 clause. Fixed arities must be distinct and cannot exceed the number of
 required parameters in the variadic clause. A nonempty rest uses the
 native immutable sequence representation, not a JVM `ArraySeq`.
-Apart from flat vector bindings in `if-let`, destructuring remains
+Apart from flat vector bindings in `let` and `if-let`, destructuring remains
 unsupported. Pre/post conditions, `#()` and arbitrary macro evaluation
 remain unsupported. Errors retain their source position. Script-level
 loops still use the script evaluator.
@@ -259,9 +295,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles past the sequence operations in the
-variadic clause of `assoc-some`. It stops at
-`medley/core.cljc:57:15: Unsupported function or macro: zero?`.
+the native runner compiles `assoc-some`, `update-existing-in` and
+the map reduction helper. It stops while compiling `map-vals` at
+`medley/core.cljc:130:14: Unsupported function or macro: every?`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

@@ -22,8 +22,9 @@ pub(super) enum Value {
     Symbol(Arc<str>),
     Class(Class),
     Vector(Collection<Value>),
+    MapEntry(Collection<Value>),
     List(Collection<Value>),
-    Map(Collection<(Value, Value)>),
+    Map(Map),
     TransientMap(TransientId),
     Closure(Arc<Closure>),
     Reduced(Arc<Reduced>),
@@ -48,6 +49,56 @@ impl PartialEq for Reduced {
 }
 
 impl Eq for Reduced {}
+
+#[derive(Clone, Debug)]
+pub(super) struct Map {
+    items: Arc<[(Value, Value)]>,
+    metadata: Option<Arc<Self>>,
+    entries_depth: u32,
+    depth: u32,
+}
+
+impl PartialEq for Map {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items
+    }
+}
+
+impl Eq for Map {}
+
+impl Map {
+    pub(super) fn new(items: Vec<(Value, Value)>, metadata: Option<Arc<Self>>) -> Option<Self> {
+        let entries_depth = 1 + items
+            .iter()
+            .map(|(key, value)| key.depth().max(value.depth()))
+            .max()
+            .unwrap_or(0);
+        let depth = Self::checked_depth(entries_depth, metadata.as_deref())?;
+        Some(Self {
+            items: items.into(),
+            metadata,
+            entries_depth: entries_depth.try_into().expect("depth fits in u32"),
+            depth,
+        })
+    }
+
+    fn checked_depth(entries_depth: usize, metadata: Option<&Self>) -> Option<u32> {
+        let depth = entries_depth.max(metadata.map_or(0, |map| 1 + map.depth as usize));
+        (depth <= MAX_NESTING_DEPTH).then(|| depth.try_into().expect("depth fits in u32"))
+    }
+
+    pub(super) fn items(&self) -> &[(Value, Value)] {
+        &self.items
+    }
+
+    pub(super) fn cloned_metadata(&self) -> Option<Arc<Self>> {
+        self.metadata.clone()
+    }
+
+    pub(super) fn with_entries(&self, entries: Vec<(Value, Value)>) -> Option<Self> {
+        Self::new(entries, self.cloned_metadata())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Collection<T> {
@@ -142,17 +193,46 @@ impl Value {
         Collection::sequence(items).map(Self::Vector)
     }
 
+    pub(super) fn map_entry(key: Self, value: Self) -> Option<Self> {
+        Collection::sequence(vec![key, value]).map(Self::MapEntry)
+    }
+
     pub(super) fn list(items: Vec<Value>) -> Option<Self> {
         Collection::sequence(items).map(Self::List)
     }
 
     pub(super) fn map(entries: Vec<(Value, Value)>) -> Option<Self> {
-        let child_depth = entries
-            .iter()
-            .map(|(key, value)| key.depth().max(value.depth()))
-            .max()
-            .unwrap_or(0);
-        Collection::checked(entries, child_depth).map(Self::Map)
+        Map::new(entries, None).map(Self::Map)
+    }
+
+    pub(super) fn meta(&self) -> Result<Self, String> {
+        match self {
+            Self::Map(map) => Ok(map
+                .metadata
+                .as_deref()
+                .map_or(Self::Nil, |metadata| Self::Map(metadata.clone()))),
+            Self::Var { .. } => Err("Parenox does not support Var metadata".into()),
+            _ => Ok(Self::Nil),
+        }
+    }
+
+    pub(super) fn with_meta(&self, metadata: &Self) -> Result<Self, String> {
+        let Self::Map(map) = self else {
+            return Err("Parenox with-meta supports maps only".into());
+        };
+        let metadata = match metadata {
+            Self::Nil => None,
+            Self::Map(metadata) => Some(metadata),
+            _ => return Err("Parenox with-meta requires a map or nil as metadata".into()),
+        };
+        let depth = Map::checked_depth(map.entries_depth as usize, metadata)
+            .ok_or_else(|| "Parenox value nesting limit exceeded".to_owned())?;
+        Ok(Self::Map(Map {
+            items: map.items.clone(),
+            metadata: metadata.cloned().map(Arc::new),
+            entries_depth: map.entries_depth,
+            depth,
+        }))
     }
 
     pub(super) fn reduced(value: Self) -> Option<Self> {
@@ -173,7 +253,9 @@ impl Value {
 
     pub(super) fn depth(&self) -> usize {
         match self {
-            Self::Vector(collection) | Self::List(collection) => collection.depth as usize,
+            Self::Vector(collection) | Self::List(collection) | Self::MapEntry(collection) => {
+                collection.depth as usize
+            }
             Self::Map(collection) => collection.depth as usize,
             Self::Closure(closure) => closure.depth,
             Self::Reduced(reduced) => reduced.depth,
@@ -231,7 +313,9 @@ impl fmt::Display for PrintedValue<'_> {
                 namespace: None,
                 name,
             } => write!(f, ":{name}"),
-            Value::Vector(values) => write_sequence(f, "[", "]", values.items(), self.readable),
+            Value::Vector(values) | Value::MapEntry(values) => {
+                write_sequence(f, "[", "]", values.items(), self.readable)
+            }
             Value::List(values) => write_sequence(f, "(", ")", values.items(), self.readable),
             Value::Map(entries) => {
                 f.write_str("{")?;
