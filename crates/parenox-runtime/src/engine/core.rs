@@ -1,7 +1,9 @@
 //! Core functions supported by the Parenox evaluator.
 use std::io::Write;
 
-use super::{Engine, Value, collection_ops, comparison, equality, lookup, update};
+use super::{
+    Engine, Value, collection_ops, comparison, equality, lookup, sequence::ProducerId, update,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
@@ -27,6 +29,8 @@ pub(super) enum Builtin {
     First,
     Second,
     Seq,
+    Sequence,
+    SequenceSink(ProducerId),
     Rest,
     Last,
     ButLast,
@@ -97,6 +101,7 @@ impl Builtin {
             "first" => Self::First,
             "second" => Self::Second,
             "seq" => Self::Seq,
+            "sequence" => Self::Sequence,
             "rest" => Self::Rest,
             "last" => Self::Last,
             "butlast" => Self::ButLast,
@@ -157,6 +162,8 @@ impl Builtin {
                 | Self::LazySeq
                 | Self::Concat
                 | Self::Cons
+                | Self::Sequence
+                | Self::SequenceSink(_)
         )
     }
 
@@ -542,7 +549,9 @@ impl Builtin {
             | Self::Complement
             | Self::LazySeq
             | Self::Concat
-            | Self::Cons => {
+            | Self::Cons
+            | Self::Sequence
+            | Self::SequenceSink(_) => {
                 unreachable!("builtin requires VM dispatch")
             }
             Self::Vector => Value::vector(args.to_vec())

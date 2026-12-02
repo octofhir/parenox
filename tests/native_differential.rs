@@ -2169,3 +2169,141 @@ fn vector_as_rejects_jvm_only_string_destructuring() {
         "{own_stderr}"
     );
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn transducer_sequence_matches_pinned_jvm_prefetch_chunks_and_completion() {
+    let project = Project::pinned("transducer-sequence");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-transducer-sequence.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:setup nil :identity]\n[:step nil nil]\n[:step nil :drop]\n[:step nil false]\n",
+            ":constructed\n[:step nil :emit-nil]\n[:complete nil]\n",
+            "[:first false false]\n[:tail nil :finish 3]\n",
+            "[:setup nil :identity]\n[:complete nil]\n:empty-constructed\n",
+            "[:empty-emission :finish :finish nil]\n",
+            ":discard-setup\n[:discard-step 1]\n[:discard-step 2]\n[:discard-step 3]\n",
+            "[:discard-complete nil]\n:discard-constructed\n[:no-output :truthy nil nil 0]\n",
+            ":stopped-setup\n[:stopped-step nil :stop]\n[:rf-results :left :right]\n",
+            "[:stopped-complete nil]\n:stopped-constructed\n[:stopped-output :alpha :beta :closed 3 :alpha]\n",
+            "[:running-complete 2]\n[:running-complete 2]\n[:running-complete 1]\n",
+            "[:state [1 10] [1 100] [1 999] [2 20] [2 200] [1 10]]\n",
+            ":chunk-setup\n[:chunk-step 0]\n[:chunk-step 1]\n:chunk-constructed\n",
+            "[:chunk-step 31]\n[:chunk-step 32]\n[:chunk-step 33]\n[:chunk-first 1 2 1]\n",
+            "[:chunk-step 34]\n[:chunk-step 35]\n:chunk-complete\n[:chunk-last 35 35 35]\n",
+            ":emit-setup\n:emit-constructed\n[:emit-step 1]\n:emit-complete\n",
+            "[:emit-output :setup-output 1 nil]\n",
+            ":unary-created\n:unary-thunk\n[:unary () 9 9]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn transducer_sequence_errors_match_pinned_jvm_call_phases() {
+    let project = Project::pinned("transducer-sequence-errors");
+    for (form, effects, jvm_error, native_error) in [
+        (
+            "(sequence)",
+            ":before\n",
+            "Wrong number of args (0)",
+            "Wrong number of args (0)",
+        ),
+        (
+            "(sequence (do (prn :transform-expression) (fn [rf] (prn :setup) rf))\n\
+                       (do (prn :source-expression) 42))",
+            ":before\n:transform-expression\n:source-expression\n",
+            "Don't know how to create ISeq",
+            "Parenox sequence source supports",
+        ),
+        (
+            "(let [out (sequence (fn [rf] (prn :setup)\n\
+                                   (fn [acc input] (prn :step) (rf acc input))) [])]\n\
+               (prn :unreached))",
+            ":before\n:setup\n",
+            "Wrong number of args (1)",
+            "Wrong number of args (1)",
+        ),
+        (
+            "(let [out (sequence (fn [rf] (prn :setup)\n\
+                                   (fn [acc] (prn :completion) (rf acc))) [1])]\n\
+               (prn :unreached))",
+            ":before\n:setup\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "(let [out (sequence (fn [rf] (prn :setup) 42) [])]\n\
+               (prn :unreached))",
+            ":before\n:setup\n",
+            "clojure.lang.IFn",
+            "Parenox sequence transducer must return a supported function",
+        ),
+        (
+            "(let [out (sequence (fn [rf] (prn :setup)\n\
+                                   (fn [acc input] (prn :step)\n\
+                                     (rf (prn :acc) (prn :input) (prn :extra)))) [1])]\n\
+               (prn :unreached))",
+            ":before\n:setup\n:step\n:acc\n:input\n:extra\n",
+            "Wrong number of args (3)",
+            "Wrong number of args (3)",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_stderr = String::from_utf8_lossy(&jvm.stderr);
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(jvm_stderr.contains(jvm_error), "{form}: {jvm_stderr}");
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn transducer_sequence_rejects_jvm_only_lazy_and_multiple_sources() {
+    let project = Project::pinned("transducer-sequence-unsupported-sources");
+    for (form, jvm_effects, native_error) in [
+        (
+            "(sequence (fn [rf] (prn :setup)\n\
+                         (fn ([acc] (rf acc)) ([acc a b] (rf acc [a b])))) [1] [2])",
+            ":before\n:setup\n",
+            "Parenox sequence only supports one input collection",
+        ),
+        (
+            "(let [out (sequence (fn [rf] (prn :setup) rf)\n\
+                                  (lazy-seq (prn :source-demand) [1]))]\n\
+               (prn :created) (prn (first out)))",
+            ":before\n:setup\n:source-demand\n:created\n1\n",
+            "Parenox sequence source supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(0), "{form}: {jvm:?}");
+        assert_eq!(jvm.stdout, jvm_effects.as_bytes(), "{form}: {jvm:?}");
+        assert!(jvm.stderr.is_empty(), "{form}: {jvm:?}");
+        assert_eq!(own.status.code(), Some(1), "{form}: {own:?}");
+        assert_eq!(own.stdout, b":before\n", "{form}: {own:?}");
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}

@@ -2,7 +2,12 @@
 //! storage: a mapper can return its own sequence without forming an Arc cycle.
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Value, concat::Concat, value::Collection};
+use super::{
+    Value,
+    concat::Concat,
+    sequence::{CHUNK_SIZE, ProducerId, Transductions},
+    value::Collection,
+};
 
 const MAP_LIMIT: usize = 1024;
 const MEMO_LIMIT: usize = 256 * 1024;
@@ -249,6 +254,7 @@ impl LazySeqId {
 pub(super) struct LazySeqs {
     slots: Vec<LazySeqState>,
     keep_retained: usize,
+    pub(super) transductions: Transductions,
 }
 
 pub(super) struct Keep {
@@ -263,9 +269,10 @@ pub(super) enum LazySeqState {
     Returned(Value),
     Concat(Concat),
     Keep(Keep),
+    Transduced(ProducerId),
     Ready(Value),
     Cell { head: Value, tail: Value },
-    KeepChunk { items: Vec<Value>, tail: Value },
+    Chunk { items: Vec<Value>, tail: Value },
 }
 
 impl LazySeqs {
@@ -301,25 +308,66 @@ impl LazySeqs {
             None => Value::Nil,
         };
         self.keep_retained += items.len();
-        self.set(id, LazySeqState::KeepChunk { items, tail });
+        self.set(id, LazySeqState::Chunk { items, tail });
         Ok(())
     }
 
+    pub(super) fn transduce(
+        &mut self,
+        transducer: Value,
+        input: Option<Collection<Value>>,
+    ) -> Result<(LazySeqId, ProducerId), String> {
+        self.reserve_slot()?;
+        let producer = self.transductions.create(transducer, input)?;
+        Ok((self.push_slot(LazySeqState::Transduced(producer)), producer))
+    }
+
+    pub(super) fn transduced_chunk(
+        &mut self,
+        slot: LazySeqId,
+        producer: ProducerId,
+    ) -> Result<Value, String> {
+        let buffered = self.transductions.buffered(producer);
+        let done = self.transductions.done(producer);
+        if buffered == 0 {
+            debug_assert!(done);
+            self.set(slot, LazySeqState::Ready(Value::Nil));
+            return Ok(Value::Nil);
+        }
+        let len = buffered.min(CHUNK_SIZE);
+        let tail = if buffered > len || !done {
+            self.add(LazySeqState::Transduced(producer))?
+        } else {
+            Value::Nil
+        };
+        let items = self.transductions.take(producer, len);
+        self.set(slot, LazySeqState::Chunk { items, tail });
+        Ok(Value::LazySeq(slot))
+    }
+
     fn add(&mut self, state: LazySeqState) -> Result<Value, String> {
-        let id = self.slots.len();
-        if id == SEQUENCE_LIMIT {
+        self.reserve_slot()?;
+        Ok(Value::LazySeq(self.push_slot(state)))
+    }
+
+    fn reserve_slot(&mut self) -> Result<(), String> {
+        if self.slots.len() == SEQUENCE_LIMIT {
             return Err(format!(
                 "Parenox lazy sequence limit ({SEQUENCE_LIMIT}) exceeded"
             ));
         }
         self.slots
             .try_reserve(1)
-            .map_err(|error| format!("Cannot store lazy sequence: {error}"))?;
-        self.slots.push(state);
-        Ok(Value::LazySeq(LazySeqId {
-            slot: id,
+            .map_err(|error| format!("Cannot store lazy sequence: {error}"))
+    }
+
+    fn push_slot(&mut self, state: LazySeqState) -> LazySeqId {
+        let id = LazySeqId {
+            slot: self.slots.len(),
             offset: 0,
-        }))
+        };
+        self.slots.push(state);
+        id
     }
 
     pub(super) fn state(&self, id: LazySeqId) -> &LazySeqState {

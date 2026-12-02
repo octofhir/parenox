@@ -139,9 +139,9 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
 Native Parenox resolves the same Maven coordinate and compiles
-`distinct-by`, including its vector parameter pattern. It stops at the
-transducer call in `dedupe-by` with
-`medley/core.cljc:410:5: Unsupported function or macro: sequence`
+`dedupe-by`, including its call to `sequence` with a transducer. It
+stops in `drop-upto` with
+`medley/core.cljc:447:11: Unsupported function or macro: drop-while`
 and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 

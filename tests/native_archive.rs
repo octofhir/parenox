@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:410:5: Unsupported function or macro: sequence"
+            "medley-1.9.0.jar!/medley/core.cljc:447:11: Unsupported function or macro: drop-while"
         ),
         "{error}"
     );

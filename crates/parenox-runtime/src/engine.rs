@@ -14,6 +14,7 @@ mod lookup;
 mod macros;
 mod queue;
 mod recur;
+mod sequence;
 mod sets;
 mod threading;
 mod transients;

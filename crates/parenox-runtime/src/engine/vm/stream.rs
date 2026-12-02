@@ -7,6 +7,7 @@ use crate::engine::{
     collection_ops,
     concat::Concat,
     lazy::{LazyMapId, LazySeqId, LazySeqState},
+    sequence::ProducerId,
 };
 
 // A productive cycle need not allocate any new cells while it is traversed.
@@ -20,6 +21,10 @@ pub(super) enum Step {
         argument: Option<Value>,
     },
     ForceMap(LazyMapId),
+    ForceSequence {
+        slot: LazySeqId,
+        producer: ProducerId,
+    },
     Done(Value),
 }
 
@@ -28,7 +33,7 @@ enum Cursor {
     Ready(Value),
     AwaitThunk(LazySeqId),
     AwaitKeep(Batch),
-    AwaitMap,
+    AwaitSequence,
 }
 
 enum Pending {
@@ -146,15 +151,15 @@ impl Demand {
                     Cursor::Ready(Value::LazySeq(id))
                 }
             }
-            Cursor::AwaitMap => Cursor::Ready(pop(stack)),
+            Cursor::AwaitSequence => Cursor::Ready(pop(stack)),
             Cursor::Source(source) => match source {
                 Value::LazyMap(id) => {
-                    self.cursor = Some(Cursor::AwaitMap);
+                    self.cursor = Some(Cursor::AwaitSequence);
                     return Ok(Step::ForceMap(id));
                 }
                 Value::LazySeq(id) => match engine.lazy_seqs.state(id) {
                     LazySeqState::Ready(value) => Cursor::Ready(value.clone()),
-                    LazySeqState::Cell { .. } | LazySeqState::KeepChunk { .. } => {
+                    LazySeqState::Cell { .. } | LazySeqState::Chunk { .. } => {
                         Cursor::Ready(Value::LazySeq(id))
                     }
                     state => {
@@ -178,6 +183,13 @@ impl Demand {
                             LazySeqState::Returned(value) => {
                                 self.pending.push(Pending::Thunk(id));
                                 Cursor::Source(value.clone())
+                            }
+                            LazySeqState::Transduced(producer) => {
+                                self.cursor = Some(Cursor::AwaitSequence);
+                                return Ok(Step::ForceSequence {
+                                    slot: id,
+                                    producer: *producer,
+                                });
                             }
                             LazySeqState::Keep(keep) => {
                                 let source = eager_seq(keep.source.clone(), "keep source", false)
@@ -337,7 +349,7 @@ impl Demand {
     }
 }
 
-fn eager_seq(value: Value, context: &str, allows_lazy: bool) -> Result<Value, String> {
+pub(super) fn eager_seq(value: Value, context: &str, allows_lazy: bool) -> Result<Value, String> {
     Ok(match value {
         Value::Nil => Value::Nil,
         Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => {
@@ -387,7 +399,7 @@ fn split(ready: &Value, engine: &Engine) -> (Value, Value) {
         }
         Value::LazySeq(id) => match engine.lazy_seqs.state(*id) {
             LazySeqState::Cell { head, tail } => (head.clone(), tail.clone()),
-            LazySeqState::KeepChunk { items, tail } => {
+            LazySeqState::Chunk { items, tail } => {
                 let next = if id.offset() + 1 < items.len() {
                     Value::LazySeq(id.advance())
                 } else {

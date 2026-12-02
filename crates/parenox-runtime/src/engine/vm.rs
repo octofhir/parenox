@@ -6,6 +6,7 @@ mod keep;
 mod lazy;
 mod letfn;
 mod reduce;
+mod sequence;
 mod stream;
 
 use std::fmt;
@@ -200,6 +201,7 @@ enum Frame {
     Reduce(Box<Reduction>),
     Demand(Box<Demand>),
     Stream(Box<stream::Demand>),
+    Sequence(Box<sequence::Demand>),
 }
 
 struct CodeFrame {
@@ -384,6 +386,59 @@ fn invoke<const TIMED: bool>(
                     .map(Dispatch::Value)
                     .map_err(error)
             }
+            Value::Builtin(Builtin::Sequence) => match args.len() {
+                0 => Err(error("Wrong number of args (0) passed to: sequence".into())),
+                1 => {
+                    let input = args.pop().expect("sequence input");
+                    let value = if matches!(input, Value::List(_)) || input.is_lazy_sequence() {
+                        // An existing ISeq (even an empty/lazy one) is returned as-is.
+                        input
+                    } else {
+                        match stream::eager_seq(input, "sequence", true).map_err(error)? {
+                            Value::Nil => stream::empty_list(),
+                            sequence => sequence,
+                        }
+                    };
+                    Ok(Dispatch::Value(value))
+                }
+                2 => {
+                    if TIMED {
+                        deadline.check()?;
+                    }
+                    site.check_depth(depth)?;
+                    let [transducer, input] = args.try_into().expect("checked sequence arity");
+                    let input =
+                        match stream::eager_seq(input, "sequence source", false).map_err(error)? {
+                            Value::List(items) => Some(items),
+                            Value::Nil => None,
+                            _ => unreachable!("strict sequence input"),
+                        };
+                    if TIMED {
+                        deadline.check()?;
+                    }
+                    let (slot, producer) = engine
+                        .lazy_seqs
+                        .transduce(transducer, input)
+                        .map_err(error)?;
+                    Ok(Dispatch::Frame(Frame::Sequence(Box::new(
+                        sequence::Demand::new(slot, producer, sequence::Output::Probe, &site, base),
+                    ))))
+                }
+                _ => Err(error(
+                    "Parenox sequence only supports one input collection".into(),
+                )),
+            },
+            Value::Builtin(Builtin::SequenceSink(producer)) => {
+                if TIMED {
+                    deadline.check()?;
+                }
+                engine
+                    .lazy_seqs
+                    .transductions
+                    .reduce(producer, args)
+                    .map(Dispatch::Value)
+                    .map_err(error)
+            }
             Value::Builtin(Builtin::Keep) => {
                 let [mapper, source] = args.try_into().map_err(|args: Vec<_>| {
                     error(if args.len() == 1 {
@@ -519,14 +574,22 @@ fn run(
 ) -> Result<Value, RunError> {
     // Specialize once per VM entry, not once per instruction: the untimed
     // loop does not maintain a counter or branch on deadline checks.
-    if deadline.budget.is_some() {
+    let result = if deadline.budget.is_some() {
         deadline.check()?;
-        let value = run_instructions::<true>(engine, bindings, output, deadline, entry)?;
-        deadline.check()?;
-        Ok(value)
+        run_instructions::<true>(engine, bindings, output, deadline, entry).and_then(|value| {
+            deadline.check()?;
+            Ok(value)
+        })
     } else {
         run_instructions::<false>(engine, bindings, output, deadline, entry)
+    };
+    if result.is_err() {
+        // Stateful transducer callbacks cannot be retried after failure. The
+        // sink, pending results and source of each interrupted producer are
+        // cleaned up without touching previously published chunks.
+        engine.lazy_seqs.transductions.abort_active();
     }
+    result
 }
 
 fn run_instructions<const TIMED: bool>(
@@ -577,6 +640,30 @@ fn run_instructions<const TIMED: bool>(
                 }
                 continue;
             }
+            Frame::Sequence(demand) => {
+                let step = demand.resume::<TIMED>(&mut stack, engine, deadline)?;
+                debug_assert_eq!(stack.len(), demand.base);
+                match step {
+                    sequence::Step::Call { function, args } => invoke::<TIMED>(
+                        function,
+                        args,
+                        demand.site(),
+                        (depth, stack.len()),
+                        deadline,
+                        output,
+                        engine,
+                    )?
+                    .schedule(&mut frames, &mut stack),
+                    sequence::Step::Done(value) => {
+                        frames.pop();
+                        if frames.is_empty() {
+                            return Ok(value);
+                        }
+                        stack.push(value);
+                    }
+                }
+                continue;
+            }
             Frame::Stream(demand) => {
                 let step = demand.resume::<TIMED>(&mut stack, engine, deadline, depth, |id| {
                     parents.iter().any(
@@ -606,6 +693,18 @@ fn run_instructions<const TIMED: bool>(
                         engine,
                     )?
                     .schedule(&mut frames, &mut stack),
+                    stream::Step::ForceSequence { slot, producer } => {
+                        let site = demand.site();
+                        site.check_depth(depth)?;
+                        let next = sequence::Demand::new(
+                            slot,
+                            producer,
+                            sequence::Output::Chunk,
+                            &site,
+                            stack.len(),
+                        );
+                        frames.push(Frame::Sequence(Box::new(next)));
+                    }
                     stream::Step::Done(value) => {
                         frames.pop();
                         if frames.is_empty() {

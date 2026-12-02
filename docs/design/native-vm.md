@@ -255,6 +255,36 @@ The session retains at most 262144 kept items. If a callback fails,
 a later native request may retry the uncommitted chunk; the pinned
 JVM discards the failed producer instead.
 
+## Transducer sequences
+
+`(sequence coll)` preserves an existing list or lazy sequence without
+forcing it. It converts other supported collections to a sequence and
+returns an empty list rather than `nil` for an empty input.
+
+`(sequence xf coll)` calls `xf` once with an emitting function. The
+resulting reducer receives `nil` and one input per step; its return value
+is not an output. The emitting function can send zero, one or several
+values per step, including `nil` and `false`. Its two-argument call returns
+its first argument. The runtime does not call the zero-argument reducer
+clause to initialize an accumulator.
+
+Construction reads through the first emitted value, or through completion
+if there is none. Forcing the result realizes chunks of up to 32 outputs
+with one output of lookahead, regardless of the input's chunk boundaries.
+Repeated reads use the same memo. On exhaustion or `reduced`, the reducer's
+one-argument clause runs once with `nil`. It can emit final values, even
+on an empty input.
+
+The native binary form accepts one strict list, vector, map entry, map,
+queue or `nil`. A map supplies its real entries. Lazy inputs and multiple
+sources remain unsupported here. The emitting function is valid only
+while its producer has a callback on the VM stack. The session accepts
+at most 1024 producers and 262144 emissions, including lookahead and
+outputs discarded after errors. If an active callback fails, native
+Parenox retains completed chunks but cannot resume that producer. The
+pinned JVM can resume an iterator after a step failure or retry a failed
+completion; the native runner does not replay a stateful transform.
+
 ## Reduction
 
 The native `reduce` accepts lists, vectors, map entries and `nil`. Without
