@@ -33,21 +33,30 @@ pub(super) fn assoc(collection: &Value, pairs: &[Value]) -> Result<Value, String
 
 fn assoc_map(mut entries: Vec<(Value, Value)>, pairs: &[[Value; 2]]) -> Result<Value, String> {
     for [key, value] in pairs {
-        if !key.is_scalar_map_key() {
-            return Err("Parenox supports scalar map keys".into());
-        }
-        if let Some((_, stored)) = entries.iter_mut().find(|(existing, _)| existing == key) {
-            *stored = value.clone();
-        } else {
-            if entries.len() == MAX_MAP_ENTRIES {
-                return Err(format!(
-                    "Parenox supports up to {MAX_MAP_ENTRIES} entries in a map"
-                ));
-            }
-            entries.push((key.clone(), value.clone()));
-        }
+        assoc_map_entry(&mut entries, key, value)?;
     }
     checked(Value::map(entries))
+}
+
+pub(super) fn assoc_map_entry(
+    entries: &mut Vec<(Value, Value)>,
+    key: &Value,
+    value: &Value,
+) -> Result<(), String> {
+    if !key.is_scalar_map_key() {
+        return Err("Parenox supports scalar map keys".into());
+    }
+    if let Some((_, stored)) = entries.iter_mut().find(|(existing, _)| existing == key) {
+        *stored = value.clone();
+    } else {
+        if entries.len() == MAX_MAP_ENTRIES {
+            return Err(format!(
+                "Parenox supports up to {MAX_MAP_ENTRIES} entries in a map"
+            ));
+        }
+        entries.push((key.clone(), value.clone()));
+    }
+    Ok(())
 }
 
 pub(super) fn dissoc(collection: &Value, keys: &[Value]) -> Result<Value, String> {

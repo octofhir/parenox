@@ -1,7 +1,7 @@
 //! Core functions supported by the Parenox evaluator.
 use std::io::Write;
 
-use super::{Value, equality, lookup, update};
+use super::{Engine, Value, equality, lookup, update};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Builtin {
@@ -24,6 +24,9 @@ pub(super) enum Builtin {
     Contains,
     Assoc,
     Dissoc,
+    Transient,
+    AssocMut,
+    Persistent,
     Reduce,
     Reduced,
     IsReduced,
@@ -54,6 +57,9 @@ impl Builtin {
             "contains?" => Self::Contains,
             "assoc" => Self::Assoc,
             "dissoc" => Self::Dissoc,
+            "transient" => Self::Transient,
+            "assoc!" => Self::AssocMut,
+            "persistent!" => Self::Persistent,
             "reduce" => Self::Reduce,
             "reduced" => Self::Reduced,
             "reduced?" => Self::IsReduced,
@@ -63,6 +69,52 @@ impl Builtin {
             "prn" => Self::Prn,
             _ => Self::Arithmetic(IntegerBinary::named(name)?),
         })
+    }
+
+    pub(super) fn writes_state(self) -> bool {
+        matches!(self, Self::Transient | Self::AssocMut | Self::Persistent)
+    }
+
+    pub(super) fn uses_state(self) -> bool {
+        self.writes_state() || matches!(self, Self::Count | Self::Get)
+    }
+
+    pub(super) fn apply_with_state(
+        self,
+        args: &[Value],
+        output: &mut dyn Write,
+        engine: &mut Engine,
+    ) -> Result<Value, String> {
+        match (self, args) {
+            (Self::Transient, [Value::Map(map)]) => engine
+                .transients
+                .create(map.items())
+                .map(Value::TransientMap),
+            (Self::Transient, [_]) => Err("Parenox transient supports maps only".into()),
+            (Self::Transient, _) => Err(arity("transient", args.len())),
+            (Self::AssocMut, [Value::TransientMap(id), pairs @ ..]) if pairs.len() >= 2 => {
+                engine.transients.assoc(*id, pairs)?;
+                Ok(Value::TransientMap(*id))
+            }
+            (Self::AssocMut, _) if args.len() < 3 => Err(arity("assoc!", args.len())),
+            (Self::AssocMut, _) => Err("Parenox assoc! requires a transient map".into()),
+            (Self::Persistent, [Value::TransientMap(id)]) => engine.transients.persistent(*id),
+            (Self::Persistent, [_]) => Err("Parenox persistent! requires a transient map".into()),
+            (Self::Persistent, _) => Err(arity("persistent!", args.len())),
+            (Self::Count, [Value::TransientMap(id)]) => engine
+                .transients
+                .count(*id)
+                .map(|count| Value::Integer(count as i64)),
+            (Self::Get, [Value::TransientMap(id), key, fallback @ ..]) if fallback.len() <= 1 => {
+                Ok(engine
+                    .transients
+                    .get(*id, key)?
+                    .or_else(|| fallback.first())
+                    .cloned()
+                    .unwrap_or(Value::Nil))
+            }
+            _ => self.apply(args, output),
+        }
     }
 
     pub(super) fn check_inline_arity(self, count: usize) -> Result<(), String> {
@@ -218,6 +270,9 @@ impl Builtin {
                 [collection, keys @ ..] => update::dissoc(collection, keys),
                 _ => Err(arity("dissoc", args.len())),
             },
+            Self::Transient | Self::AssocMut | Self::Persistent => {
+                unreachable!("transient operations require session state")
+            }
             Self::Reduce => unreachable!("reduce invokes its reducer in the VM"),
             Self::Reduced | Self::EnsureReduced => match args {
                 [value] if self == Self::EnsureReduced && value.is_reduced() => Ok(value.clone()),

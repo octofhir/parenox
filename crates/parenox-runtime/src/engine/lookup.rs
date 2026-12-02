@@ -24,6 +24,9 @@ pub(super) fn get<'a>(collection: &'a Value, key: &Value) -> Result<Option<&'a V
         Value::String(text) if string_contains(text, key) => {
             return Err("Parenox does not support Character results from string lookup".into());
         }
+        Value::TransientMap(_) => {
+            return Err("Parenox transient lookup requires a direct get".into());
+        }
         _ => None,
     })
 }

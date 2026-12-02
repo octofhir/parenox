@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:45:19: Unsupported function or macro: assoc!"
+            "medley-1.9.0.jar!/medley/core.cljc:55:13: Unsupported function or macro: next"
         ),
         "{error}"
     );

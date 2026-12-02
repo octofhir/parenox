@@ -144,6 +144,7 @@ enum Op {
     Map(usize),
     Closure(Prototype),
     Builtin(Builtin, usize),
+    StatefulBuiltin(Builtin, usize),
     Call {
         count: usize,
         name: Option<Arc<str>>,
@@ -213,7 +214,15 @@ pub(super) fn call(
         span,
         name,
     };
-    match invoke::<true>(target, args, site, (0, 0), eval.deadline, eval.output)? {
+    match invoke::<true>(
+        target,
+        args,
+        site,
+        (0, 0),
+        eval.deadline,
+        eval.output,
+        eval.engine,
+    )? {
         Dispatch::Value(value) => Ok(value),
         Dispatch::Frame(frame) => run(
             eval.engine,
@@ -226,7 +235,7 @@ pub(super) fn call(
 }
 
 pub(super) fn call_main(
-    engine: &Engine,
+    engine: &mut Engine,
     bindings: &ScriptBindings,
     output: &mut dyn Write,
     deadline: Deadline,
@@ -284,6 +293,7 @@ fn invoke<const TIMED: bool>(
     (depth, base): (usize, usize),
     deadline: Deadline,
     output: &mut dyn Write,
+    engine: &mut Engine,
 ) -> Result<Dispatch, RunError> {
     let error = |message| site.error(site.span, message);
     match target {
@@ -298,10 +308,12 @@ fn invoke<const TIMED: bool>(
             Ok(Dispatch::Frame(Frame::Reduce(Box::new(reduction))))
         }
         Value::Builtin(builtin) => {
-            if TIMED && writes_output(builtin) {
+            if TIMED && (writes_output(builtin) || builtin.writes_state()) {
                 deadline.check()?;
             }
-            let value = builtin.apply(&args, output).map_err(error)?;
+            let value = builtin
+                .apply_with_state(&args, output, engine)
+                .map_err(error)?;
             Ok(Dispatch::Value(value))
         }
         _ => Err(site.error(site.head, not_callable(site.name))),
@@ -309,7 +321,7 @@ fn invoke<const TIMED: bool>(
 }
 
 fn run(
-    engine: &Engine,
+    engine: &mut Engine,
     bindings: Option<&ScriptBindings>,
     output: &mut dyn Write,
     deadline: Deadline,
@@ -328,7 +340,7 @@ fn run(
 }
 
 fn run_instructions<const TIMED: bool>(
-    engine: &Engine,
+    engine: &mut Engine,
     bindings: Option<&ScriptBindings>,
     output: &mut dyn Write,
     deadline: Deadline,
@@ -359,6 +371,7 @@ fn run_instructions<const TIMED: bool>(
                             (depth, stack.len()),
                             deadline,
                             output,
+                            engine,
                         )?
                         .schedule(&mut frames, &mut stack);
                     }
@@ -430,6 +443,17 @@ fn run_instructions<const TIMED: bool>(
                 stack.truncate(args_start);
                 stack.push(result);
             }
+            Op::StatefulBuiltin(builtin, count) => {
+                if TIMED && builtin.writes_state() {
+                    deadline.check()?;
+                }
+                let args_start = stack.len() - count;
+                let result = builtin
+                    .apply_with_state(&stack[args_start..], output, engine)
+                    .map_err(error)?;
+                stack.truncate(args_start);
+                stack.push(result);
+            }
             Op::Call { count, name, head } => {
                 let args = take(&mut stack, *count);
                 let target = pop(&mut stack);
@@ -439,8 +463,16 @@ fn run_instructions<const TIMED: bool>(
                     span: instruction.span,
                     name: name.as_deref(),
                 };
-                invoke::<TIMED>(target, args, site, (depth, stack.len()), deadline, output)?
-                    .schedule(&mut frames, &mut stack);
+                invoke::<TIMED>(
+                    target,
+                    args,
+                    site,
+                    (depth, stack.len()),
+                    deadline,
+                    output,
+                    engine,
+                )?
+                .schedule(&mut frames, &mut stack);
             }
             Op::Recur(target) => {
                 // In a loop expression, earlier operands in this frame may

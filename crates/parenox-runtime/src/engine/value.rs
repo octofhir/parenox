@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Builtin, java::Class, vm::Closure};
+use super::{Builtin, java::Class, transients::TransientId, vm::Closure};
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
 
@@ -24,6 +24,7 @@ pub(super) enum Value {
     Vector(Collection<Value>),
     List(Collection<Value>),
     Map(Collection<(Value, Value)>),
+    TransientMap(TransientId),
     Closure(Arc<Closure>),
     Reduced(Arc<Reduced>),
     Builtin(Builtin),
@@ -218,6 +219,7 @@ impl fmt::Display for PrintedValue<'_> {
                 }
                 f.write_str("}")
             }
+            Value::TransientMap(_) => f.write_str("#<transient-map>"),
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),
             Value::Closure(closure) => closure.fmt(f),
             Value::Reduced(_) => f.write_str("#<reduced>"),

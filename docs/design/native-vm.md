@@ -68,8 +68,9 @@ operands still needed by the enclosing expression.
 
 New captures and immutable collections can point only to existing values.
 A named function can look itself up but does not store a reference to
-itself. There are no mutable references to close a cycle. Reference
-counting is sufficient for this graph; no GC dependency is needed. The
+itself. Handles to mutable maps do not own their backing storage.
+There are no owning references through mutable objects to close a cycle.
+Reference counting is sufficient for this graph; no GC dependency is needed. The
 existing value depth limit includes closure captures, so building a chain
 of captured closures in an outer loop cannot cause an unbounded recursive
 drop. Ordinary calls have a separate frame limit.
@@ -111,6 +112,25 @@ loses one layer. An initial value, a singleton input without an initial
 value, or a result from the zero-argument call is not unwrapped.
 Maps, sets, strings and arbitrary seqable objects are not supported here.
 
+## Transient maps
+
+`transient` creates an editable map from a native persistent map without
+changing the original. `assoc!` changes the map shared by all aliases
+and returns a handle to it. It accepts multiple pairs; a final key without
+a value gets `nil`. Use `get` and `count` while the map is live.
+`persistent!` returns a persistent map and invalidates every alias to
+that transient. Reading, updating or freezing an invalidated handle
+reports an error. The cooperative deadline is checked before each call
+that changes state; a single call is not interrupted partway through.
+
+The evaluator owns up to 1024 slots per session. Freezing a map lets the
+session reuse its slot with a new generation; abandoned maps keep their
+slots until the session ends. Handles store an ID, not an owning
+reference to map contents. The same scalar-key, eight-entry and value
+depth limits as for persistent maps apply. Transient vectors, sets,
+promotion to larger maps and `get-in` through a transient are not
+supported.
+
 ## JVM class values
 
 The native runner recognizes `java.lang.Object`, `Class`, `Long`,
@@ -121,7 +141,7 @@ to functions, compared, and given to `instance?`.
 
 A native vector or map matches `IEditableCollection`, as its JVM
 counterpart does. A list or sequence view does not, and `nil` never
-matches any class. This test does not provide transient operations.
+matches any class. Only maps support transient operations in this subset.
 The native runner does not load arbitrary classes or invoke Java
 constructors or methods. Select the JVM backend for those operations.
 
@@ -234,9 +254,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles `find-first`, `dissoc-in`, and the interface
-test in `editable?`. It stops in `assoc-some-transient!`:
-`medley/core.cljc:45:19: Unsupported function or macro: assoc!`.
+the native runner compiles through `assoc-some-transient!`. It stops
+while compiling the variadic clause of `assoc-some` at
+`medley/core.cljc:55:13: Unsupported function or macro: next`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

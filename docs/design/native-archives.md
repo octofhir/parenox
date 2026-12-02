@@ -138,7 +138,7 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 ```
 
 JVM Clojure prints `2` from `find-first`. Native Parenox reaches
-`assoc!` at `medley/core.cljc:45:19` and exits 1. The Maven
+`next` at `medley/core.cljc:55:13` and exits 1. The Maven
 coordinate resolves, but the library is not runnable on the native backend.
 
 [borkdude/dynaload 0.3.5](https://clojars.org/borkdude/dynaload/versions/0.3.5)

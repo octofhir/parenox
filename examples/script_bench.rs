@@ -223,6 +223,19 @@ fn main() -> Result<()> {
 "#
         ),
     )?;
+    fs::write(
+        root.join("transient-map.clj"),
+        format!(
+            r#"(let [sum (fn []
+            (loop [i 0 m (transient {{:sum 0}})]
+              (if (< i {loop_iterations})
+                (recur (inc i) (assoc! m :sum (+ (get m :sum) i)))
+                (get (persistent! m) :sum))))]
+  (prn :ready)
+  (prn (sum)))
+"#
+        ),
+    )?;
     let reduce_items = options.loop_iterations.min(MAX_REDUCE_ITEMS);
     let mut reduce = String::from("(let [inputs [");
     for i in 0..reduce_items {
@@ -248,6 +261,7 @@ fn main() -> Result<()> {
         ("multi-arity.clj", multi_arity_checksum.as_bytes()),
         ("reduce.clj", reduce_checksum.as_bytes()),
         ("if-let.clj", if_let_checksum.as_bytes()),
+        ("transient-map.clj", loop_checksum.as_bytes()),
     ] {
         launch(
             &parenox,

@@ -422,7 +422,12 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                         .check_inline_arity(args.len())
                         .map_err(|message| eval.error(span, message))?;
                     self.expressions(args)?;
-                    self.emit(Op::Builtin(builtin, args.len()), span);
+                    let op = if builtin.uses_state() {
+                        Op::StatefulBuiltin(builtin, args.len())
+                    } else {
+                        Op::Builtin(builtin, args.len())
+                    };
+                    self.emit(op, span);
                     return Ok(());
                 }
                 Some(target) => {

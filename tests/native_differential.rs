@@ -730,3 +730,75 @@ fn known_class_values_and_predicates_match_pinned_jvm() {
     assert_eq!(own.stdout, jvm.stdout, "{own:?}");
     assert_eq!(own.stderr, jvm.stderr, "{own:?}");
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn transient_map_aliases_and_results_match_pinned_jvm() {
+    let project = Project::pinned("transient-map");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-transient-map.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:aliases 6 6]\n[:edited 8 8]\n",
+            "[:live 10 :nil-key nil :fallback]\n",
+            "[:frozen 8 10 2 :nil-key true nil]\n",
+            "[:original 5 1 false false]\n[:direct 1 1 true]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn frozen_transient_aliases_fail_like_pinned_jvm() {
+    let project = Project::pinned("transient-map-errors");
+    for (form, expected_output) in [
+        ("(count t)", b"[:frozen 2]\n".as_slice()),
+        ("(get t :a)", b"[:frozen 2]\n".as_slice()),
+        (
+            "((fn [alias] (let [again persistent!] (again alias))) t)",
+            b"[:frozen 2]\n".as_slice(),
+        ),
+        (
+            "((fn [alias] (assoc! alias :a (do (prn :arg) 9))) t)",
+            b"[:frozen 2]\n:arg\n".as_slice(),
+        ),
+    ] {
+        fs::write(
+            project.0.join(SCRIPT),
+            format!(
+                "(let [t (transient {{:a 1}})\n\
+                   alias (assoc! t :b 2)\n\
+                   frozen (persistent! alias)]\n\
+                 (prn [:frozen (count frozen)])\n\
+                 {form})\n\
+                 (prn :unreachable)\n"
+            ),
+        )
+        .unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, expected_output, "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        for output in [jvm, own] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Transient used after persistent! call"),
+                "{form}: {stderr}"
+            );
+        }
+    }
+}

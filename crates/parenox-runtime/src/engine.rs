@@ -9,6 +9,7 @@ mod lookup;
 mod macros;
 mod recur;
 mod threading;
+mod transients;
 mod update;
 mod value;
 mod vm;
@@ -97,6 +98,7 @@ enum Visibility {
 pub struct Engine {
     namespaces: BTreeMap<Arc<str>, Namespace>,
     namespace: Arc<str>,
+    transients: transients::Transients,
 }
 
 impl Default for Engine {
@@ -105,6 +107,7 @@ impl Default for Engine {
         Self {
             namespaces: BTreeMap::from([(namespace.clone(), Namespace::default())]),
             namespace,
+            transients: transients::Transients::default(),
         }
     }
 }
@@ -263,7 +266,8 @@ impl Engine {
             .at_file(path, None)
             .with_exit_code(1));
         };
-        vm::call_main(self, &bindings, output, deadline, closure.clone(), args).map_err(run_exit)
+        let closure = closure.clone();
+        vm::call_main(self, &bindings, output, deadline, closure, args).map_err(run_exit)
     }
 
     // Compiled loads and the entry point do not introduce new source
@@ -815,7 +819,7 @@ impl Evaluation<'_, '_, '_> {
                         format!("Unsupported function or macro: {symbol}"),
                     )
                 })?;
-                if builtin == Builtin::Reduce {
+                if builtin == Builtin::Reduce || builtin.writes_state() {
                     let values = self.values(args)?;
                     return vm::call(
                         self,
@@ -833,19 +837,19 @@ impl Evaluation<'_, '_, '_> {
                 // In tight loops the common unary and binary calls do not
                 // need an argument-vector allocation.
                 let result = match args {
-                    [] => builtin.apply(&[], self.output),
+                    [] => builtin.apply_with_state(&[], self.output, self.engine),
                     [a] => {
                         let a = self.form(a, false)?;
-                        builtin.apply(&[a], self.output)
+                        builtin.apply_with_state(&[a], self.output, self.engine)
                     }
                     [a, b] => {
                         let a = self.form(a, false)?;
                         let b = self.form(b, false)?;
-                        builtin.apply(&[a, b], self.output)
+                        builtin.apply_with_state(&[a, b], self.output, self.engine)
                     }
                     _ => {
                         let values = self.values(args)?;
-                        builtin.apply(&values, self.output)
+                        builtin.apply_with_state(&values, self.output, self.engine)
                     }
                 };
                 result
