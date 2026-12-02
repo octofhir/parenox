@@ -802,3 +802,35 @@ fn frozen_transient_aliases_fail_like_pinned_jvm() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn sequence_steps_and_tail_views_match_pinned_jvm() {
+    let project = Project::pinned("sequence-steps");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-next.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:nil [nil nil nil]]\n",
+            "[:empty [nil nil nil] [nil nil nil]]\n",
+            "[:single [nil nil nil] [nil nil nil]]\n",
+            "[:two [(nil) nil nil] [(false) false nil]]\n",
+            "[:seq [(nil 3 4) nil (3 4)] [(nil 3 4) nil (3 4)]]\n",
+            "[:direct (false) :keep (:tail)]\n",
+            "[:visible-tail 3 20 true (20 30 40) 90]\n",
+            "[:nested [(1 nil false :last) 1 (:last)] (false :last) nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}

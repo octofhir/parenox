@@ -94,8 +94,13 @@ Unpacking accepts lists and vectors, fills missing positions with `nil`,
 and binds a nonempty rest as a list, or `nil` for no remaining items.
 Nested patterns, map patterns and `:as` remain unsupported.
 
-`seq` accepts lists, vectors and `nil`; it returns a nonempty list or
-`nil`. `empty?` accepts those inputs and maps.
+`seq`, `next` and `nnext` accept lists, vectors and `nil`. They
+return a nonempty list after skipping zero, one or two items, or
+`nil` if no items remain. `second` returns the second item or `nil`.
+Items can themselves be `nil`. A tail normally shares its original
+array at a new offset instead of copying the remaining items. The
+depth limit still accounts for the retained array, including its
+hidden prefix. `empty?` accepts lists, vectors, `nil` and maps.
 
 ## Reduction
 
@@ -254,9 +259,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles through `assoc-some-transient!`. It stops
-while compiling the variadic clause of `assoc-some` at
-`medley/core.cljc:55:13: Unsupported function or macro: next`.
+the native runner compiles past the sequence operations in the
+variadic clause of `assoc-some`. It stops at
+`medley/core.cljc:57:15: Unsupported function or macro: zero?`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

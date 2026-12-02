@@ -494,8 +494,9 @@ that same accumulator in a function compiled before `:ready`. There are
 also two compiled accumulators: one calls a single-arity closure, the
 other calls fixed and variadic branches of a multi-arity closure. The
 `reduce` script sums the same integers as the loop up to 100,000 items
-using a fixed-arity callback. It builds its input vector before
-`:ready`; its startup includes that setup. The `if-let` script checks a
+using a fixed-arity callback. The `next-traversal` script sums the same
+vector by taking successive tails with `next`. Both build their input
+vector before `:ready`; startup includes that setup. The `if-let` script checks a
 flat vector binding with rest on each tail-recursive call. The
 `transient-map` script updates a single key in a compiled loop and
 freezes the map once after the last update. Both

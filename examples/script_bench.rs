@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const READY: &[u8] = b":ready\n";
-const MAX_REDUCE_ITEMS: i64 = 100_000;
+const MAX_BENCH_VECTOR_ITEMS: i64 = 100_000;
 
 #[derive(Parser)]
 struct Options {
@@ -236,16 +236,32 @@ fn main() -> Result<()> {
 "#
         ),
     )?;
-    let reduce_items = options.loop_iterations.min(MAX_REDUCE_ITEMS);
-    let mut reduce = String::from("(let [inputs [");
-    for i in 0..reduce_items {
-        write!(reduce, "{i} ")?;
+    let vector_items = options.loop_iterations.min(MAX_BENCH_VECTOR_ITEMS);
+    let mut values = String::new();
+    for i in 0..vector_items {
+        write!(values, "{i} ")?;
     }
-    reduce.push_str(
-        "]\n      sum (fn [xs] (reduce (fn [acc n] (+ acc n)) 0 xs))]\n  (prn :ready)\n  (prn (sum inputs)))\n",
-    );
-    fs::write(root.join("reduce.clj"), reduce)?;
-    let reduce_checksum = format!("{}\n", reduce_items * (reduce_items - 1) / 2);
+    fs::write(
+        root.join("reduce.clj"),
+        format!(
+            "(let [inputs [{values}]\n      sum (fn [xs] (reduce (fn [acc n] (+ acc n)) 0 xs))]\n  (prn :ready)\n  (prn (sum inputs)))\n"
+        ),
+    )?;
+    fs::write(
+        root.join("next-traversal.clj"),
+        format!(
+            r#"(let [inputs [{values}]
+      sum (fn [xs]
+            (loop [remaining (seq xs) total 0]
+              (if remaining
+                (recur (next remaining) (+ total (first remaining)))
+                total)))]
+  (prn :ready)
+  (prn (sum inputs)))
+"#
+        ),
+    )?;
+    let vector_checksum = format!("{}\n", vector_items * (vector_items - 1) / 2);
     let checksum = format!("[{} \"two words\"]\n", options.bindings);
     let loop_checksum = format!("{loop_total}\n");
     let closure_checksum = format!("{closure_total}\n");
@@ -259,7 +275,8 @@ fn main() -> Result<()> {
         ("compiled-loop.clj", loop_checksum.as_bytes()),
         ("closures.clj", closure_checksum.as_bytes()),
         ("multi-arity.clj", multi_arity_checksum.as_bytes()),
-        ("reduce.clj", reduce_checksum.as_bytes()),
+        ("reduce.clj", vector_checksum.as_bytes()),
+        ("next-traversal.clj", vector_checksum.as_bytes()),
         ("if-let.clj", if_let_checksum.as_bytes()),
         ("transient-map.clj", loop_checksum.as_bytes()),
     ] {
@@ -308,7 +325,8 @@ fn main() -> Result<()> {
             "iterations": options.iterations,
             "bindings": options.bindings,
             "loop_iterations": options.loop_iterations,
-            "reduce_items": reduce_items,
+            "reduce_items": vector_items,
+            "traversal_items": vector_items,
             "scope": "Fresh processes with warm filesystem caches. Startup ends when the parent reads :ready; work ends when it reads the result line. Phases include any reading/compilation and pipe overhead within their boundaries. Each sample checks byte-identical stdout, empty stderr and exit 0.",
             "results": results,
     });

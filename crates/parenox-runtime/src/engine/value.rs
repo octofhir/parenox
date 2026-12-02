@@ -49,23 +49,33 @@ impl PartialEq for Reduced {
 
 impl Eq for Reduced {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Collection<T> {
     items: Arc<[T]>,
-    depth: usize,
+    start: u32,
+    depth: u32,
 }
+
+impl<T: PartialEq> PartialEq for Collection<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.items() == other.items()
+    }
+}
+
+impl<T: Eq> Eq for Collection<T> {}
 
 impl<T> Collection<T> {
     fn checked(items: Vec<T>, child_depth: usize) -> Option<Self> {
         let depth = child_depth + 1;
         (depth <= MAX_NESTING_DEPTH).then(|| Self {
             items: items.into(),
-            depth,
+            start: 0,
+            depth: u32::try_from(depth).expect("nesting limit fits in u32"),
         })
     }
 
     pub(super) fn items(&self) -> &[T] {
-        &self.items
+        &self.items[self.start as usize..]
     }
 }
 
@@ -73,6 +83,25 @@ impl Collection<Value> {
     fn sequence(items: Vec<Value>) -> Option<Self> {
         let child_depth = items.iter().map(Value::depth).max().unwrap_or(0);
         Self::checked(items, child_depth)
+    }
+
+    pub(super) fn nonempty_suffix(&self, skip: usize) -> Option<Self> {
+        let visible = self.items().get(skip..)?;
+        if visible.is_empty() {
+            return None;
+        }
+        let start = self.start as usize + skip;
+        if let Ok(start) = u32::try_from(start) {
+            return Some(Self {
+                items: self.items.clone(),
+                start,
+                // This view still owns the hidden prefix.
+                depth: self.depth,
+            });
+        }
+        // Rebase if advancing more than u32::MAX places in one buffer,
+        // without making normal collections larger or restricting their length.
+        Some(Self::sequence(visible.to_vec()).expect("subsequence fits the value depth limit"))
     }
 }
 
@@ -144,8 +173,8 @@ impl Value {
 
     pub(super) fn depth(&self) -> usize {
         match self {
-            Self::Vector(collection) | Self::List(collection) => collection.depth,
-            Self::Map(collection) => collection.depth,
+            Self::Vector(collection) | Self::List(collection) => collection.depth as usize,
+            Self::Map(collection) => collection.depth as usize,
             Self::Closure(closure) => closure.depth,
             Self::Reduced(reduced) => reduced.depth,
             _ => 0,

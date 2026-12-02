@@ -17,7 +17,10 @@ pub(super) enum Builtin {
     Keyword,
     Count,
     First,
+    Second,
     Seq,
+    Next,
+    Nnext,
     IsEmpty,
     Get,
     GetIn,
@@ -50,7 +53,10 @@ impl Builtin {
             "keyword" => Self::Keyword,
             "count" => Self::Count,
             "first" => Self::First,
+            "second" => Self::Second,
             "seq" => Self::Seq,
+            "next" => Self::Next,
+            "nnext" => Self::Nnext,
             "empty?" => Self::IsEmpty,
             "get" => Self::Get,
             "get-in" => Self::GetIn,
@@ -208,26 +214,37 @@ impl Builtin {
                 };
                 Ok(Value::Integer(count as i64))
             }
-            Self::First => match args {
-                [Value::Nil] => Ok(Value::Nil),
-                [Value::Vector(values) | Value::List(values)] => {
-                    Ok(values.items().first().cloned().unwrap_or(Value::Nil))
-                }
-                [_] => Err("Parenox first supports nil, vectors and lists".into()),
-                _ => Err(arity("first", args.len())),
-            },
-            Self::Seq => match args {
-                [Value::Nil] => Ok(Value::Nil),
-                [Value::List(items) | Value::Vector(items)] => {
-                    if items.items().is_empty() {
-                        Ok(Value::Nil)
-                    } else {
-                        Ok(Value::List(items.clone()))
+            Self::First | Self::Second => {
+                let (name, index) = if self == Self::First {
+                    ("first", 0)
+                } else {
+                    ("second", 1)
+                };
+                match args {
+                    [Value::Nil] => Ok(Value::Nil),
+                    [Value::Vector(values) | Value::List(values)] => {
+                        Ok(values.items().get(index).cloned().unwrap_or(Value::Nil))
                     }
+                    [_] => Err(format!("Parenox {name} supports nil, vectors and lists")),
+                    _ => Err(arity(name, args.len())),
                 }
-                [_] => Err("Parenox seq supports nil, lists and vectors".into()),
-                _ => Err(arity("seq", args.len())),
-            },
+            }
+            Self::Seq | Self::Next | Self::Nnext => {
+                let (name, skip) = match self {
+                    Self::Seq => ("seq", 0),
+                    Self::Next => ("next", 1),
+                    Self::Nnext => ("nnext", 2),
+                    _ => unreachable!("sequence operation"),
+                };
+                match args {
+                    [Value::Nil] => Ok(Value::Nil),
+                    [Value::List(items) | Value::Vector(items)] => {
+                        Ok(items.nonempty_suffix(skip).map_or(Value::Nil, Value::List))
+                    }
+                    [_] => Err(format!("Parenox {name} supports nil, lists and vectors")),
+                    _ => Err(arity(name, args.len())),
+                }
+            }
             Self::IsEmpty => {
                 let empty = match args {
                     [Value::Nil] => true,
