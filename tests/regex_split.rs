@@ -205,8 +205,21 @@ fn regex_matches_preserve_absence_and_optional_capture_groups() {
         (defn query {:t/sig '[:-> string?]} [] (re-find (re-matcher #"a" "a")))"##;
     let report = session.check("matches.cljc", matcher);
     assert!(!report.complete);
-    assert_eq!(report.diagnostics.len(), 1, "{report:#?}");
-    assert_eq!(report.diagnostics[0].severity, "warning");
+    let [stateful, constructor] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    for warning in [stateful, constructor] {
+        assert_eq!(warning.severity, "warning");
+        assert_eq!(warning.code, "PNX9001");
+    }
+    assert_eq!(
+        stateful.message,
+        "The stateful Matcher overload of re-find is unchecked"
+    );
+    assert_eq!(
+        constructor.message,
+        "Type analysis for clojure.core/re-matcher is unavailable"
+    );
 }
 
 #[test]

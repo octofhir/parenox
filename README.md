@@ -8,7 +8,7 @@
 
 Parenox checks Clojure source, explains mismatches at the expression that caused
 them, and lets you navigate across namespaces. The same Rust analysis engine
-powers the CLI, a stdio language server, and an incremental JSON Lines session.
+powers the CLI and a stdio language server.
 
 [![CI](https://github.com/octofhir/parenox/actions/workflows/ci.yml/badge.svg)](https://github.com/octofhir/parenox/actions/workflows/ci.yml)
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
@@ -93,8 +93,6 @@ For RustRover and other JetBrains IDEs, import the supplied LSP4IJ template.
   supported branches and collection operations.
 - **Library compatibility.** Export verified public signatures and values as EDN.
   Compare snapshots with `diff-externs` to catch breaking contract changes.
-- **Incremental workflows.** Use `parenox serve` to send source snapshots and
-  unsaved edits over JSON Lines, then query the same project state.
 
 Parenox is an independent preview targeting Clojure 1.13. Static analysis runs
 without a JVM and reports gaps in coverage explicitly. Unannotated code can
@@ -110,7 +108,7 @@ contracts extend checking to call and return types.
 - [First product iteration and pilot measurements](docs/design/first-product-iteration.md)
 
 For development, run `just verify` for formatting, Clippy, and tests.
-`just agent-loop` exercises the clinic edit-and-check workflow.
+`just agent-loop` checks the clinic edit workflow in a Rust `Session`.
 `just pilot-setup` prepares a larger [local pilot for RustRover](docs/reference.md#local-clojure-lsp-pilot).
 
 ## License

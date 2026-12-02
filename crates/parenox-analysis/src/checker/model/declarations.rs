@@ -1356,6 +1356,93 @@ impl Declarations {
         uses_spec_composition
     }
 
+    /// Ordering edges for a simple function with proven inert macro data.
+    /// Keep the broader references for navigation and interface invalidation.
+    pub(crate) fn dependencies_without_macro_data(
+        &self,
+        forms: &[Form],
+    ) -> Option<(&'static str, Vec<String>)> {
+        let [namespace, definition] = forms else {
+            return None;
+        };
+        let Kind::List(definition_forms) = &definition.kind else {
+            return None;
+        };
+        let [defn, name, params, body] = definition_forms.as_slice() else {
+            return None;
+        };
+        let Kind::List(body_forms) = &body.kind else {
+            return None;
+        };
+        if !matches!(&name.kind, Kind::Symbol(_))
+            || !matches!(&params.kind, Kind::Vector(params) if params.iter().all(|param| {
+                matches!(&param.kind, Kind::Symbol(name) if name != "&")
+            }))
+            || !self.is_unshadowed_core_operator(forms, defn, "defn")
+            || !self.has_static_requirements(forms)
+            || self.has_unchecked_dispatch(definition.span)
+        {
+            return None;
+        }
+
+        let mut dependencies: BTreeSet<_> = self
+            .names
+            .required_libraries
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut collect = |symbol| {
+            dependencies.insert(self.names.resolve_parts(symbol).0);
+            true
+        };
+        for form in [namespace, defn, name, params] {
+            symbols_match(form, &mut collect);
+        }
+        let is_qualified_core = |head: &Form, qualified: &str, name: &str| {
+            matches!(&head.kind, Kind::Symbol(spelling) if spelling == qualified)
+                && self.names.resolve_parts(qualified) == ("clojure.core", name)
+        };
+        let macro_name = match body_forms.as_slice() {
+            [head, input, clauses @ ..] if is_qualified_core(head, "clojure.core/case", "case") => {
+                let (pairs, fallback) = clauses.as_chunks::<2>();
+                for form in [head, input]
+                    .into_iter()
+                    .chain(pairs.iter().map(|[_, result]| result))
+                    .chain(fallback)
+                {
+                    symbols_match(form, &mut collect);
+                }
+                "case"
+            }
+            [head, ..] if is_qualified_core(head, "clojure.core/comment", "comment") => {
+                symbols_match(head, &mut collect);
+                "comment"
+            }
+            [head, first, rest @ ..] if matches!(&head.kind, Kind::Symbol(name) if name == "do") => {
+                // Only the first expression: an earlier unknown macro could
+                // rebind comment during compilation.
+                let Kind::List(comment) = &first.kind else {
+                    return None;
+                };
+                let comment = comment
+                    .first()
+                    .filter(|head| is_qualified_core(head, "clojure.core/comment", "comment"))?;
+                for form in [head, comment].into_iter().chain(rest) {
+                    symbols_match(form, &mut collect);
+                }
+                "comment"
+            }
+            _ => return None,
+        };
+        dependencies.remove(self.namespace());
+        (dependencies.len() < self.dependencies.len()).then(|| {
+            (
+                macro_name,
+                dependencies.into_iter().map(str::to_owned).collect(),
+            )
+        })
+    }
+
     fn read_unmodeled_call(&mut self, index: usize, op: &str, span: Span) {
         self.unmodeled_calls.push(index);
         self.error(
@@ -1841,14 +1928,9 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
         return false;
     }
     // The JVM ns macro evaluates the merged name metadata and attribute map.
-    let mut name = name;
-    while let Kind::Metadata(metadata, target) = &name.kind {
-        if !matches!(metadata.kind, Kind::Map(_)) || !inert_namespace_attribute(metadata) {
-            return false;
-        }
-        name = target;
-    }
-    if !matches!(&name.kind, Kind::Symbol(symbol) if !symbol.contains('/')) {
+    if !matches!(inert_namespace_metadata_target(name).map(|name| &name.kind),
+        Some(Kind::Symbol(symbol)) if !symbol.contains('/'))
+    {
         return false;
     }
     let clauses = match clauses {
@@ -1865,7 +1947,10 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
         _ => clauses,
     };
     clauses.iter().all(|clause| {
-        let Kind::List(items) = &clause.kind else {
+        // Stock ns destructures the clause without using its metadata.
+        // Keep non-literal metadata outside the static namespace proof.
+        let Some(Kind::List(items)) = inert_namespace_metadata_target(clause).map(|form| &form.kind)
+        else {
             return false;
         };
         let Some(Kind::Keyword(key)) = items.first().map(|head| &head.kind) else {
@@ -1882,6 +1967,16 @@ pub(super) fn static_namespace_prelude(form: &Form) -> bool {
             _ => false,
         }
     })
+}
+
+fn inert_namespace_metadata_target(mut form: &Form) -> Option<&Form> {
+    while let Kind::Metadata(metadata, target) = &form.kind {
+        if !matches!(metadata.kind, Kind::Map(_)) || !inert_namespace_attribute(metadata) {
+            return None;
+        }
+        form = target;
+    }
+    Some(form)
 }
 
 fn inert_namespace_attribute(form: &Form) -> bool {

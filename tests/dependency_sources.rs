@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 
+use parenox::{ContractKind, Session, Source};
 use serde_json::{Value, json};
 
 const DEPENDENCY: &str = r#"(ns wire (:require [clojure.spec.alpha :as s]))
@@ -121,78 +121,67 @@ fn dependency_sources_add_to_deps_and_classpath_but_not_bulk_formatting() {
 }
 
 #[test]
-fn refresh_rechecks_consumers_when_a_dependency_source_spec_changes_or_disappears() {
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let fixture = Fixture::new("serve");
-    let mut server = Server(
-        fixture
-            .command("serve")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
+fn session_rechecks_consumers_when_a_dependency_source_spec_changes_or_disappears() {
+    let dependency = Source {
+        path: "vendor/wire.clj",
+        source: DEPENDENCY,
+    };
+    let consumer = Source {
+        path: "project/test/app.cljc",
+        source: CONSUMER,
+    };
+    let mut session = Session::default();
+    let opened = session.check_project(&[consumer, dependency], None);
+    assert!(opened.ok && opened.complete, "{opened:#?}");
+
+    let changed = session.check_project(
+        &[
+            consumer,
+            Source {
+                source: &DEPENDENCY.replace("::value string?", "::value number?"),
+                ..dependency
+            },
+        ],
+        None,
     );
-    let mut input = server.0.stdin.take().unwrap();
-    let mut output = BufReader::new(server.0.stdout.take().unwrap());
-    let mut request = |body: Value| {
-        writeln!(input, "{body}").unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let mut response: Value = serde_json::from_str(&line).unwrap();
-        assert!(response["result"].is_object(), "{response}");
-        response["result"].take()
+    let consumer_report = &changed.files[0];
+    assert_eq!(consumer_report.path, consumer.path);
+    assert_eq!(consumer_report.stats.checked_functions, 1, "{changed:#?}");
+    assert_eq!(consumer_report.stats.reused_parses, 1, "{changed:#?}");
+    let [diagnostic] = consumer_report.diagnostics.as_slice() else {
+        panic!("{consumer_report:#?}");
     };
-    let opened = request(json!({
-        "op": "open_project", "root": fixture.project(), "aliases": ["test"]
-    }));
-    assert_eq!(opened["ok"], true, "{opened}");
-    assert_eq!(opened["complete"], true, "{opened}");
+    assert_eq!(diagnostic.code, "PNX2322", "{diagnostic:#?}");
+    let contract = diagnostic.contract.as_ref().unwrap();
+    assert_eq!(contract.name, "wire/describe");
+    assert_eq!(contract.kind, ContractKind::SFdef);
+    assert_eq!(contract.path.as_deref(), Some(dependency.path));
 
-    let dependency = fixture.dependency();
-    fs::write(
-        &dependency,
-        DEPENDENCY.replace("::value string?", "::value number?"),
-    )
-    .unwrap();
-    let changed = request(json!({"op": "refresh_project"}));
-    let consumer = file(&changed, "app.cljc");
-    assert_eq!(consumer["stats"]["checked_functions"], 1, "{changed}");
-    assert_eq!(consumer["stats"]["reused_parses"], 1, "{changed}");
-    let [diagnostic] = consumer["diagnostics"].as_array().unwrap().as_slice() else {
-        panic!("{consumer}");
-    };
-    assert_eq!(diagnostic["code"], "PNX2322", "{diagnostic}");
-    assert_eq!(diagnostic["contract"]["name"], "wire/describe");
-    assert_eq!(diagnostic["contract"]["kind"], "s_fdef");
-    let origin = Path::new(diagnostic["contract"]["path"].as_str().unwrap());
-    assert_eq!(origin.canonicalize().unwrap(), dependency);
-
-    fs::write(
-        &dependency,
-        DEPENDENCY.replace("(s/def ::range (s/keys :req-un [::value]))", ""),
-    )
-    .unwrap();
-    let removed = request(json!({"op": "refresh_project"}));
-    let consumer = file(&removed, "app.cljc");
-    assert_eq!(consumer["stats"]["checked_functions"], 1, "{removed}");
-    assert_eq!(consumer["complete"], false, "{consumer}");
-    let diagnostics = consumer["diagnostics"].as_array().unwrap();
+    let removed = session.check_project(
+        &[
+            consumer,
+            Source {
+                source: &DEPENDENCY.replace("(s/def ::range (s/keys :req-un [::value]))", ""),
+                ..dependency
+            },
+        ],
+        None,
+    );
+    let consumer_report = &removed.files[0];
+    assert_eq!(consumer_report.stats.checked_functions, 1, "{removed:#?}");
+    assert!(!consumer_report.complete, "{consumer_report:#?}");
     assert!(
-        diagnostics
+        consumer_report
+            .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic["message"] == "No declaration for spec :wire/range"),
-        "{consumer}"
+            .any(|diagnostic| diagnostic.message == "No declaration for spec :wire/range"),
+        "{consumer_report:#?}"
     );
     assert!(
-        diagnostics
+        consumer_report
+            .diagnostics
             .iter()
-            .all(|diagnostic| diagnostic["code"] != "PNX2322"),
-        "{consumer}"
+            .all(|diagnostic| diagnostic.code != "PNX2322"),
+        "{consumer_report:#?}"
     );
 }

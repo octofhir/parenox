@@ -15,7 +15,7 @@ pub use navigation::{
 pub use spec_proposals::{ContractProposals, SpecContractProposal};
 pub use symbols::{SourceSymbol, SourceSymbolKind};
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -754,16 +754,54 @@ impl Session {
                 }
             }
         }
-        let mut ready: VecDeque<_> = (0..count).filter(|&i| pending[i] == 0).collect();
         let mut built = vec![false; count];
         let mut order = Vec::with_capacity(count);
-        while let Some(index) = ready.pop_front() {
-            built[index] = true;
-            order.push(index);
-            for &consumer in &consumers[index] {
-                pending[consumer] -= 1;
-                if pending[consumer] == 0 {
-                    ready.push_back(consumer);
+        dependency_cycles::schedule(&consumers, &mut pending, &mut built, &mut order);
+        if order.len() != count && !namespaces.contains_key("clojure.core") {
+            // The broad reference list can include names written as macro data.
+            // Only revisit blocked edges; leave the normal schedule alone.
+            let mut inert_edges = Vec::new();
+            for (consumer, (_, cache)) in entries[..count].iter().enumerate() {
+                if built[consumer] {
+                    continue;
+                }
+                if let Some(declarations) = &cache.declarations
+                    && let Some((macro_name, live)) =
+                        declarations.dependencies_without_macro_data(&cache.forms)
+                {
+                    for dependency in &declarations.dependencies {
+                        if let Some(&owner) = namespaces.get(dependency)
+                            && !built[owner]
+                            && live.binary_search(dependency).is_err()
+                        {
+                            inert_edges.push((owner, consumer, macro_name));
+                        }
+                    }
+                }
+            }
+            if !inert_edges.is_empty() {
+                let mut rebound = BTreeSet::new();
+                for (_, cache) in &entries[..count] {
+                    if let Some(declarations) = &cache.declarations {
+                        declarations.collect_root_writes(&cache.forms, |namespace, name| {
+                            if namespace == "clojure.core"
+                                && let Some(name) = ["case", "comment", "defn"]
+                                    .into_iter()
+                                    .find(|macro_name| *macro_name == name)
+                            {
+                                rebound.insert(name);
+                            }
+                        });
+                    }
+                }
+                inert_edges
+                    .retain(|&(_, _, name)| !rebound.contains("defn") && !rebound.contains(name));
+                if !inert_edges.is_empty() {
+                    for (owner, consumer, _) in inert_edges {
+                        consumers[owner].retain(|&index| index != consumer);
+                        pending[consumer] -= 1;
+                    }
+                    dependency_cycles::schedule(&consumers, &mut pending, &mut built, &mut order);
                 }
             }
         }
@@ -819,6 +857,11 @@ impl Session {
                     } else {
                         format!("Dependency {namespace} could not be checked.")
                     });
+                    if site.is_none() {
+                        diagnostic
+                            .notes
+                            .push("No explicit load site was recorded for this dependency.".into());
+                    }
                 }
                 reports[index].diagnostics.push(diagnostic);
             }

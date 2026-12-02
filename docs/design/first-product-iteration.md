@@ -4,6 +4,10 @@ The iteration ran from `2026-11-18 21:38:46 UTC` to `2026-11-19 03:38:46 UTC`
 (`00:38:46` to `06:38:46` Moscow time on November 19). The starting revision
 was `6125176`. The code and verification changes are in `6125176..4efbddc`.
 
+This page records that iteration. Its JSON Lines session transport is no
+longer part of the CLI. Today `just agent-loop` checks edits in an
+in-process Rust `Session`.
+
 ## A deps.edn workflow
 
 Build with `cargo build --locked --release` in the Parenox checkout. From the
@@ -42,16 +46,18 @@ source roots get standalone checks.
 Unsaved range edits, hover, definitions, EDN syntax, and watched source updates
 work in the configured project. [Editor setup](../reference.md#editor-integration)
 
-The CLI, editor and JSON Lines agent share disk project selection. For source
-directories of resolved dependencies, generate a classpath file with
+The CLI and editor share disk project selection. For source directories
+of resolved dependencies, generate a classpath file with
 `clojure -Spath -M:test` and pass it to `--classpath`. A local dependency in a
 directory named `catalog source` provided its checked signature and definition,
-and `demo.app/item` returned `"ADA"` on the pinned JVM. A JSON Lines session on
-URI opened five files, found an in-memory misspelling, retained it on
-`refresh_project`, cleared it on an edit, and resolved the definition at
+and `demo.app/item` returned `"ADA"` on the pinned JVM.
+
+The historical JSON Lines session on URI opened five files. It found an
+in-memory misspelling, retained it during disk refresh, cleared it on an
+edit, and resolved the definition at
 `normalize.cljc:82:7`. A malformed manifest caused a refresh error while the
 session kept reporting against its previous snapshot. Restoring the manifest
-recovered disk refresh and preserved the edit. [Agent protocol](../reference.md#agent-sessions)
+recovered disk refresh and preserved the edit.
 
 ## Results on pinned projects
 
@@ -66,7 +72,7 @@ The starting build reported incomplete analysis at error severity in many
 cases. The current counts show the remaining coverage gaps. All four current
 reports have `complete: false` and exit `0` with `--allow-incomplete`. The
 static baseline and current runs used the same source roots for each project.
-The final CLI and JSON Lines reports matched per-file paths, source hashes,
+The iteration's CLI and JSON Lines reports matched paths, source hashes,
 coverage flags, diagnostics and suppressions for all four snapshots.
 
 Temporary manifest copies added Medley's test paths and data.json's test paths
@@ -148,7 +154,8 @@ second, retaining 212 diagnostics for every version. The p95 round trip was
 11.03 ms. Periodic RSS samples reached 37,120 KiB during the run and measured
 20,112 KiB at the end.
 
-The clinic agent loop used 100 requests per transport. Warm check p95 was
+The historical clinic measurements used 100 JSON Lines requests per
+transport, not the current in-process harness. Warm check p95 was
 38.6 µs for snapshots and 32.1 µs for deltas. Warm body edit p95 was 66.5 µs
 and 62.7 µs respectively. Each body edit reparsed one file and reused four
 others.
@@ -170,7 +177,6 @@ just verify
 just runtime-smoke
 just jvm-test-smoke
 just agent-loop
-just agent-loop 100 target/release/parenox 0 0 delta
 just uri-editor-smoke /path/to/uri
 just uri-editor-bench /path/to/uri
 just malli-editor-bench /path/to/malli target/release/parenox full core

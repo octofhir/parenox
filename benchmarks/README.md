@@ -1,26 +1,130 @@
-# Checker benchmarks
+# Parenox benchmarks
+
+## Linting with the same two rules
+
+On Clojure LSP `1e93ac5`, both tools checked the same 127 `.clj` files with
+only `unused-alias` and `docstring-leading-trailing-whitespace` enabled.
+Both reported exactly two warnings with matching paths, rule IDs, levels
+and start/end positions. Run `just pilot-lint-smoke /path/to/clj-kondo`
+against the pinned checkout to reproduce the comparison of findings.
+
+The same smoke compares the opt-in `reduce-without-init` rule separately.
+Parenox matches four findings without a macro model and all five with
+`:macro-body-after {clojure-lsp.shared/logging-task 1}`. The fifth match
+is `classpath.clj:52:10–22`. The linter does not execute the pilot or
+load the macro. For `single-key-in`, the smoke also checks two exact
+matches without function contracts and four with explicit contracts for
+`clojure-lsp.clj-depend/analyze-uri!` and
+`clojure-lsp.clj-depend/analyze-paths!`. The added matches are at
+`clj_depend_test.clj:111:114–126` and `160:114–126`. The timings below
+still cover only the two rules at the start of this section.
+
+On macOS arm64, native release Parenox `2f44f04` took 40.32 ms p50 and
+42.71 ms p95; native clj-kondo `2026.10.26` took 939.74 and 978.06 ms.
+These are 30 fresh processes per tool in alternating order after two
+warm-up rounds. The filesystem was warm and JSON traveled through pipes.
+clj-kondo used `--repro`, `--cache false`, an empty config directory and
+`:linters ^:replace` with the two selected rules. These numbers do not
+compare the default rules or prove equivalent lint coverage.
+
+In a separate comparison before and after the `unused-alias` scan change,
+preloaded inputs went through the Rust linter API without subprocesses
+or file I/O. Across eight alternating pairs of 20 scans per revision,
+the median of per-run p50s was 30.85 → 30.36 ms. Findings matched exactly,
+including messages. This sample did not measure `.cljc` with branches.
+
+## Portable and ClojureScript lint findings
+
+Medley `54f45ab`, URI `e439c2c`, Malli `91d3c1b`, and the rewrite-clj
+1.2.50 source JAR contributed 109 `.cljc` and 10 `.cljs` files. Both tools
+used the same explicit file lists and five opt-in rules: `unused-alias`,
+`duplicate-refer`, `docstring-leading-trailing-whitespace`, `single-key-in`
+and `reduce-without-init`. No project code or hooks ran.
+
+For `.cljc`, Parenox used `:cljc-branches` and clj-kondo `2026.10.26`
+used `:cljc {:features [:clj]}`, `[:cljs]`, or `[:clj :cljs]`. The latter
+setting selects the branches; `--lang` does not override a file extension.
+`just lint-report-diff ROOT PARENOX.json KONDO.json` compares paths, rules,
+levels and both endpoints as physical byte ranges. This accounts for
+clj-kondo's UTF-16 columns and Parenox's Unicode-scalar columns.
+
+| File type / branch | Files | Exact matches | Parenox only | clj-kondo only |
+| --- | ---: | ---: | ---: | ---: |
+| `.cljc` / JVM | 109 | 19 | 4 | 16 |
+| `.cljc` / ClojureScript | 109 | 12 | 0 | 22 |
+| `.cljc` / both | 109 | 22 | 1 | 17 |
+| `.cljs` | 10 | 0 | 0 | 0 |
+
+All eight docstring findings match in each `.cljc` mode. Neither tool
+reported any of the five rules on these ten `.cljs` files. Parenox's
+`unused-alias` checks both platform branches even in a single-branch run,
+so the directional rows compare different alias policies. It also avoids
+changing a file's imports on the evidence of unknown reader features such
+as `:bb`. The two false warnings for JS module values in Malli's
+`.cljc` files were removed. The residual call-rule differences do not
+establish bugs: Parenox keeps the two call rules JVM-only and leaves
+unknown expression positions opaque. These are findings, not timings.
+
+Five of the eight previously missed JVM `single-key-in` findings in
+rewrite-clj now match without a project model:
+`custom_zipper/utils.cljc:81:36–40`, `101:37–41`,
+`paredit.cljc:144:34–45`, and `zip/editz.cljc:85:26–34` and
+`98:43–46`.
+The first three are stock `->` steps at the end of the chain or
+followed only by stock `assoc`; the two in `utils.cljc` also pass
+through stock `with-meta`.
+
+The fourth match comes from keeping unrelated core names visible
+after `:refer-clojure :exclude [replace]`. The same change matches
+two `reduce-without-init` findings: URI `uri.cljc:127:3–32` after
+`:exclude [uri?]`, and Malli `impl/regex.cljc:236:3–240:14` after
+`:exclude [+ * repeat cat]`.
+
+The fifth match uses the earlier, unambiguous `defn-` in the same
+file to prove that the final `->>` step evaluates its arguments.
+It is the only finding added by that change; ClojureScript reports
+are unchanged.
+
+With source evidence enabled, the last three rewrite-clj findings
+also match: `paredit.cljc:241:35–44`, `753:36–47`, and `757:41–44`.
+Supply `node.cljc` and `zip.cljc` with `--function-source` and list their
+three callees in `:function-calls`. The linter reads their JVM `defn`
+declarations; it does not execute or expand them. On the same cohort
+this gives 22 exact matches in the JVM view (4 Parenox only, 13
+clj-kondo only), and 25 in both branches (1 and 14). Both ClojureScript
+reports and all other findings remain unchanged. Without this opt-in,
+the table above still applies.
+
+Two more `reduce-without-init` ranges match with or without source
+evidence: Malli `transform.cljc:40:5–45:59` in a stock `cond`
+result, and `registry.cljc:59:21–71` in a proved `reify` method.
+The 13 remaining findings reported only by clj-kondo in the JVM
+view with source evidence are portable alias-policy differences.
 
 ## Shared namespace
 
-`just bench-wide-project` starts the release CLI over JSON Lines. The generated
-project has one provider with 4,000 typed functions and 128 consumer namespaces
-with 8,320 calls in total. The scenario checks for one arity error per consumer,
-fixes and restores one error, and verifies that the provider's function checks
-are reused. Timings include JSON and pipe overhead, but not reading source files
-from disk.
+`just bench-wide-project` checks edits in an in-process Rust `Session`.
+The generated project has one provider with 4,000 typed functions and
+128 consumer namespaces with 8,320 calls in total. The scenario checks for
+one arity error per consumer, fixes and restores one error, and verifies
+that the provider's function checks are reused. The current recipe measures
+analyzer work, not source-file reads or transport.
 
-Run the same workload with two release binaries:
+To compare revisions, run the chosen workload in each source checkout:
 
 ```sh
-just bench-wide-project 30 4000 /tmp/parenox-before
-just bench-wide-project 30 4000 target/release/parenox
+just bench-wide-project 30 4000
+just bench-wide-project 12 1000 1024
 ```
 
-The fourth argument sets the number of consumers. For example,
-`just bench-wide-project 12 1000 target/release/parenox 1024` uses 1,025 files.
+The third argument sets the number of consumers. The second command uses
+1,025 files.
 
-On arm64 macOS (Rust 1.100.0), comparing release builds before and after the
-declaration index and parallel reader, with `57e34ca` as the baseline:
+The historical measurements below used the former JSON Lines transport,
+including JSON and pipe overhead. The runs compared arm64 macOS release
+builds (Rust 1.100.0) before and after the declaration index and parallel
+reader, with `57e34ca` as the baseline. They are not measurements of the
+current in-process recipe.
 
 | Generated project | Cold open p50 | Warm check p50 | One edit p50 |
 |---|---:|---:|---:|
@@ -47,6 +151,11 @@ matched after removing `elapsed_us` fields.
 
 ## Java instance methods
 
+The Java tables below record historical release comparisons. They use
+analyzer time even where the harness ran a separate CLI process. The
+current recipes check in process. To compare current revisions, run the
+same recipe in each source checkout with the same JDK.
+
 `just bench-java-project` generates 128 files with 2,049 calls to
 `LocalDate.getYear` and `LocalDate.plusDays`. It measures internal analyzer
 time, not process startup or JSON transport. The cold check reads the first
@@ -55,8 +164,7 @@ alternates a number and a string in one call and verifies that only that
 function is rechecked.
 
 ```sh
-just bench-java-project 50 2048 /tmp/parenox-before-java
-just bench-java-project 50 2048 target/release/parenox
+just bench-java-project 50 2048
 ```
 
 The old binary reports 2,049 coverage warnings on the valid input. The new
@@ -85,8 +193,7 @@ The edit switches one call between the `int` and `String` overloads and
 verifies that only that function is rechecked.
 
 ```sh
-just bench-java-overload-project 50 2048 /tmp/parenox-before-overloads
-just bench-java-overload-project 50 2048 target/release/parenox
+just bench-java-overload-project 50 2048
 ```
 
 The old binary reports 2,050 coverage warnings on this input. The new
@@ -98,7 +205,7 @@ Release measurements on an Apple M3 Pro with OpenJDK 21, median of three
 run medians in milliseconds. Each run uses 30 fresh processes and 50
 warm checks and edits.
 
-| Workload | Before | New resolver, same ZIP version | Current build |
+| Workload | Before | New resolver, same ZIP version | Updated build |
 |---|---:|---:|---:|
 | Overloads and varargs, cold | 14.60 | 14.73 | 13.31 |
 | Overloads and varargs, warm | 1.40 | 0.47 | 0.50 |
@@ -116,8 +223,7 @@ selection with exact signatures on `String/new` and
 `long` and verifies that only one function is rechecked.
 
 ```sh
-just bench-java-constructor-project 50 2048 /tmp/parenox-before-constructors
-just bench-java-constructor-project 50 2048 target/release/parenox
+just bench-java-constructor-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:
@@ -146,8 +252,7 @@ literal vectors and calls `String/new` through a local binding. The edit
 changes one argument and verifies that only its function is rechecked.
 
 ```sh
-just bench-java-value-project 50 2048 /tmp/parenox-before-java-values
-just bench-java-value-project 50 2048 target/release/parenox
+just bench-java-value-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:
@@ -175,8 +280,7 @@ It includes a regular `let` binding and a nil guard on the returned path.
 An edit changes one filename and rechecks just that function.
 
 ```sh
-just bench-java-chain-project 50 2048 /tmp/parenox-before-java-types
-just bench-java-chain-project 50 2048 target/release/parenox
+just bench-java-chain-project 50 2048
 ```
 
 Release measurements in milliseconds on an Apple M3 Pro with OpenJDK 21:

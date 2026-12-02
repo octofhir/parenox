@@ -55,6 +55,12 @@ operation inside the callback.
 For a nested argument mismatch, `mismatch_path` describes the failing field
 or element. Literal maps and vectors can locate the exact value in source.
 Computed arguments retain their range and report the failing path in a note.
+`PNX9005` marks files blocked by a cycle in the analysis dependency graph.
+That graph includes both explicit loads such as `:require` and inferred
+source references. The diagnostic points at a load when a site is known;
+otherwise its note says that no explicit load site was recorded. A cycle
+in the analysis graph does not by itself prove a Clojure load cycle.
+
 A call with a definite argument mismatch has an unknown result type.
 Signature help shows the expected arguments and declared result for that call.
 A call target that can be nil because no `cond` test matched reports the
@@ -136,10 +142,10 @@ positional paths replace `:paths` and skip the default `parenox.edn` unless
 replace their matching configured list.
 
 `:suppress` maps exact diagnostic code strings to reasons. It applies to
-source reports in `check`, project diagnostics in `lsp`, and disk-backed
-`serve` sessions. `PNX9002` includes the per-file coverage warning about
-bodies checked with unknown parameter types. A rule suppresses every
-occurrence of its code, including errors and warnings that share that code.
+source reports in `check` and project diagnostics in `lsp`. `PNX9002`
+includes the per-file warning about bodies checked with unknown parameter
+types. A rule suppresses every occurrence of its code, including errors
+and warnings that share that code.
 JSON retains the original diagnostic, config path, and reason under
 `suppressed`. Suppressed findings leave the report incomplete and do not
 affect type inference. Use `--config parenox.edn` to apply the rules when
@@ -148,17 +154,14 @@ passing positional paths.
 Without configured source roots, Parenox falls back to `deps.edn`. Use
 `--deps FILE` to select a different manifest or repeat `--alias NAME` to
 include alias paths. Either option selects manifest paths instead of
-`:paths`. For `check` and disk-backed `serve`, when paths come from
-`deps.edn`, project source directories supply Java class metadata first,
-in manifest order. They are followed by direct declared JARs already on
+`:paths`. When `check` takes paths from `deps.edn`, project source
+directories supply Java class metadata first, in manifest order. They are followed by direct declared JARs already on
 disk: local JARs and exact cached Maven coordinates from the manifest and
 selected aliases. Parenox does not download them or check their Clojure
 source files.
 Selected `:classpath-overrides` can replace metadata for direct libraries
 with a local JAR or a directory of classes. For an override of a
 transitive library, provide a resolved `--classpath` instead.
-An explicit `refresh_project` also reloads class metadata from the
-manifest-selected source and override directories after a rebuild.
 
 As an alternative, use `--classpath classpath.txt`, produced by
 `clojure -Spath -M:test > classpath.txt`. Its directories supply source
@@ -166,9 +169,13 @@ files and its entries can supply Java class metadata. It cannot be
 combined with positional paths, `--deps`, or `--alias`.
 
 `:dependency-sources` adds explicit files or directories for analysis by
-`check`, `lsp`, and disk-backed `serve` sessions, including their named specs.
+`check` and `lsp`, including their named specs.
 Bulk formatting excludes dependency-only paths. For Clojure analysis of
 a dependency, supply a source checkout or use externs.
+
+Use `parenox definition --file FILE --offset N` to find the definition of a
+saved reference from the CLI. The offset is measured in UTF-8 bytes from
+the start of the file.
 
 ### Formatting
 
@@ -222,8 +229,16 @@ reader errors.
 When the editor requests formatting on Enter, Parenox uses the same
 indentation rules to adjust only the current line's leading spaces and tabs.
 It can indent an unfinished collection with missing closing delimiters at
-the end of the buffer. It leaves ambiguous input alone, including
-unterminated strings and the contents of reader discards.
+the end of the buffer, or an intact form separated from a reader error.
+In an unclosed `#?` with complete simple feature/result pairs, Enter
+aligns the next line with the feature names. This also applies to an
+unclosed `#?@` in a list or vector when the completed values are lists
+or vectors.
+It leaves ambiguous input alone, including
+unterminated strings and the contents of reader discards. Within syntax
+quotes, `~` and `~@` restore code indentation when they leave the last
+enclosing syntax quote. Outside syntax quotes, ordinary quotes keep data
+indentation.
 Formatting and selection requests share the syntax tree for an open
 buffer until the next accepted edit. After a check, they can reuse
 the tree built by the checker instead of parsing again. EDN, text with
@@ -242,7 +257,8 @@ parenox lint --alias test --fail-level error --format json
 
 `lint` scans `.clj`, `.cljs` and `.cljc` sources. With no paths,
 it uses the project's source roots from `parenox.edn` or `deps.edn`.
-Use `--alias NAME` to select `deps.edn` paths as in `check`.
+Use `--deps FILE` to select a manifest without reading the current
+directory's project config. Use `--alias NAME` to select paths, as in `check`.
 It does not scan configured dependency sources or read extern files.
 Explicit files, directories and stdin bypass project discovery.
 
@@ -268,7 +284,8 @@ printf '%s\n' '(do)' | parenox lint --stdin-filename scratch.clj - --format json
 ```
 
 The name selects the dialect and labels findings; Parenox does not open
-that file. Stdin must be UTF-8. Use a single `-` and no other source paths.
+that file. Stdin must be UTF-8 and at most 4 MiB. Use a single `-` and no
+other source paths.
 
 `parenox lint --config lint.edn src` reads one explicit EDN file. For example,
 `{:rules {:empty-do :off :constant-if-test :warning}}` turns off `empty-do`
@@ -298,12 +315,104 @@ flag the returned value or code already unreachable after a direct throw.
 Enable `unused-alias` to find an explicit namespace alias not used as
 a prefix in the file. The rule considers both platforms of a portable
 file and does not suggest removing the dependency itself.
+In ClojureScript, a string module imported with `:as` can also be used
+as a bare value or constructor. The check counts these potential uses
+without resolving local bindings.
+
 Enable `unused-import` with `{:rules {:unused-import :warning}}` to
 find JVM imports whose short names do not appear in the file. Type
 hints, quoted symbols and macro arguments can count as written uses.
 The rule skips sources with visible dynamic namespace lookup or mutation.
+
 `duplicate-refer` marks a repeated name in one explicit `:refer` vector;
 it does not combine names across library specifications or branches.
+`docstring-leading-trailing-whitespace` is off by default. It marks
+leading or trailing whitespace in explicit top-level docstrings, not
+indentation inside the docstring or `:doc` metadata.
+Enable `single-key-in` to find written one-element vector paths in
+recognized JVM `get-in`, `assoc-in`, and `update-in` calls. It skips
+unknown macro arguments and names that might shadow core. It suggests
+the simpler call but does not apply a rewrite. In standard `clojure.test`
+forms, it also checks the bodies of `deftest` and `testing`, and the
+expression in `(is (nil? expr))`. It does not expand user assertions.
+In stock JVM `->`, it checks a written path in a final supported
+step or before a suffix of valid stock `assoc` steps. It also walks
+the two arguments of stock `with-meta`. An unknown following step
+can treat the threaded form as data, so it blocks this check.
+Enable `reduce-without-init` to flag recognized JVM `reduce` calls that
+omit the initial value, including a final `reduce` step of `->` or `->>`.
+It suggests choosing an initial value and does not rewrite the call.
+Both rules check the input, results and default of a recognized JVM
+`case`, not its literal dispatch labels. In a recognized JVM `when-let`,
+they check the test expression and body, not the binding pattern.
+In stock JVM `cond` with complete test/result pairs, the
+`reduce-without-init` rule checks tests and results without expanding
+the macro.
+For a stock JVM `reify` with methods matched to an earlier local
+`defprotocol`, the rule also checks direct calls in the method bodies.
+Method heads and parameter vectors are not expression positions.
+A single, static `(:refer-clojure :exclude [name ...])` hides only
+the listed unqualified names. It does not hide qualified
+`clojure.core` calls. Other referral shapes and ambiguous names
+remain conservative.
+For a single-step JVM `->>`, `single-key-in` also checks the
+arguments of a proven earlier private function in the same file.
+The function must have a fixed matching arity and no ambiguous
+binding or metadata. Unknown calls, macros and longer pipelines
+do not gain this check.
+
+To let those two rules check the body of a project macro, opt in with a
+data-only contract in the same lint file:
+
+```edn
+{:rules {:reduce-without-init :warning}
+ :macro-body-after {example.wrappers/with-logging 1}}
+```
+
+The key is the fully qualified macro symbol. The non-negative decimal count
+skips that many arguments. The rest are expressions in the caller's
+scope, with no names added by the macro. Use a contract only when that
+assumption holds. This does not enable rules by itself. The caller must
+use the full name or a static `:as` alias from an explicit `:require`
+of the target namespace in a plain `ns` without metadata or an attribute
+map. Bare names, `:refer`, `:as-alias`, and ambiguous or changed mappings
+are not modeled. Only the JVM dialect
+uses the contract. Built-in `clojure.core` and `clojure.test` forms are not
+configurable. Parenox does not load or expand the macro.
+
+List known ordinary functions in the same file when rules should inspect
+their arguments:
+
+```edn
+{:rules {:single-key-in :warning}
+ :function-calls #{example.tools/inspect example.tools/compare}}
+```
+
+These symbols use the same static import and rebinding checks as macro
+models. Declare only functions whose arguments are ordinary expressions.
+In a file that imports a declared function's namespace, the lint walk
+also recognizes the body of stock JVM `with-redefs` with statically
+resolved external targets, and both operands of unshadowed binary `=`
+in stock `clojure.test/is`. These additional positions apply across that
+file once it imports a declared namespace. They assume stock assertion
+dispatch and skip a visible `assert-expr` extension or a redefinition of
+a stock form or a declared function. No project code runs.
+
+To verify ordinary calls from source, repeat `--function-source` for the
+actual JVM provider files. This is separate from the paths being linted:
+
+```sh
+parenox lint --config lint.edn --function-source src/example/tools.cljc src/app.cljc
+```
+
+With this flag, a function listed in `:function-calls` must resolve to a
+plain public JVM `defn` with a fixed, matching arity in the supplied
+sources. Missing, ambiguous, or unsupported declarations do not fall back
+to the manual contract. This mode checks `single-key-in` in the arguments
+of verified calls and can follow a suffix of verified steps in stock
+`->`. It stops at unknown steps. Supply the actual source revision:
+Parenox does not discover providers, load namespaces, expand macros, or
+infer arbitrary runtime Var changes.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
@@ -379,11 +488,15 @@ source name with literal `:const` or `:private` metadata.
 A regex literal in a source `def` has type `java.util.regex.Pattern`.
 The reader records capture counts for supported syntax, including Java
 control escapes, noncapturing groups, and inline flags outside comment mode.
-`re-find` and `re-matches` use non-nil `String` for a top-level capture
+On the JVM, the standard two-argument `re-find` and `re-matches` also
+accept known `StringBuilder` and `StringBuffer` text. They use non-nil
+`String` for a top-level capture
 known to participate in every successful match. Possible omissions, such
 as optional captures or captures in alternatives, retain nil.
 `re-find` and `re-matches` use that count through source vars, local bindings,
-and `re-pattern` on an existing `Pattern`.
+and `re-pattern` on an existing `Pattern`. For the one-argument JVM
+`(re-find matcher)`, Parenox reports an operand known not to be a
+`Matcher`. It does not infer a match from the mutable matcher state.
 Exporting the regex object as an EDN literal value is unsupported.
 
 ```clojure
@@ -1397,6 +1510,9 @@ For example,
 A misspelled member can suggest a nearby name. With only a hint, a missing
 method leaves a coverage warning because the JVM can fall back to reflection.
 A hint also does not erase the possible nil from `java.util.Map.get`.
+Resolved `java.util.regex.Matcher/quoteReplacement(String)` and
+`java.net.URI.toString()` return non-nil strings on success. A nil
+argument or receiver can still throw, respectively.
 
 The checker also reads public Java fields, such as `Integer/MAX_VALUE`
 and `(.-x (Point. 1 2))` after importing `java.awt.Point`. A bare member
@@ -1416,6 +1532,12 @@ Varargs take one explicit array, not a series of trailing arguments.
 For example, use `(String/format "%s" (object-array ["value"]))`.
 Use an empty array for zero varargs. Some reference-array component
 types, argument classes and return types still leave coverage gaps.
+
+For `clojure.core/format`, a literal JVM template can include `%f` with
+width and precision, as in `(format "%.0fms" (float elapsed))`. The
+argument must be a JVM `Float`, `Double`, `BigDecimal`, or `nil`. A value
+whose JVM class cannot be proved leaves a coverage warning. Dynamic
+templates, argument indices, and unsupported flags still leave gaps.
 
 With a compiler-proven array, `alength` supplies Java `int` and a
 single-index `aget` supplies the exact primitive component type for
@@ -1607,6 +1729,8 @@ project, a buffer has no project context.
 - `.clj` and `.cljc`: diagnostics, completion, definition, hover, find usages,
   highlights, document outline, and workspace symbols. Closed files contribute
   declarations and usages. Opaque macro expansions are not indexed.
+- Open `.cljs` buffers get lexical semantic tokens from their syntax
+  tree, including keywords and reader discards, without JVM resolution.
 - **Lint diagnostics** are opt-in. Start `parenox lsp --lint` for the
   built-in defaults, or use `--lint-config FILE` for the same rules as
   `parenox lint --config FILE`. They appear beside checker diagnostics
@@ -1747,9 +1871,11 @@ project, a buffer has no project context.
   `deftype`, `extend-type`, `extend-protocol` and `reify` in recognized
   expression bodies.
 - **Document links** open a local source file from a simple namespace name
-  in the first `ns` form's `:require` in `.clj` and `.cljc`. Unknown
-  or ambiguous namespaces, JAR sources, prefix groups, and reader
-  conditional branches are not linked.
+  in the first `ns` form's `:require` in `.clj` and `.cljc`.
+  In `.cljc`, this includes simple libspecs in a selected JVM reader
+  branch. Inactive branches, unknown or ambiguous namespaces, JAR
+  sources, and prefix groups are not linked. The reader conditional may
+  wrap an individual libspec or a whole `:require` clause.
 - **Go to Definition** also follows a quoted library name, alias or
   `:refer` name in a completed top-level `(require ...)` form. Later
   uses follow bindings introduced by calls above them. A lexical binding
@@ -1840,7 +1966,13 @@ project, a buffer has no project context.
   selected collection and changes its delimiters. At an opening delimiter,
   `cycle-coll` tries the next type in the order list, map, vector, set.
   The `change-coll` command takes `[uri, line, character, type]`.
-  Parenox skips replacements with reader errors on supported branches.
+  When converting to a set, Parenox separates `#{` from a preceding
+  token that would otherwise consume `#`. It skips replacements with
+  reader errors on supported branches. The branch table of a reader
+  conditional stays a list, and a collection directly spliced by `#?@`
+  can only be changed to a list or vector. For nested splices, Parenox
+  checks the surrounding conditional before offering map or set. Threading
+  skips the branch table but still works on calls inside its branches.
 - **Move all expressions to get/get-in** combines nested keyword lookups,
   resolved core `get` calls and `get-in` calls with vector paths. Invoke
   the action or `get-in-all` with `[uri, line, character]` at the opening
@@ -1849,8 +1981,9 @@ project, a buffer has no project context.
   path. In portable source the moved keys must be literals.
 - **Reformat Code** uses project settings for the whole unsaved document
   or the physical lines touched by a selection. Range formatting uses the
-  surrounding indentation and preserves unselected lines. Invalid syntax
-  produces no edits. Open `.edn` buffers also report reader diagnostics.
+  surrounding indentation and preserves unselected lines. Whole-file
+  formatting rejects reader errors; range formatting can leave a damaged
+  form alone. Open `.edn` buffers also report reader diagnostics.
   Incremental LSP positions are UTF-16.
 
 Watch events from the editor can refresh closed files and configuration.
@@ -2267,43 +2400,6 @@ Opening or checking sources never starts or connects to nREPL.
 `just nrepl-runtime-smoke /path/to/nrepl-1.5.2.jar /path/to/java /path/to/cljrs`
 starts both pinned servers on loopback for a namespace and session smoke test.
 
-## Agent sessions
-
-`parenox serve` reads JSON Lines. Each request gets one flushed response
-with `id` and `result`, or an error. Use full file contents, not patches.
-
-```json
-{"id":1,"path":"demo.clj","source":"(defn f {:t/sig '[:-> number?]} [] 1)"}
-{"id":2,"op":"open","files":[{"path":"demo.clj","source":"(ns demo)"}]}
-{"id":3,"op":"update","changes":[{"path":"demo.clj","source":"(ns demo) (def limit 5) (defn f [] limit)"}]}
-{"id":4,"op":"definition","path":"demo.clj","offset":35}
-```
-
-- A request with `files` and no `op` checks a complete snapshot without
-  changing the tracked project. `open` replaces the tracked snapshot.
-- `update` accepts optional `changes` and `remove`. An omitted `externs`
-  retains the extern snapshots; an array of `{path, source}` objects
-  replaces them. A single object is also accepted. Use `null` or `[]`
-  to clear externs. A valid edit is kept even if it introduces diagnostics.
-- `{"op":"open_project","root":"/path/to/project","aliases":["test"]}`
-  loads the project from disk. Specify `classpath` instead of `aliases`
-  for a resolved classpath. `refresh_project` reloads disk while
-  retaining unsaved overlays and extern overrides.
-- `definition` and `hover` use a zero-based UTF-8 byte offset.
-  Definition returns a source `path` and `span` or `null`. Hover returns
-  a var's qualified `name`, display `signatures`, and available `contract`,
-  `documentation` and `arglists`. An unresolved reference returns `null`.
-  Use `parenox definition --file FILE --offset N` for a disk-backed query.
-
-Results include `ok`, `complete`, diagnostics, and statistics for parsed
-and reused files and checked and reused functions. The in-memory session
-reuses unaffected results on edits; there is no on-disk cache.
-Start `parenox serve --check-unannotated` to check recognized unannotated
-bodies as in `parenox check --check-unannotated`. When only a source
-namespace's public declarations change, it can reuse body checks in
-files that did not look up that namespace. Changes to specs, EDN externs
-or the classpath still invalidate these cached checks across the project.
-
 ## Performance and development
 
 - `parenox-frontend` owns the reader, forms and CST. `parenox-analysis`
@@ -2314,10 +2410,11 @@ or the classpath still invalidate these cached checks across the project.
   `parenox-runtime` owns the Parenox, JVM and clojurust backends.
   The root package wires the CLI, disk projects and process supervision.
 - `just verify` runs formatting checks, Clippy, and tests.
-- `just agent-loop` measures the clinic edit scenario; `just bench` runs a
-  synthetic single-file workload. `just bench-wide-project` measures a shared
-  namespace with 128 consumers. `just bench-java-project` measures instance
-  method checking with a local JDK. `parenox bench FILE` measures in-process checks.
+- `just agent-loop` measures the clinic edit scenario in an in-process
+  `Session`; `just bench` runs a synthetic single-file workload.
+  `just bench-wide-project` measures a shared namespace with 128 consumers.
+  `just bench-java-project` measures instance method checking with a local
+  JDK. `parenox bench FILE` measures in-process checks.
 - `just runtime-smoke` uses Clojure/JVM. Run
   `clojure -M tests/fixtures/spec-int-conformer.clj` and
   `clojure -M tests/fixtures/spec-enum-conformer.clj` to verify the

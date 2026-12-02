@@ -352,9 +352,522 @@ fn portable_lint_shows_configured_findings_from_both_platforms() {
 }
 
 #[test]
+fn lint_preserves_unexcluded_core_calls_in_the_selected_jvm_branch() {
+    let project = TestDir::new("core exclude branches");
+    let source = b"(ns demo\n\
+                     #?(:clj (:refer-clojure :exclude [get-in])\n\
+                        :cljs (:refer-clojure :exclude [update-in])))\n\
+                   #?(:clj [(get-in m [:excluded])\n\
+                            (-> m (update-in [:jvm] f))\n\
+                            (clojure.core/get-in m [:qualified])]\n\
+                      :cljs [(-> m (update-in [:js] f)) (get-in m [:js-only])])\n";
+    fs::write(project.0.join("app.cljc"), source).unwrap();
+    let flags = [
+        "--config",
+        "lint.edn",
+        "--format",
+        "json",
+        "--fail-level",
+        "error",
+    ];
+    for (branch, expected) in [
+        ("clj", &[(5, 18, 24), (6, 24, 36)][..]),
+        ("cljs", &[][..]),
+        ("both", &[(5, 18, 24), (6, 24, 36)][..]),
+    ] {
+        fs::write(
+            project.0.join("lint.edn"),
+            format!("{{:cljc-branches :{branch} :rules {{:single-key-in :warning}}}}"),
+        )
+        .unwrap();
+        let file = project.lint(&[&flags[..], &["app.cljc"]].concat());
+        let stdin = project.lint_stdin(
+            &[&flags[..], &["--stdin-filename", "app.cljc", "-"]].concat(),
+            source,
+        );
+        assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+        assert_eq!(stdin.status, file.status, "{stdin:?}");
+        assert_eq!(stdin.stdout, file.stdout);
+        let report: Value = serde_json::from_slice(&file.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{branch}: {findings:?}");
+        for (finding, (line, start, end)) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], "app.cljc");
+            assert_eq!(finding["code"], "single-key-in");
+            assert_eq!(finding["level"], "warning");
+            assert_eq!(finding["span"]["start"]["line"], *line);
+            assert_eq!(finding["span"]["start"]["column"], *start);
+            assert_eq!(finding["span"]["end"]["line"], *line);
+            assert_eq!(finding["span"]["end"]["column"], *end);
+        }
+    }
+}
+
+#[test]
+fn lint_explicit_function_source_verifies_but_does_not_lint_the_provider() {
+    let project = TestDir::new("function source");
+    let source = b"(ns example (:require [lib.sample :as a]))\n\
+                   (defn f [data] (-> data (update-in [:threaded] inc) (a/use-value)))\n\
+                   (defn g [data] (a/use-value (get-in data [:direct])))\n";
+    fs::write(project.0.join("app.cljc"), source).unwrap();
+    fs::write(
+        project.0.join("lint.edn"),
+        "{:rules {:single-key-in :warning} :function-calls #{lib.sample/use-value}}",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("provider.cljc"),
+        "(ns lib.sample)
+         #?(:clj (defn use-value [data] (get-in data [:provider-only]))
+            :cljs (defmacro use-value [_] nil))",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("duplicate.clj"),
+        "(ns lib.sample) (defmacro use-value [_] nil)",
+    )
+    .unwrap();
+
+    let flags = [
+        "--config",
+        "lint.edn",
+        "--format",
+        "json",
+        "--fail-level",
+        "error",
+    ];
+    let expectations = [
+        (&[][..], &[(3, "[:direct]")][..]),
+        (
+            &["--function-source", "provider.cljc"][..],
+            &[(2, "[:threaded]"), (3, "[:direct]")][..],
+        ),
+        (&["--function-source", "duplicate.clj"][..], &[][..]),
+        (
+            &[
+                "--function-source",
+                "provider.cljc",
+                "--function-source",
+                "duplicate.clj",
+            ][..],
+            &[][..],
+        ),
+    ];
+    for (proof, expected) in expectations {
+        let options = [&flags[..], proof].concat();
+        let file = project.lint(&[&options[..], &["app.cljc"]].concat());
+        let stdin = project.lint_stdin(
+            &[&options[..], &["--stdin-filename", "app.cljc", "-"]].concat(),
+            source,
+        );
+        assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+        assert_eq!(stdin.status, file.status, "{stdin:?}");
+        assert_eq!(stdin.stdout, file.stdout);
+        let report: Value = serde_json::from_slice(&file.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{proof:?}: {findings:?}");
+        for (finding, (line, path)) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], "app.cljc");
+            assert_eq!(finding["code"], "single-key-in");
+            assert_eq!(finding["span"]["start"]["line"], *line);
+            let start = finding["span"]["start"]["offset"].as_u64().unwrap() as usize;
+            let end = finding["span"]["end"]["offset"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], path.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn lint_rejects_unspecified_or_non_jvm_function_source_inputs() {
+    let project = TestDir::new("function source inputs");
+    fs::write(project.0.join("lint.edn"), "{}").unwrap();
+    for (args, message) in [
+        (
+            &["--function-source", "never-open.clj", "app.clj"][..],
+            "--config",
+        ),
+        (
+            &[
+                "--config",
+                "lint.edn",
+                "--function-source",
+                "never-open.cljs",
+                "app.clj",
+            ][..],
+            "--function-source needs a .clj or .cljc file",
+        ),
+        (
+            &[
+                "--config",
+                "lint.edn",
+                "--function-source",
+                "./virtual.clj",
+                "--stdin-filename",
+                "virtual.clj",
+                "-",
+            ][..],
+            "stdin filename conflicts with --function-source",
+        ),
+    ] {
+        let report = project.lint(args);
+        assert_eq!(report.status.code(), Some(2), "{report:?}");
+        assert!(
+            String::from_utf8_lossy(&report.stderr).contains(message),
+            "{report:?}"
+        );
+        assert!(report.stdout.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn only_lints_configured_macro_suffixes_when_the_model_is_explicit() {
+    let project = TestDir::new("macro lint model");
+    let source = "(ns sample (:require [example.wrapper :as w]))\n\
+                  (w/run (reduce prefix xs) (reduce suffix xs))\n";
+    fs::write(project.0.join("sample.clj"), source).unwrap();
+    fs::write(
+        project.0.join("control.edn"),
+        "{:rules {:reduce-without-init :warning}}",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("model.edn"),
+        "{:rules {:reduce-without-init :warning}
+          :macro-body-after {example.wrapper/run 1}}",
+    )
+    .unwrap();
+
+    for (config, expected) in [
+        ("control.edn", &[][..]),
+        ("model.edn", &["(reduce suffix xs)"][..]),
+    ] {
+        let output = project.lint(&[
+            "sample.clj",
+            "--config",
+            config,
+            "--format",
+            "json",
+            "--fail-level",
+            "error",
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let matches: Vec<_> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding["code"], "reduce-without-init");
+                assert_eq!(finding["level"], "warning");
+                let start = finding["span"]["start"]["offset"].as_u64().unwrap() as usize;
+                let end = finding["span"]["end"]["offset"].as_u64().unwrap() as usize;
+                &source[start..end]
+            })
+            .collect();
+        assert_eq!(matches, expected, "{config}");
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
-fn unused_alias_matches_clj_kondo_on_the_pinned_clojure_lsp_sources() {
-    let project = TestDir::new("unused alias pilot");
+fn clj_kondo_pilot_shared_lint_rules_match() {
+    let ([ours], theirs) = pilot_lint_reports(
+        "shared lint pilot",
+        ["{:rules {:empty-do :off :identical-if-literals :off
+                   :unused-alias :warning :docstring-leading-trailing-whitespace :warning}}"],
+        "{:output {:format :json}
+          :linters ^:replace {:unused-alias {:level :warning}
+                              :docstring-leading-trailing-whitespace {:level :warning}}}",
+    );
+    let ours = parenox_pilot_findings(&ours);
+    assert_eq!(ours, kondo_pilot_findings(&theirs));
+    assert_eq!(
+        ours,
+        [
+            (
+                "lib/src/clojure_lsp/feature/signature_help.clj",
+                "unused-alias",
+                "warning",
+                7,
+                28,
+                7,
+                34
+            ),
+            (
+                "lib/src/clojure_lsp/shared.clj",
+                "docstring-leading-trailing-whitespace",
+                "warning",
+                109,
+                3,
+                109,
+                42
+            ),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
+fn clj_kondo_pilot_reduce_without_init_matches_known_expression_positions() {
+    let ([unmodeled, modeled], theirs) = pilot_lint_reports(
+        "reduce lint pilot",
+        [
+            "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}}",
+            "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}
+              :macro-body-after {clojure-lsp.shared/logging-task 1}}",
+        ],
+        "{:output {:format :json}
+          :linters ^:replace {:reduce-without-init {:level :warning}}}",
+    );
+    let finding = |path, line, start, end| {
+        (
+            path,
+            "reduce-without-init",
+            "warning",
+            line,
+            start,
+            line,
+            end,
+        )
+    };
+    let matching = [
+        finding("lib/src/clojure_lsp/classpath.clj", 159, 10, 28),
+        finding("lib/src/clojure_lsp/config.clj", 153, 9, 57),
+        finding("lib/src/clojure_lsp/feature/completion_lib.clj", 153, 8, 22),
+        finding("lib/src/clojure_lsp/kondo.clj", 580, 12, 40),
+    ];
+    assert_eq!(parenox_pilot_findings(&unmodeled), matching);
+    let mut reference = matching.to_vec();
+    // This call is inside logging-task. Only the explicit model opens its body.
+    reference.push(finding("lib/src/clojure_lsp/classpath.clj", 52, 10, 22));
+    reference.sort_unstable();
+    assert_eq!(parenox_pilot_findings(&modeled), reference);
+    assert_eq!(kondo_pilot_findings(&theirs), reference);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
+fn clj_kondo_pilot_single_key_in_matches_with_function_contracts() {
+    let ([unmodeled, modeled], theirs) = pilot_lint_reports(
+        "single key lint pilot",
+        [
+            "{:rules {:empty-do :off :identical-if-literals :off :single-key-in :warning}}",
+            "{:rules {:empty-do :off :identical-if-literals :off :single-key-in :warning}
+              :function-calls #{clojure-lsp.clj-depend/analyze-uri!
+                                clojure-lsp.clj-depend/analyze-paths!}}",
+        ],
+        "{:output {:format :json}
+          :linters ^:replace {:single-key-in {:level :warning}}}",
+    );
+    let finding =
+        |path, line, start, end| (path, "single-key-in", "warning", line, start, line, end);
+    let matching = [
+        finding("lib/src/clojure_lsp/internal_api.clj", 32, 43, 62),
+        finding(
+            "lib/test/clojure_lsp/feature/completion_test.clj",
+            920,
+            99,
+            111,
+        ),
+    ];
+    assert_eq!(parenox_pilot_findings(&unmodeled), matching);
+    let mut reference = matching.to_vec();
+    let tests = "lib/test/clojure_lsp/clj_depend_test.clj";
+    reference.extend([finding(tests, 111, 114, 126), finding(tests, 160, 114, 126)]);
+    reference.sort_unstable();
+    assert_eq!(parenox_pilot_findings(&modeled), reference);
+    assert_eq!(kondo_pilot_findings(&theirs), reference);
+}
+
+#[test]
+#[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
+fn rewrite_editz_single_key_matches_clj_kondo_in_jvm_modes() {
+    portable_lint_smoke(
+        &rewrite_clj_source_root(),
+        "zip/editz.cljc",
+        "single-key-in",
+        &[(85, 26, 85, 34), (98, 43, 98, 46)],
+        true,
+        &[],
+        "#{}",
+    );
+}
+
+#[test]
+#[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
+fn rewrite_paredit_single_key_matches_clj_kondo_in_jvm_modes() {
+    portable_lint_smoke(
+        &rewrite_clj_source_root(),
+        "paredit.cljc",
+        "single-key-in",
+        &[
+            (144, 34, 144, 45),
+            (241, 35, 241, 44),
+            (753, 36, 753, 47),
+            (757, 41, 757, 44),
+        ],
+        true,
+        &["node.cljc", "zip.cljc"],
+        "#{rewrite-clj.node/string-node rewrite-clj.zip/replace rewrite-clj.zip/insert-right}",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Malli source and a clj-kondo executable"]
+fn malli_cond_reduce_matches_clj_kondo_in_jvm_modes() {
+    let source =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("PARENOX_MALLI_PILOT"));
+    portable_lint_smoke(
+        &source,
+        "src/malli/transform.cljc",
+        "reduce-without-init",
+        &[(40, 5, 45, 59)],
+        false,
+        &[],
+        "#{}",
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Malli source and a clj-kondo executable"]
+fn malli_reify_reduce_matches_clj_kondo_in_jvm_modes() {
+    let source =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("PARENOX_MALLI_PILOT"));
+    portable_lint_smoke(
+        &source,
+        "src/malli/registry.cljc",
+        "reduce-without-init",
+        &[(59, 21, 59, 71)],
+        false,
+        &[],
+        "#{}",
+    );
+}
+
+fn rewrite_clj_source_root() -> PathBuf {
+    PathBuf::from(
+        std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),
+    )
+    .parent()
+    .unwrap()
+    .to_owned()
+}
+
+fn portable_lint_smoke(
+    root: &std::path::Path,
+    relative: &str,
+    rule: &str,
+    spans: &[(u64, u64, u64, u64)],
+    kondo_on_cljs: bool,
+    proof_sources: &[&str],
+    functions: &str,
+) {
+    let path = std::path::Path::new(relative)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let project = TestDir::new(path);
+    for input in std::iter::once(relative).chain(proof_sources.iter().copied()) {
+        let contents = fs::read_to_string(root.join(input)).unwrap();
+        for token in [
+            ":hooks",
+            ":clj-kondo/config",
+            ":dangerously-allow-string-hooks",
+        ] {
+            assert!(
+                !contents.contains(token),
+                "unexpected inline configuration: {token}"
+            );
+        }
+        let name = std::path::Path::new(input).file_name().unwrap();
+        fs::write(project.0.join(name), contents).unwrap();
+    }
+    fs::create_dir(project.0.join("kondo")).unwrap();
+    let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
+        .canonicalize()
+        .unwrap();
+    let expected: Vec<_> = spans
+        .iter()
+        .map(|&(row, start, end_row, end)| (path, rule, "warning", row, start, end_row, end))
+        .collect();
+    for (branch, features) in [
+        ("clj", "[:clj]"),
+        ("cljs", "[:cljs]"),
+        ("both", "[:clj :cljs]"),
+    ] {
+        fs::write(
+            project.0.join("lint.edn"),
+            format!(
+                "{{:cljc-branches :{branch} :function-calls {functions}
+                   :rules {{:empty-do :off :identical-if-literals :off :{rule} :warning}}}}"
+            ),
+        )
+        .unwrap();
+        let mut args = vec![
+            "--config",
+            "lint.edn",
+            "--format",
+            "json",
+            "--fail-level",
+            "error",
+        ];
+        for provider in proof_sources {
+            args.extend(["--function-source", *provider]);
+        }
+        args.push(path);
+        let ours = project.lint(&args);
+        assert!(ours.status.success() && ours.stderr.is_empty(), "{ours:?}");
+        let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
+        let ours = parenox_pilot_findings(&ours);
+
+        let config = format!(
+            "{{:cljc {{:features {features}}} :output {{:format :json}}
+               :linters ^:replace {{:{rule} {{:level :warning}}}}}}"
+        );
+        let theirs = Command::new(&kondo)
+            .current_dir(&project.0)
+            .args([
+                "--repro",
+                "--config-dir",
+                "kondo",
+                "--cache",
+                "false",
+                "--fail-level",
+                "error",
+                "--config",
+                &config,
+                "--lint",
+                path,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            theirs.status.success() && theirs.stderr.is_empty(),
+            "{theirs:?}"
+        );
+        let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
+        assert_eq!(theirs["summary"]["files"], 1);
+        let expected_kondo = if branch == "cljs" && !kondo_on_cljs {
+            &[][..]
+        } else {
+            expected.as_slice()
+        };
+        assert_eq!(kondo_pilot_findings(&theirs), expected_kondo, "{branch}");
+        if branch == "cljs" {
+            assert!(ours.is_empty(), "{ours:?}");
+        } else {
+            assert_eq!(ours, expected, "{branch}");
+        }
+    }
+}
+
+fn pilot_lint_reports<const N: usize>(
+    name: &str,
+    configs: [&str; N],
+    kondo_rules: &str,
+) -> ([Value; N], Value) {
+    let project = TestDir::new(name);
     let pilot = PathBuf::from(std::env::var_os("PARENOX_LINT_PILOT").expect("PARENOX_LINT_PILOT"));
     let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
         .canonicalize()
@@ -362,74 +875,107 @@ fn unused_alias_matches_clj_kondo_on_the_pinned_clojure_lsp_sources() {
     let config = project.0.join("lint.edn");
     let kondo_config = project.0.join("kondo");
     fs::create_dir(&kondo_config).unwrap();
-    fs::write(&config, "{:rules {:unused-alias :warning}}").unwrap();
-    let roots = ["lib/src", "lib/test", "cli/src", "cli/test"];
 
-    let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
+    let revision = Command::new("git")
         .current_dir(&pilot)
-        .args([
-            "lint",
-            "--format",
-            "json",
-            "--fail-level",
-            "error",
-            "--config",
-        ])
-        .arg(&config)
-        .args(roots)
+        .args(["rev-parse", "HEAD"])
         .output()
         .unwrap();
-    assert_eq!(ours.status.code(), Some(0), "{ours:?}");
+    assert!(revision.status.success(), "{revision:?}");
+    assert_eq!(
+        std::str::from_utf8(&revision.stdout).unwrap().trim(),
+        "1e93ac58bede574786c5cc75b0fd3a51bc224f7a"
+    );
+    let tracked = Command::new("git")
+        .current_dir(&pilot)
+        .args([
+            "ls-files", "-z", "--", "lib/src", "lib/test", "cli/src", "cli/test",
+        ])
+        .output()
+        .unwrap();
+    assert!(tracked.status.success(), "{tracked:?}");
+    let files = std::str::from_utf8(&tracked.stdout)
+        .unwrap()
+        .split('\0')
+        .filter(|path| path.ends_with(".clj"))
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), 127);
+
+    let ours = configs.map(|parenox_config| {
+        fs::write(&config, parenox_config).unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(&pilot)
+            .args([
+                "lint",
+                "--format",
+                "json",
+                "--fail-level",
+                "error",
+                "--config",
+            ])
+            .arg(&config)
+            .args(&files)
+            .output()
+            .unwrap();
+        assert_eq!(ours.status.code(), Some(0), "{ours:?}");
+        serde_json::from_slice(&ours.stdout).unwrap()
+    });
     let theirs = Command::new(kondo)
         .current_dir(&pilot)
-        .args(["--config-dir"])
+        .args(["--repro", "--config-dir"])
         .arg(&kondo_config)
-        .args([
-            "--cache",
-            "false",
-            "--config",
-            "{:output {:format :json} :linters {:unused-alias {:level :warning}}}",
-            "--lint",
-        ])
-        .args(roots)
+        .args(["--cache", "false", "--config", kondo_rules, "--lint"])
+        .args(&files)
         .output()
         .unwrap();
-    assert!(matches!(theirs.status.code(), Some(2 | 3)), "{theirs:?}");
-    let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
+    assert_eq!(theirs.status.code(), Some(2), "{theirs:?}");
     let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
-    let ours: Vec<_> = ours["findings"]
+    assert_eq!(theirs["summary"]["files"], files.len());
+    (ours, theirs)
+}
+
+type PilotFinding<'a> = (&'a str, &'a str, &'a str, u64, u64, u64, u64);
+
+fn parenox_pilot_findings(report: &Value) -> Vec<PilotFinding<'_>> {
+    let mut results: Vec<_> = report["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["code"] == "unused-alias")
         .map(|finding| {
             (
                 finding["path"].as_str().unwrap(),
+                finding["code"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
                 finding["span"]["start"]["line"].as_u64().unwrap(),
                 finding["span"]["start"]["column"].as_u64().unwrap(),
+                finding["span"]["end"]["line"].as_u64().unwrap(),
                 finding["span"]["end"]["column"].as_u64().unwrap(),
             )
         })
         .collect();
-    let theirs: Vec<_> = theirs["findings"]
+    results.sort_unstable();
+    results
+}
+
+fn kondo_pilot_findings(report: &Value) -> Vec<PilotFinding<'_>> {
+    let mut results: Vec<_> = report["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["type"] == "unused-alias")
         .map(|finding| {
             (
                 finding["filename"].as_str().unwrap(),
+                finding["type"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
                 finding["row"].as_u64().unwrap(),
                 finding["col"].as_u64().unwrap(),
+                finding["end-row"].as_u64().unwrap(),
                 finding["end-col"].as_u64().unwrap(),
             )
         })
         .collect();
-    assert_eq!(ours, theirs);
-    assert_eq!(
-        ours,
-        [("lib/src/clojure_lsp/feature/signature_help.clj", 7, 28, 34)]
-    );
+    results.sort_unstable();
+    results
 }
 
 #[test]
@@ -739,7 +1285,7 @@ fn rejects_ambiguous_stdin_arguments_and_unsupported_dialects() {
             &["--alias", "test", "--stdin-filename", "buffer.clj", "-"][..],
             "cannot be used with",
         ),
-        (&["-"][..], "Use --stdin-filename FILE"),
+        (&["-"][..], "--stdin-filename FILE"),
         (
             &["--stdin-filename", "buffer.clj", "app.clj"][..],
             "only valid with '-'",
@@ -766,15 +1312,70 @@ fn rejects_ambiguous_stdin_arguments_and_unsupported_dialects() {
 }
 
 #[test]
-fn reports_invalid_utf8_as_a_stdin_io_error() {
-    let project = TestDir::new("stdin-encoding");
-    let output = project.lint_stdin(&["--stdin-filename", "buffer.clj", "-"], b"(do)\xFF");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("buffer.clj: cannot read stdin:"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("UTF-8"), "{stderr}");
+fn lints_an_explicit_manifest_relative_to_its_own_directory() {
+    let work = TestDir::new("other project cwd");
+    fs::write(work.0.join("parenox.edn"), "not project configuration").unwrap();
+    let project = TestDir::new("other project root");
+    fs::create_dir(project.0.join("src")).unwrap();
+    fs::create_dir(project.0.join("test")).unwrap();
+    let manifest = project.0.join("deps.edn");
+    fs::write(
+        &manifest,
+        r#"{:paths ["src"] :deps {example/missing {:mvn/version "1"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    let source = project.0.join("src/app.cljc");
+    let test = project.0.join("test/app_test.clj");
+    for path in [&source, &test, &work.0.join("not_selected.clj")] {
+        fs::write(path, "(do)").unwrap();
+    }
+    let flags = ["--deps", manifest.to_str().unwrap(), "--format", "json"];
+    for (aliases, expected) in [
+        (vec![], vec![&source]),
+        (vec!["--alias", "test"], vec![&source, &test]),
+    ] {
+        let output = work.lint(&[flags.as_slice(), aliases.as_slice()].concat());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{report}");
+        for (finding, path) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], path.to_str().unwrap());
+            assert_eq!(finding["code"], "empty-do");
+        }
+    }
+    let mixed = work.lint(&[flags.as_slice(), &["not_selected.clj"]].concat());
+    assert_eq!(mixed.status.code(), Some(2), "{mixed:?}");
+    assert!(mixed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("--deps"));
+}
+
+#[test]
+fn lint_stdin_requires_utf8_and_shares_the_check_and_format_size_limit() {
+    let project = TestDir::new("stdin bounds");
+    let mut at_limit = b"(do)\n".to_vec();
+    at_limit.resize(4 * 1024 * 1024, b' ');
+    let label = "virtual.cljc";
+    let args = ["--stdin-filename", label, "-", "--format", "json"];
+    let valid = project.lint_stdin(&args, &at_limit);
+    assert_eq!(valid.status.code(), Some(1), "{valid:?}");
+    assert!(valid.stderr.is_empty(), "{valid:?}");
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("empty-do"));
+    at_limit.push(b' ');
+
+    let input = project.0.join("input.txt");
+    for (bytes, reason) in [(&b";\xff"[..], "UTF-8"), (&at_limit[..], "4 MiB")] {
+        fs::write(&input, bytes).unwrap();
+        let invalid = project
+            .command(&args)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+        assert!(invalid.stdout.is_empty(), "{invalid:?}");
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        assert!(error.contains(label) && error.contains(reason), "{error}");
+    }
 }

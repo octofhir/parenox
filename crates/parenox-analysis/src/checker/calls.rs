@@ -32,6 +32,7 @@ mod vectors;
 pub(super) use vectors::{element_type, narrow_vector_predicate, vector_predicate};
 
 use identifiers::IdentifierPart;
+pub(super) use identifiers::QualifiedIdentifier;
 pub(super) use identifiers::identifier_name;
 pub(super) use sequences::{
     counted_type, iteration_may_throw, narrow_emptiness, narrow_seq_emptiness, sequence_lengths,
@@ -70,6 +71,9 @@ const CORE_VECTOR: &str = "clojure.core/vector";
 const CORE_SET: &str = "clojure.core/set";
 const CORE_KEYWORD: &str = "clojure.core/keyword";
 const CORE_SYMBOL: &str = "clojure.core/symbol";
+const CORE_GENSYM: &str = "clojure.core/gensym";
+const CORE_QUALIFIED_KEYWORD: &str = "clojure.core/qualified-keyword?";
+const CORE_QUALIFIED_IDENT: &str = "clojure.core/qualified-ident?";
 pub(super) const CORE_FORMAT: &str = "clojure.core/format";
 
 fn inferred_function_result(
@@ -1522,6 +1526,7 @@ impl<'model> Checker<'model> {
                 resolved,
                 "clojure.core/count"
                     | "clojure.core/first"
+                    | "clojure.core/last"
                     | "clojure.core/nth"
                     | "clojure.core/aget"
                     | "clojure.core/aset"
@@ -1571,6 +1576,9 @@ impl<'model> Checker<'model> {
                     | CORE_ASSOC
                     | CORE_KEYWORD
                     | CORE_SYMBOL
+                    | CORE_GENSYM
+                    | CORE_QUALIFIED_IDENT
+                    | CORE_QUALIFIED_KEYWORD
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
@@ -1827,7 +1835,19 @@ impl<'model> Checker<'model> {
                 return self
                     .unsupported(span, format!("{name} requires the standard JVM function"));
             }
-            return self.check_identifier(name, part, &args[0]);
+            let mut value = self.check_identifier(name, part, &args[0]);
+            if matches!(part, IdentifierPart::Namespace)
+                && let Some(call) = written
+                && let [operand] = call.operands
+                && let Some(local) = operand.symbol()
+                && call.env.is_qualified_identifier(local)
+            {
+                value.narrow(value.known.without_nil());
+            }
+            return value;
+        }
+        if let Some(predicate) = QualifiedIdentifier::for_name(name) {
+            return Value::new(predicate.result(&args[0].0.known));
         }
         if name == CORE_KEYWORD {
             return self.make_keyword(args);
@@ -1942,7 +1962,7 @@ impl<'model> Checker<'model> {
             self.may_throw();
         }
         let ty = match name {
-            CORE_FORMAT => return self.format_string(args),
+            CORE_FORMAT => return self.format_string(args, written),
             "clojure.core/reduced"
             | "clojure.core/reduced?"
             | "clojure.core/unreduced"
@@ -2058,8 +2078,8 @@ impl<'model> Checker<'model> {
             }
             "clojure.core/ex-info" => return self.ex_info(args),
             "clojure.core/ex-data" => return self.ex_data(&args[0].0),
-            "clojure.core/seq" | "clojure.core/first" | "clojure.core/next"
-            | "clojure.core/rest" => {
+            "clojure.core/seq" | "clojure.core/first" | "clojure.core/last"
+            | "clojure.core/next" | "clojure.core/rest" => {
                 return self.sequence_call(name, &args[0].0, args[0].1);
             }
             "clojure.core/keys" | "clojure.core/vals" => {
@@ -2102,6 +2122,7 @@ impl<'model> Checker<'model> {
             }
             "clojure.string/split" => self.split_string(args),
             "clojure.core/str" => self.str_result(args),
+            CORE_GENSYM => Type::Symbol,
             "clojure.core/map?" if self.globals.project_namespaces.contains("clojure.core") => {
                 self.may_throw();
                 return self.unsupported(span, "map? requires the standard clojure.core predicate");
@@ -2245,7 +2266,9 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.string/last-index-of"
         | "clojure.string/split" => &[Arity::Fixed(2), Arity::Fixed(3)],
         "clojure.string/replace" | "clojure.core/prefer-method" => &[Arity::Fixed(3)],
-        "clojure.core/dedupe" | "clojure.core/distinct" => &[Arity::Fixed(0), Arity::Fixed(1)],
+        "clojure.core/dedupe" | "clojure.core/distinct" | CORE_GENSYM => {
+            &[Arity::Fixed(0), Arity::Fixed(1)]
+        }
         "clojure.core/aget" => &[Arity::Variadic(2)],
         "clojure.core/aset" => &[Arity::Variadic(3)],
         name if primitive_array_setter(name).is_some() => &[Arity::Variadic(3)],
@@ -2465,6 +2488,9 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/namespace"
             | CORE_KEYWORD
             | CORE_SYMBOL
+            | CORE_GENSYM
+            | CORE_QUALIFIED_IDENT
+            | CORE_QUALIFIED_KEYWORD
             | "clojure.core/map?"
             | "clojure.core/vector?"
             | "clojure.core/identity"
@@ -2521,6 +2547,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/subvec"
             | "clojure.core/seq"
             | "clojure.core/first"
+            | "clojure.core/last"
             | "clojure.core/next"
             | "clojure.core/rest"
             | "clojure.core/keys"

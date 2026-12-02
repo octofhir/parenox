@@ -263,6 +263,14 @@ impl<'a> LiteralInitializerScope<'a> {
         let Kind::List(items) = &value.kind else {
             return None;
         };
+        if let [operator] = items.as_slice()
+            && let Some((class, "lineSeparator")) =
+                operator.symbol().and_then(|name| name.split_once('/'))
+            && self.platform_class(declarations, globals, class, "java.lang.System")
+        {
+            // Read only the JVM return type, not the host's line separator.
+            return Some(Foldable::InertCall(value.clone()));
+        }
         if let [operator, argument] = items.as_slice()
             && let Some(name) = operator.symbol()
             && let Some(stock) = (match declarations.names.resolve_parts(name) {
@@ -689,16 +697,27 @@ impl<'a> LiteralInitializerScope<'a> {
             "MIN_VALUE" => i64::MIN,
             _ => return None,
         };
-        if declarations.names.aliases.contains_key(class)
-            || declarations.names.directly_loads(class)
-            || declarations.names.loads_library(class)
-            || declarations.java_class_candidate(class) != Some("java.lang.Long")
+        self.platform_class(declarations, globals, class, "java.lang.Long")
+            .then_some(value)
+    }
+
+    fn platform_class(
+        &mut self,
+        declarations: &Declarations,
+        globals: &Globals,
+        qualifier: &str,
+        class: &str,
+    ) -> bool {
+        if declarations.names.aliases.contains_key(qualifier)
+            || declarations.names.directly_loads(qualifier)
+            || declarations.names.loads_library(qualifier)
+            || declarations.java_class_candidate(qualifier) != Some(class)
         {
-            return None;
+            return false;
         }
-        let competing = globals.has_competing_class_namespace(class);
-        self.class_inputs.insert(class.into(), competing);
-        (!competing).then_some(value)
+        let competing = globals.has_competing_class_namespace(qualifier);
+        self.class_inputs.insert(qualifier.into(), competing);
+        !competing
     }
 
     fn shadow_start(

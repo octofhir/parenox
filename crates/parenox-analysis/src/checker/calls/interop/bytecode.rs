@@ -131,6 +131,7 @@ impl Checker<'_> {
             );
             return Value::new(Type::Never);
         }
+        let static_class = (!constructor && receiver.is_none()).then_some(class);
         for descriptor in parameters {
             // A generic reference-array type cannot prove a particular JVM
             // component type. Do not turn that cast into a broader contract.
@@ -140,7 +141,7 @@ impl Checker<'_> {
                     "JVM method value needs a modeled array component type",
                 );
             }
-            let Some(ty) = parameter_domain(descriptor) else {
+            let Some(ty) = method_parameter_domain(static_class, method, descriptor) else {
                 return self.unchecked_form(span, "JVM method value needs modeled parameter types");
             };
             args.push(ty);
@@ -148,7 +149,7 @@ impl Checker<'_> {
         let ret = if constructor {
             constructed_type(class)
         } else {
-            method_result_type(class, method, result, receiver.is_none())
+            method_result_type(static_class, method, result)
         };
         Value {
             contract: Some(Arc::new(origin)),
@@ -261,10 +262,12 @@ impl Checker<'_> {
         if let Some((receiver, receiver_span)) = receiver
             && explicitly_nullable(&receiver.known)
         {
+            // The lookup class may be a type hint, not the class that
+            // declares the selected method. This check is only about nil.
             let mut diagnostic = Diagnostic::type_mismatch(
                 receiver_span,
                 &origin.name,
-                format!("Non-nil {class}"),
+                "Non-nil JVM receiver".into(),
                 receiver.ty.to_string(),
             );
             diagnostic.contract = Some(origin.clone());
@@ -275,7 +278,8 @@ impl Checker<'_> {
                 return Value::new(Type::Never);
             }
         }
-        if !self.check_bytecode_arguments(method, &params, &arguments, &origin) {
+        let static_class = (!instance && exact_class).then_some(class);
+        if !self.check_bytecode_arguments(method, &params, &arguments, &origin, static_class) {
             return Value::new(Type::Never);
         }
         if surface.is_map
@@ -304,12 +308,23 @@ impl Checker<'_> {
                     .split_once(')')
                     .is_some_and(|(_, suffix)| suffix == result))
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
-            ..Value::new(method_result_type(
-                class,
-                method,
-                result,
-                !instance && exact_class,
-            ))
+            ..Value::new(
+                if instance
+                    && method.descriptor.as_ref() == "()Ljava/lang/String;"
+                    && match (class, method.name.as_str()) {
+                        ("java.net.URI", "toString") => true,
+                        // Reflective dispatch on a subclass is not tied to this descriptor.
+                        ("java.nio.charset.Charset", "name") => site.compiler_class || exact_class,
+                        _ => false,
+                    }
+                {
+                    // URI is final, and Charset.name is final even on custom providers.
+                    // Both methods return non-nil text on a normal return.
+                    Type::String
+                } else {
+                    method_result_type(static_class, method, result)
+                },
+            )
         }
     }
 
@@ -436,7 +451,7 @@ impl Checker<'_> {
             Err(ty) => return Value::new(ty),
         };
         let (params, _) = method.method_types().unwrap();
-        if !self.check_bytecode_arguments(method, &params, &arguments, &origin) {
+        if !self.check_bytecode_arguments(method, &params, &arguments, &origin, None) {
             return Value::new(Type::Never);
         }
         // A constructor's expression class is the class being constructed.
@@ -543,12 +558,13 @@ impl Checker<'_> {
         params: &[&str],
         arguments: &MemberArguments<'_>,
         origin: &ContractOrigin,
+        static_class: Option<&str>,
     ) -> bool {
         let args = arguments.typed;
         let mut cannot_call = false;
         for (index, (descriptor, (argument, site))) in params.iter().zip(args).enumerate() {
             let varargs = method.variable_arity && index + 1 == params.len();
-            let Some(expected) = parameter_domain(descriptor) else {
+            let Some(expected) = method_parameter_domain(static_class, method, descriptor) else {
                 let declared = self.java_expression_descriptor(
                     &arguments.forms[index],
                     argument,
@@ -741,42 +757,58 @@ fn parameter_domain(descriptor: &str) -> Option<Type> {
     })
 }
 
+fn method_parameter_domain(
+    static_class: Option<&str>,
+    method: &JavaMember,
+    descriptor: &str,
+) -> Option<Type> {
+    if static_class.is_some_and(|class| matcher_quote_replacement(class, method)) {
+        // The JVM descriptor accepts null; quoteReplacement dereferences it.
+        Some(Type::String)
+    } else {
+        parameter_domain(descriptor)
+    }
+}
+
+fn matcher_quote_replacement(class: &str, method: &JavaMember) -> bool {
+    class == "java.util.regex.Matcher"
+        && method.name == "quoteReplacement"
+        && method.descriptor.as_ref() == "(Ljava/lang/String;)Ljava/lang/String;"
+}
+
 fn reference_array(descriptor: &str) -> bool {
     descriptor.starts_with("[L") || descriptor.starts_with("[[")
 }
 
-fn method_result_type(class: &str, method: &JavaMember, result: &str, exact_static: bool) -> Type {
-    if exact_static
-        && class == "java.nio.file.Paths"
-        && method.name == "get"
-        && method.descriptor.as_ref() == "(Ljava/net/URI;)Ljava/nio/file/Path;"
-    {
-        // The Java SE URI factory returns a Path on success. Its provider
-        // determines the concrete class, and virtual Path results are separate.
-        return Type::JvmObject {
-            class: "java.nio.file.Path".into(),
-            exact: false,
-        };
-    }
-    if exact_static
-        && class == "java.security.MessageDigest"
-        && method.name == "getInstance"
-        && result == "Ljava/security/MessageDigest;"
-        && matches!(
-            method.descriptor.split_once(')').map(|(params, _)| params),
-            Some(
-                "(Ljava/lang/String;"
-                    | "(Ljava/lang/String;Ljava/lang/String;"
-                    | "(Ljava/lang/String;Ljava/security/Provider;"
-            )
-        )
-    {
-        // The Java SE factory returns a digest for every successful lookup.
-        // The regular JVM call path still accounts for throws.
-        return Type::JvmObject {
-            class: class.into(),
-            exact: false,
-        };
+fn method_result_type(static_class: Option<&str>, method: &JavaMember, result: &str) -> Type {
+    if let Some(class) = static_class {
+        // These contracts describe normal returns only; the call can still throw.
+        if matcher_quote_replacement(class, method) {
+            return Type::String;
+        }
+        match (class, method.name.as_str(), method.descriptor.as_ref()) {
+            (
+                "java.security.MessageDigest",
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/MessageDigest;"
+                | "(Ljava/lang/String;Ljava/lang/String;)Ljava/security/MessageDigest;"
+                | "(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/MessageDigest;",
+            ) => {
+                return Type::JvmObject {
+                    class: class.into(),
+                    exact: false,
+                };
+            }
+            ("java.nio.file.Paths", "get", "(Ljava/net/URI;)Ljava/nio/file/Path;") => {
+                // Its provider determines the concrete class, not nullability.
+                return Type::JvmObject {
+                    class: "java.nio.file.Path".into(),
+                    exact: false,
+                };
+            }
+            ("java.lang.System", "lineSeparator", "()Ljava/lang/String;") => return Type::String,
+            _ => {}
+        }
     }
     result_type(result)
 }

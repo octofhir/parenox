@@ -1,10 +1,10 @@
 (ns jvm-standard-charsets
   (:import [java.io StreamTokenizer StringReader]
            [java.net URLDecoder]
-           [java.nio.charset StandardCharsets]))
+           [java.nio.charset Charset StandardCharsets]))
 
 (defn decode-uri [^String uri]
-  (URLDecoder/decode uri (.name StandardCharsets/UTF_8)))
+  (URLDecoder/decode uri (subs (.name StandardCharsets/UTF_8) 0)))
 
 (defn charset-names []
   [(.name StandardCharsets/US_ASCII)
@@ -15,3 +15,6 @@
 
 (defn null-field []
   (.length (.-sval (StreamTokenizer. (StringReader. "")))))
+
+(defn display-name [^Charset charset]
+  (subs (.displayName charset) 0))

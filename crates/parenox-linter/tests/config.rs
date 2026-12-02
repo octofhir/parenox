@@ -59,6 +59,55 @@ fn rejects_unsupported_values_and_ambiguous_configs() {
             "Expected a rule level",
         ),
         ("{:rules {:empty-do :off :empty-do :error}}", "Duplicate"),
+        (
+            "{:macro-body-after []}",
+            "Expected a map of macro body offsets",
+        ),
+        (
+            "{:macro-body-after {logger 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {:fixture/logger 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {\"fixture/logger\" 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {fixture/logger -1}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 010}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1.0}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1/2}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger \"1\"}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 18446744073709551616N}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1 fixture/logger 2}}",
+            "Duplicate",
+        ),
+        ("{:macro-body-after {} :macro-body-after {}}", "Duplicate"),
+        (
+            "{:macro-body-after {clojure.core/quote 0}}",
+            "Cannot configure a built-in macro namespace",
+        ),
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");
@@ -114,6 +163,48 @@ fn rejects_malformed_namespace_rule_overrides() {
             "Duplicate",
         ),
         ("{:namespace-rules {} :namespace-rules {}}", "Duplicate"),
+    ] {
+        let error = Config::from_edn(source).expect_err(source);
+        assert!(error.message.contains(message), "{source}: {error:?}");
+        assert!(error.span.start.line > 0);
+    }
+}
+
+#[test]
+fn rejects_malformed_or_conflicting_function_models() {
+    for (source, message) in [
+        (
+            "{:function-calls [fixture/ordinary]}",
+            "Expected a set of qualified function symbols",
+        ),
+        (
+            "{:function-calls #{ordinary}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{:fixture/ordinary}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{\"fixture/ordinary\"}}",
+            "Expected a qualified function symbol",
+        ),
+        (
+            "{:function-calls #{clojure.core/find}}",
+            "Cannot configure a built-in function namespace",
+        ),
+        (
+            "{:function-calls #{fixture/ordinary} :function-calls #{}}",
+            "Duplicate",
+        ),
+        (
+            "{:function-calls #{fixture/f} :macro-body-after {fixture/f 0}}",
+            "both a function and a macro",
+        ),
+        (
+            "{:macro-body-after {fixture/f 0} :function-calls #{fixture/f}}",
+            "both a function and a macro",
+        ),
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");

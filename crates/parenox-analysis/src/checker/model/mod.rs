@@ -226,7 +226,7 @@ impl Globals {
             .is_some_and(|writes| writes.contains(name))
     }
 
-    fn has_core_root_writes(&self) -> bool {
+    pub(super) fn has_core_root_writes(&self) -> bool {
         self.root_writes
             .get("clojure.core")
             .is_some_and(|writes| !writes.is_empty())
@@ -328,9 +328,14 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "-"
                 | "*"
                 | "list"
+                | "last"
                 | "keys"
                 | "keyword"
+                | "qualified-keyword?"
+                | "qualified-ident?"
+                | "namespace"
                 | "symbol"
+                | "gensym"
                 | "format"
                 | "or"
                 | "when"

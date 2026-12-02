@@ -447,6 +447,351 @@ fn threading_keeps_adjacent_discard_tokens_separate_from_symbols() {
     assert_eq!(rewrite(3), "(vec xs #_:skip)");
 }
 
+#[test]
+fn threading_ignores_reader_conditional_tables_but_threads_branch_calls() {
+    check_threading_near_reader_conditional(
+        "conditional thread",
+        concat!(
+            "(ns demo)\r\n",
+            "(defn str->int [s]\r\n",
+            "  #_\"🧪\" #?(:clj (Long/parseLong s)\r\n",
+            "             :cljs (js/parseInt s)))\r\n",
+        ),
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn threading_preserves_conditional_table_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    let original = fs::read_to_string(&path).unwrap();
+    // Discard the astral character without changing the branch's reader value.
+    let source = original.replace('\n', "\r\n").replacen(
+        "  #?(:clj (Long/parseLong s)",
+        "  #_\"🧪\" #?(:clj (Long/parseLong s)",
+        1,
+    );
+    check_threading_near_reader_conditional("rewrite-clj conditional thread", &source);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+fn check_threading_near_reader_conditional(name: &str, source: &str) {
+    use parenox_lsp::text::{Lines, Range};
+
+    let fixture = Fixture::new(name);
+    let path = fixture.0.join("src/interop.cljc");
+    let file = uri(&path);
+    fs::write(&path, source).unwrap();
+    let call = "(Long/parseLong s)";
+    let offset = source.find(&format!("#?(:clj {call}")).unwrap();
+    let line = source[..offset].bytes().filter(|&b| b == b'\n').count();
+    let table = (line, 11);
+    let branch = (line, 17);
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        code_actions(2, &file, table, "refactor.rewrite"),
+        code_actions(3, &file, branch, "refactor.rewrite"),
+        execute_command(4, &file, COMMAND, branch),
+    ];
+    for (id, command) in [
+        "thread-first-all",
+        "thread-last-all",
+        "thread-first",
+        "thread-last",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        requests.push(execute_command(id + 5, &file, command, table));
+    }
+    requests.extend([
+        json!({"jsonrpc":"2.0","id":9,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let messages = transcript(&requests);
+    let response = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    assert!(
+        response(2)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|action| {
+                !action["command"]["command"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("thread-"))
+            }),
+        "{}",
+        response(2)
+    );
+    for id in 5..=8 {
+        assert_eq!(response(id)["error"]["code"], -32600, "{}", response(id));
+    }
+    assert_eq!(
+        thread_action(response(3), TITLE)["command"]["arguments"],
+        json!([file, line, 17]),
+    );
+    let replacement = "(-> s\r\n                     Long/parseLong)";
+    let edits = &response(4)["result"]["changes"][&file];
+    assert_eq!(edits, &edit(branch, (line, 35), replacement));
+    let range: Range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    let mut changed = source.to_owned();
+    changed.replace_range(
+        Lines::new(source).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(changed, source.replacen(call, replacement, 1));
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn threading_only_follows_unquotes_that_escape_all_templates() {
+    use parenox_lsp::text::Lines;
+
+    let fixture = Fixture::new("threading macro templates");
+    let path = fixture.0.join("src/demo.cljc");
+    let file = uri(&path);
+    let source = concat!(
+        "(ns demo)\n",
+        "(defmacro template [once splice literal quoted nested escaped discarded]\n",
+        "  `[~(str (name once))\n",
+        "    ~@(map str (rest splice))\n",
+        "    (str (name literal))\n",
+        "    ~'(str (name quoted))\n",
+        "    `(~(str (name nested)))\n",
+        "    `~~(str (name escaped))\n",
+        "    #_~(str (name discarded))\n",
+        "    ~(if true :yes :no)])\n",
+    );
+    fs::write(&path, source).unwrap();
+    let cases = [
+        ("(str (name once))", true),
+        ("(map str (rest splice))", true),
+        ("(str (name literal))", false),
+        ("(str (name quoted))", false),
+        ("(str (name nested))", false),
+        ("(str (name escaped))", true),
+        ("(str (name discarded))", false),
+    ];
+    let lines = Lines::new(source);
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+    ];
+    for (index, (call, _)) in cases.iter().enumerate() {
+        let position = lines.position(source.find(call).unwrap()).unwrap();
+        requests.push(code_actions(
+            index + 2,
+            &file,
+            (position.line, position.character),
+            "refactor.rewrite",
+        ));
+    }
+    let conditional = lines.position(source.find("(if true").unwrap()).unwrap();
+    let conditional = (conditional.line, conditional.character);
+    let conditional_id = cases.len() + 2;
+    requests.extend([
+        code_actions(conditional_id, &file, conditional, "refactor.extract"),
+        execute_command(conditional_id + 1, &file, "if->cond-refactor", conditional),
+        json!({"jsonrpc":"2.0","id":conditional_id+2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let messages = transcript(&requests);
+    for (index, (call, expected)) in cases.into_iter().enumerate() {
+        let reply = messages.iter().find(|msg| msg["id"] == index + 2).unwrap();
+        let offered = reply["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action["command"]["command"] == "thread-last-all");
+        assert_eq!(offered, expected, "{call}: {reply}");
+    }
+    let reply = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    assert_eq!(reply(conditional_id)["result"], json!([]));
+    assert_eq!(reply(conditional_id + 1)["error"]["code"], -32602);
+}
+
+#[test]
+fn threading_only_falls_back_to_the_real_core_namespace() {
+    use parenox_lsp::text::Lines;
+
+    let fixture = Fixture::new("threading guarded core qualifier");
+    let path = fixture.0.join("src/demo.cljc");
+    let provider = fixture.0.join("src/fixture/dsl.clj");
+    fs::create_dir(provider.parent().unwrap()).unwrap();
+    fs::write(&provider, "(ns fixture.dsl) (defmacro ->> [& _] :wrong)").unwrap();
+    let file = uri(&path);
+    let source = concat!(
+        "(ns demo (:refer-clojure :exclude [->>]) (:require [fixture.dsl :as clojure.core]))\n",
+        "(defn ordinary [x] (str (name x)))\n",
+        "(defmacro build [x] `[~(str (name x))])\n",
+    );
+    fs::write(&path, source).unwrap();
+    let without_alias = source.replace(" (:require [fixture.dsl :as clojure.core])", "");
+    let calls = source
+        .match_indices("(str (name x))")
+        .map(|(start, _)| {
+            let position = Lines::new(source).position(start).unwrap();
+            (position.line, position.character)
+        })
+        .collect::<Vec<_>>();
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+    ];
+    for (index, &call) in calls.iter().enumerate() {
+        requests.push(code_actions(index + 2, &file, call, "refactor.rewrite"));
+        requests.push(execute_command(index + 4, &file, "thread-last-all", call));
+    }
+    requests.push(
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":without_alias}
+        }}),
+    );
+    for (index, &call) in calls.iter().enumerate() {
+        requests.push(code_actions(index + 6, &file, call, "refactor.rewrite"));
+        requests.push(execute_command(index + 8, &file, "thread-last-all", call));
+    }
+    requests.extend([
+        json!({"jsonrpc":"2.0","id":10,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let messages = transcript(&requests);
+    let reply = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    for (index, (line, character)) in calls.into_iter().enumerate() {
+        assert!(
+            reply(index + 2)["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|action| action["command"]["command"] != "thread-last-all")
+        );
+        assert_eq!(reply(index + 4)["error"]["code"], -32600);
+        assert_eq!(
+            thread_action(reply(index + 6), "Thread last all")["command"]["arguments"],
+            json!([file, line, character])
+        );
+        let replacement = format!(
+            "(clojure.core/->> x\n{:indent$}name\n{:indent$}str)",
+            "",
+            "",
+            indent = character + 18
+        );
+        assert_eq!(
+            reply(index + 8)["result"]["changes"][&file],
+            edit(
+                (line, character),
+                (line, character + "(str (name x))".len()),
+                &replacement
+            )
+        );
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn threading_qualifies_unquotes_without_assuming_the_core_refer() {
+    use parenox_lsp::text::Lines;
+
+    for (name, project_core) in [("opaque refer", false), ("project core", true)] {
+        let fixture = Fixture::new(name);
+        let path = fixture.0.join("src/demo.cljc");
+        let file = uri(&path);
+        let provider = fixture.0.join("src/fixture/dsl.clj");
+        fs::create_dir(provider.parent().unwrap()).unwrap();
+        fs::write(
+            &provider,
+            "(ns fixture.dsl (:refer-clojure :exclude [->>])) (defmacro ->> [& _] :wrong)",
+        )
+        .unwrap();
+        if project_core {
+            let core = fixture.0.join("src/clojure/core.clj");
+            fs::create_dir(core.parent().unwrap()).unwrap();
+            fs::write(core, "(ns clojure.core) (defmacro ->> [& _] :wrong)").unwrap();
+        }
+        let source = "(ns demo (:require [fixture.dsl :refer :all]))\n(defmacro build [x] `[~(str (name x))])\n";
+        fs::write(&path, source).unwrap();
+        let position = Lines::new(source)
+            .position(source.find("(str").unwrap())
+            .unwrap();
+        let position = (position.line, position.character);
+        let messages = transcript(&[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+            execute_command(2, &file, "thread-last-all", position),
+            json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+            json!({"jsonrpc":"2.0","method":"exit"}),
+        ]);
+        let reply = messages.iter().find(|msg| msg["id"] == 2).unwrap();
+        if project_core {
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        } else {
+            assert!(
+                reply["result"]["changes"][&file][0]["newText"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("(clojure.core/->> x\n"),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn threading_refactors_an_unquoted_call_in_the_rewrite_clj_pilot() {
+    use parenox_lsp::text::{Lines, Range};
+
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("custom_zipper/switchable.cljc");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("threading unquote in rewrite-clj");
+    let buffer = fixture.0.join("src/switchable.cljc");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        "         (~(symbol",
+        "         (#_\"🧪\" ~(symbol",
+        1,
+    );
+    let command = "thread-last-all";
+    let call = (19, 18);
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+        code_actions(2, &file, call, "refactor.rewrite"),
+        code_actions(3, &file, (19, 14), "refactor.rewrite"), // Split UTF-16 surrogate.
+        execute_command(4, &file, command, (19, 9)),          // The literal template call.
+        execute_command(5, &file, command, call),
+        json!({"jsonrpc":"2.0","id":6,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let reply = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    assert_eq!(
+        thread_action(reply(2), "Thread last all")["command"]["arguments"],
+        json!([file, 19, 18]),
+    );
+    assert_eq!(reply(3)["result"], json!([]));
+    assert_eq!(reply(4)["error"]["code"], -32600);
+    let indent = " ".repeat(36);
+    let replacement =
+        format!("(clojure.core/->> sym\r\n{indent}name\r\n{indent}(symbol \"clojure.zip\"))");
+    let edits = &reply(5)["result"]["changes"][&file];
+    assert_eq!(edits, &edit(call, (19, 51), &replacement));
+    let range: Range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    let mut changed = source.clone();
+    changed.replace_range(
+        Lines::new(&source).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(
+        changed,
+        source.replacen("(symbol \"clojure.zip\" (name sym))", &replacement, 1)
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
 struct RefactorProbe<'a> {
     title: &'a str,
     standalone_command: Option<&'a str>,

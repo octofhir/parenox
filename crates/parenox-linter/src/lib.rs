@@ -1,6 +1,8 @@
 //! Built-in Clojure source rules. No namespace resolution or macro expansion.
 
+mod call_rules;
 mod config;
+mod docstrings;
 mod jvm_forms;
 mod namespace_aliases;
 mod namespace_declaration;
@@ -9,6 +11,7 @@ mod written_forms;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
+pub use call_rules::JvmFunctionEvidence;
 pub use config::Config;
 use config::{CljcBranches, RuleLevels};
 
@@ -48,6 +51,9 @@ pub enum Code {
     UnusedAlias,
     UnusedImport,
     DuplicateRefer,
+    DocstringLeadingTrailingWhitespace,
+    SingleKeyIn,
+    ReduceWithoutInit,
     ReaderError,
     ReaderUnsupported,
 }
@@ -65,6 +71,9 @@ impl Code {
         Self::UnusedAlias,
         Self::UnusedImport,
         Self::DuplicateRefer,
+        Self::DocstringLeadingTrailingWhitespace,
+        Self::SingleKeyIn,
+        Self::ReduceWithoutInit,
         Self::ReaderError,
         Self::ReaderUnsupported,
     ];
@@ -81,6 +90,9 @@ impl Code {
             Self::UnusedAlias => "unused-alias",
             Self::UnusedImport => "unused-import",
             Self::DuplicateRefer => "duplicate-refer",
+            Self::DocstringLeadingTrailingWhitespace => "docstring-leading-trailing-whitespace",
+            Self::SingleKeyIn => "single-key-in",
+            Self::ReduceWithoutInit => "reduce-without-init",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
         }
@@ -104,6 +116,26 @@ pub fn lint(source: &str, language: Language) -> Vec<Finding> {
 
 /// Apply configured rule levels. Reader failures always remain errors.
 pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Vec<Finding> {
+    lint_configured(source, language, config, None)
+}
+
+/// Require declaration evidence for ordinary external call models. Manual
+/// function models are not used as a fallback if evidence is missing.
+pub fn lint_with_function_evidence(
+    source: &str,
+    language: Language,
+    config: &Config,
+    evidence: &JvmFunctionEvidence,
+) -> Vec<Finding> {
+    lint_configured(source, language, config, Some(evidence))
+}
+
+fn lint_configured(
+    source: &str,
+    language: Language,
+    config: &Config,
+    evidence: Option<&JvmFunctionEvidence>,
+) -> Vec<Finding> {
     let (clj, cljs) = match language {
         Language::Clojure => (Some(Conditionals::Reject), None),
         Language::ClojureScript => (None, Some(Conditionals::Reject)),
@@ -150,9 +182,35 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
         {
             namespace_imports::check(forms, level, &mut lint.findings);
         }
+        let unavailable = JvmFunctionEvidence::default();
+        let evidence = evidence.map(|evidence| {
+            if error.is_none() {
+                evidence
+            } else {
+                &unavailable
+            }
+        });
+        call_rules::check(
+            forms,
+            error.is_none(),
+            rules,
+            config,
+            evidence,
+            &mut lint.findings,
+        );
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);
+    }
+    if let Some(level) = rules.level(Code::DocstringLeadingTrailingWhitespace) {
+        let before = lint.findings.len();
+        for (forms, _) in branches.into_iter().flatten() {
+            docstrings::check(forms, level, &mut lint.findings);
+        }
+        if lint.findings.len() != before {
+            lint.findings
+                .sort_by_key(|finding| finding.span.start.offset);
+        }
     }
     let alias = rules.level(Code::UnusedAlias);
     let base_alias = if namespace.is_some() {
@@ -333,13 +391,8 @@ impl Linter<'_> {
                 }
             }
             "case" => {
-                if let Some((test, branches)) = args.split_first() {
-                    self.visit(test);
-                    let (pairs, default) = branches.as_chunks::<2>();
-                    for [_, branch] in pairs {
-                        self.visit(branch);
-                    }
-                    self.visit_all(default);
+                for expression in case_expressions(args) {
+                    self.visit(expression);
                 }
             }
             // These core macros consume all of their arguments as expressions.
@@ -362,31 +415,7 @@ impl Linter<'_> {
     }
 
     fn visit_fn(&mut self, args: &[Form]) {
-        let args = strip_first(args, |form| form.symbol().is_some());
-        if args.first().is_some_and(|form| form.vector().is_some()) {
-            self.visit_fn_arity(args);
-        } else {
-            for arity in args {
-                if let Kind::List(clause) = &arity.without_metadata().kind {
-                    self.visit_fn_arity(clause);
-                }
-            }
-        }
-    }
-
-    fn visit_fn_arity(&mut self, args: &[Form]) {
-        if let Some((parameters, body)) = args.split_first()
-            && parameters.vector().is_some()
-        {
-            // Skip the pre/post condition map in a function signature. A
-            // single map expression, however, is the actual return value.
-            let body = if body.len() > 1 {
-                strip_first(body, |form| form.map().is_some())
-            } else {
-                body
-            };
-            self.visit_all(body);
-        }
+        function_bodies(args, |body| self.visit_all(body));
     }
 
     fn same_literal(&self, left: &Form, right: &Form) -> bool {
@@ -412,4 +441,41 @@ fn strip_first(forms: &[Form], test: impl FnOnce(&Form) -> bool) -> &[Form] {
         Some((head, tail)) if test(head) => tail,
         _ => forms,
     }
+}
+
+fn function_bodies(args: &[Form], mut visit: impl FnMut(&[Form])) {
+    let args = strip_first(args, |form| form.symbol().is_some());
+    let mut visit_arity = |forms: &[Form]| {
+        if let Some((parameters, body)) = forms.split_first()
+            && parameters.vector().is_some()
+        {
+            // Skip the pre/post condition map in a function signature. A
+            // single map expression, however, is the actual return value.
+            let body = if body.len() > 1 {
+                strip_first(body, |form| form.map().is_some())
+            } else {
+                body
+            };
+            visit(body);
+        }
+    };
+    if args.first().is_some_and(|form| form.vector().is_some()) {
+        visit_arity(args);
+    } else {
+        for arity in args {
+            if let Kind::List(clause) = &arity.without_metadata().kind {
+                visit_arity(clause);
+            }
+        }
+    }
+}
+
+fn case_expressions(args: &[Form]) -> impl Iterator<Item = &Form> {
+    args.split_first().into_iter().flat_map(|(test, branches)| {
+        let (pairs, default) = branches.as_chunks::<2>();
+        // Dispatch labels, including lists of labels, are literal data.
+        std::iter::once(test)
+            .chain(pairs.iter().map(|[_, result]| result))
+            .chain(default)
+    })
 }

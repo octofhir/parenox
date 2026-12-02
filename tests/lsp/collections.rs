@@ -187,6 +187,362 @@ fn collection_refactorings_refuse_invalid_targets_and_filter_code_actions() {
     );
 }
 
+#[test]
+fn changing_collection_to_set_keeps_neighboring_reader_tokens() {
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[\"🦊\" :x[1 2]]\r\n",
+        "[symbol[1 2]]\r\n",
+        "[\\a[1 2]]\r\n",
+        "[true[1 2]]\r\n",
+        "[nil[1 2]]\r\n",
+        "[##Inf[1 2]]\r\n",
+        "[1[1 2]]\r\n",
+        "[\"🦊\"[1 2]]\r\n",
+        "[:x [1 2]]\r\n",
+        "['[1 2]]\r\n",
+    );
+    let cases = [
+        ("\"🦊\" :x", "[1 2]", " #{1 2}"),
+        ("symbol", "[1 2]", " #{1 2}"),
+        ("\\a", "[1 2]", " #{1 2}"),
+        ("true", "[1 2]", " #{1 2}"),
+        ("nil", "[1 2]", " #{1 2}"),
+        ("##Inf", "[1 2]", " #{1 2}"),
+        ("[1", "[1 2]", "#{1 2}"),
+        ("\"🦊\"", "[1 2]", "#{1 2}"),
+        (":x ", "[1 2]", "#{1 2}"),
+        ("'", "[1 2]", "#{1 2}"),
+    ];
+    verify_set_rewrites("src/demo.cljc", source, &cases);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn changing_collection_to_set_handles_copied_clojure_lsp_source() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/test/clojure_lsp/feature/diagnostics_test.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    // Compact the first :tags entry as can happen in an unsaved edit.
+    let source = original
+        .replace('\n', "\r\n")
+        .replacen(":tags [1]", ":tags[1]", 1);
+    verify_set_rewrites(
+        "src/diagnostics_test.clj",
+        &source,
+        &[(":tags", "[1]", " #{1}")],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+fn verify_set_rewrites(path: &str, source: &str, cases: &[(&str, &str, &str)]) {
+    let cases: Vec<RewriteCase<'_>> = cases
+        .iter()
+        .map(|&(prefix, original, text)| (prefix, original, None, "set", Some(text)))
+        .collect();
+    verify_collection_rewrites(path, source, &cases);
+}
+
+#[test]
+fn change_collection_respects_reader_conditional_context() {
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[\"🧪\" #?@(:clj [1 2] :cljs ^:keep [3 4])]\r\n",
+        "[#?(:clj [5 6])]\r\n",
+        "[#?@(:clj #?(:clj [11 12]))]\r\n",
+        "[#?@(:clj `~[13 14])]\r\n",
+        "[\"🧪\" #?@(:clj `(clojure.core/unquote #_:ignored [17 18]))]\r\n",
+        "[#?@(:clj (clojure.core/unquote [19 20]))]\r\n",
+        "[#?@(:clj ~[15 16])]\r\n",
+        "[#?@(:clj [[7 8]]) #example/tag[9 0] #_[]]\r\n",
+    );
+    verify_collection_rewrites(
+        "src/conditional.cljc",
+        source,
+        &[
+            (
+                "#?@",
+                "(:clj [1 2] :cljs ^:keep [3 4])",
+                Some(&[]),
+                "vector",
+                None,
+            ),
+            ("#?", "(:clj [5 6])", Some(&[]), "vector", None),
+            ("#?@(:clj ", "[1 2]", Some(&["list"]), "set", None),
+            ("#?@(:clj ", "[1 2]", Some(&["list"]), "map", None),
+            ("^:keep ", "[3 4]", Some(&["list"]), "set", None),
+            ("#?(:clj ", "[11 12]", Some(&["list"]), "set", None),
+            ("`~", "[13 14]", Some(&["list"]), "set", None),
+            ("#_:ignored ", "[17 18]", Some(&["list"]), "map", None),
+            ("#_:ignored ", "[17 18]", Some(&["list"]), "set", None),
+            (
+                "#_:ignored ",
+                "[17 18]",
+                Some(&["list"]),
+                "list",
+                Some("(17 18)"),
+            ),
+            (
+                "(clojure.core/unquote ",
+                "[19 20]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{19 20}"),
+            ),
+            (
+                "~",
+                "[15 16]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{15 16}"),
+            ),
+            ("#?@(:clj ", "[1 2]", Some(&["list"]), "list", Some("(1 2)")),
+            (
+                "#?(:clj ",
+                "[5 6]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{5 6}"),
+            ),
+            (
+                "#?@(:clj [",
+                "[7 8]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{7 8}"),
+            ),
+            (
+                "#example/tag",
+                "[9 0]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some(" #{9 0}"),
+            ),
+            (
+                "#_",
+                "[]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{}"),
+            ),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn change_collection_preserves_splicing_require_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    let source = original.replace('\n', "\r\n");
+    verify_collection_rewrites(
+        "src/rewrite_clj_reader.cljc",
+        &source,
+        &[
+            (
+                "#?@(:clj ",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "set",
+                None,
+            ),
+            (
+                "#?@",
+                "(:clj [[clojure.java.io :as io]])",
+                Some(&[]),
+                "vector",
+                None,
+            ),
+            (
+                "#?@(:clj ",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "list",
+                Some("([clojure.java.io :as io])"),
+            ),
+        ],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+fn change_collection_keeps_values_queued_by_nested_splicing_readers() {
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[\"🧪\" #?@(:clj #?@(:clj [[1 2]])) :next]\r\n",
+        "[#?@(:cljs #?@(:cljs [[3 4]]))]\r\n",
+        "[#?@(:clj [#?@(:clj [[5 6]])])]\r\n",
+    );
+    verify_collection_rewrites(
+        "src/nested_splicing.cljc",
+        source,
+        &[
+            ("#?@(:clj [", "[1 2]", Some(&["list"]), "set", None),
+            ("#?@(:clj [", "[1 2]", Some(&["list"]), "map", None),
+            (
+                "#?@(:clj [",
+                "[1 2]",
+                Some(&["list"]),
+                "list",
+                Some("(1 2)"),
+            ),
+            ("#?@(:cljs [", "[3 4]", Some(&["list"]), "set", None),
+            (
+                "#?@(:clj [",
+                "[5 6]",
+                Some(&["set", "list", "map"]),
+                "set",
+                Some("#{5 6}"),
+            ),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn change_collection_preserves_nested_splicing_require_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    // Insert another splice whose one queued value is exactly the old value.
+    let source = original.replace('\n', "\r\n").replacen(
+        "#?@(:clj [[clojure.java.io :as io]])",
+        "#?@(:clj #?@(:clj [[[clojure.java.io :as io]]]))",
+        1,
+    );
+    verify_collection_rewrites(
+        "src/nested_rewrite_clj_reader.cljc",
+        &source,
+        &[
+            (
+                "#?@(:clj [",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "set",
+                None,
+            ),
+            (
+                "#?@(:clj [",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "list",
+                Some("([clojure.java.io :as io])"),
+            ),
+        ],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn change_collection_preserves_explicit_unquote_splice_in_rewrite_clj() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    // The explicit syntax-quote/unquote leaves the selected reader value unchanged.
+    let source = original.replace('\n', "\r\n").replacen(
+        "#?@(:clj [[clojure.java.io :as io]])",
+        "#?@(:clj `(clojure.core/unquote [[clojure.java.io :as io]]))",
+        1,
+    );
+    verify_collection_rewrites(
+        "src/unquote_splicing_reader.cljc",
+        &source,
+        &[
+            (
+                "`(clojure.core/unquote ",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "set",
+                None,
+            ),
+            (
+                "`(clojure.core/unquote ",
+                "[[clojure.java.io :as io]]",
+                Some(&["list"]),
+                "list",
+                Some("([clojure.java.io :as io])"),
+            ),
+        ],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+// (preceding text, selected collection, menu targets, requested target, edit)
+type RewriteCase<'a> = (
+    &'a str,
+    &'a str,
+    Option<&'a [&'a str]>,
+    &'a str,
+    Option<&'a str>,
+);
+
+fn verify_collection_rewrites(path: &str, source: &str, cases: &[RewriteCase<'_>]) {
+    use parenox_lsp::text::{Lines, Range};
+
+    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+    let fixture = Fixture::new(name);
+    let path = fixture.0.join(path);
+    let file = uri(&path);
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+    ];
+    let mut expected = Vec::new();
+    for (index, (prefix, original, targets, command_name, replacement)) in cases.iter().enumerate()
+    {
+        let snippet = format!("{prefix}{original}");
+        let offset = source.find(&snippet).unwrap() + prefix.len();
+        let before = &source[..offset];
+        let line = before.bytes().filter(|&b| b == b'\n').count();
+        let start = before.rsplit('\n').next().unwrap().encode_utf16().count();
+        let end = start + original.encode_utf16().count();
+        let id = index * 2 + 2;
+        if targets.is_some() {
+            requests.push(actions(id, &file, (line, start), Some("refactor")));
+        }
+        requests.push(command(id + 1, &file, (line, start), Some(command_name)));
+        expected.push((
+            id,
+            targets.map(|targets| expected_actions(&file, (line, start), targets)),
+            replacement.map(|text| {
+                (
+                    json!([{"range":{"start":{"line":line,"character":start},"end":{"line":line,"character":end}},"newText":text}]),
+                    source.replacen(&snippet, &format!("{prefix}{text}"), 1),
+                )
+            }),
+        ));
+    }
+    requests.extend([
+        json!({"jsonrpc":"2.0","id":cases.len() * 2 + 2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let messages = transcript(&requests);
+    let response = |id| messages.iter().find(|msg| msg["id"] == id).unwrap();
+    for (id, menu, edit) in expected {
+        if let Some(menu) = menu {
+            assert_eq!(collection_actions(response(id)), menu, "{}", response(id));
+        }
+        let reply = response(id + 1);
+        if let Some((expected_edit, expected_source)) = edit {
+            let edits = &reply["result"]["changes"][&file];
+            assert_eq!(edits, &expected_edit, "{reply}");
+            let mut changed = source.to_owned();
+            let range: Range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+            changed.replace_range(
+                Lines::new(source).byte_range(range).unwrap(),
+                edits[0]["newText"].as_str().unwrap(),
+            );
+            assert_eq!(changed, expected_source);
+        } else {
+            assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        }
+    }
+    assert!(!path.exists());
+}
+
 fn verified_transcript(mut child: Child, root: &Path, reference: bool) -> Vec<Value> {
     let root = root.canonicalize().unwrap();
     let path = root.join("src/demo.cljc");

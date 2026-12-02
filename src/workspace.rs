@@ -4,13 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use parenox::Source;
-use serde::Deserialize;
 
 use crate::config::ProjectConfig;
 use crate::stdin_buffer;
 
-#[derive(Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(PartialEq, Eq)]
 pub(super) struct FileSnapshot {
     pub path: String,
     pub source: String,

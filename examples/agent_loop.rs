@@ -1,13 +1,13 @@
-//! End-to-end agent scenarios over the CLI's JSON Lines protocol.
+//! Clinic edit scenario and checker benchmarks over an in-process session.
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
+use parenox::{ProjectReport, Session, Source, Stats};
 use serde_json::{Value, json};
 
 #[path = "support/java_arrays.rs"]
@@ -15,58 +15,31 @@ mod java_arrays;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-struct Agent {
-    child: Child,
-    input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>,
-    sequence: u64,
+struct Snapshot {
+    path: String,
+    source: String,
 }
 
-impl Agent {
-    fn start(binary: &Path, root: &Path) -> Result<Self> {
-        let mut child = Command::new(binary)
-            .arg("serve")
-            .current_dir(root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        Ok(Self {
-            input: BufWriter::new(child.stdin.take().unwrap()),
-            output: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            sequence: 0,
-        })
-    }
-
-    fn send(&mut self, payload: &mut Value) -> Result<(Value, f64)> {
-        self.sequence += 1;
-        payload["id"] = json!(self.sequence);
-        let started = Instant::now();
-        serde_json::to_writer(&mut self.input, payload)?;
-        writeln!(self.input)?;
-        self.input.flush()?;
-        let mut line = String::new();
-        if self.output.read_line(&mut line)? == 0 {
-            return Err("Checker exited without a response".into());
+impl Snapshot {
+    fn new(path: impl Into<String>, source: String) -> Self {
+        Self {
+            path: path.into(),
+            source,
         }
-        let mut response: Value = serde_json::from_str(&line)?;
-        let elapsed = started.elapsed().as_secs_f64() * 1_000_000.0;
-        assert_eq!(response["id"], self.sequence, "{response}");
-        assert!(response["result"].is_object(), "{response}");
-        Ok((response["result"].take(), elapsed))
     }
 
-    fn file(&mut self, path: &str, source: &str) -> Result<(Value, f64)> {
-        self.send(&mut json!({"path": path, "source": source}))
+    fn as_source(&self) -> Source<'_> {
+        Source {
+            path: &self.path,
+            source: &self.source,
+        }
     }
 }
 
-impl Drop for Agent {
-    fn drop(&mut self) {
-        // Reap the child on success, I/O failure and assertion panic alike.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+fn check_project(session: &mut Session, files: &[Snapshot], externs: &[Snapshot]) -> ProjectReport {
+    let files: Vec<_> = files.iter().map(Snapshot::as_source).collect();
+    let externs: Vec<_> = externs.iter().map(Snapshot::as_source).collect();
+    session.check_project_with_externs(&files, &externs)
 }
 
 fn summarize(mut samples: Vec<f64>) -> Value {
@@ -80,49 +53,6 @@ fn summarize(mut samples: Vec<f64>) -> Value {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ProjectTransport {
-    Snapshot,
-    Delta,
-}
-
-impl ProjectTransport {
-    fn open(self, agent: &mut Agent, snapshot: &mut Value) -> Result<(Value, f64)> {
-        if self == Self::Snapshot {
-            return agent.send(snapshot);
-        }
-        snapshot["op"] = json!("open");
-        let result = agent.send(snapshot);
-        snapshot.as_object_mut().unwrap().remove("op");
-        result
-    }
-
-    fn check(
-        self,
-        agent: &mut Agent,
-        snapshot: &mut Value,
-        changed: &[usize],
-    ) -> Result<(Value, f64)> {
-        match self {
-            Self::Snapshot => agent.send(snapshot),
-            Self::Delta => {
-                let changes: Vec<_> = changed
-                    .iter()
-                    .map(|&index| &snapshot["files"][index])
-                    .collect();
-                agent.send(&mut json!({"op": "update", "changes": changes}))
-            }
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Snapshot => "snapshot",
-            Self::Delta => "delta",
-        }
-    }
-}
-
 struct ClinicOptions<'a> {
     project: &'a str,
     iterations: usize,
@@ -130,10 +60,9 @@ struct ClinicOptions<'a> {
     extra_extern_files: usize,
     shifted_functions: usize,
     extra_consumers: usize,
-    transport: ProjectTransport,
 }
 
-fn clinic(agent: &mut Agent, root: &Path, options: ClinicOptions<'_>) -> Result<Value> {
+fn clinic(root: &Path, options: ClinicOptions<'_>) -> Result<Value> {
     let ClinicOptions {
         project,
         iterations,
@@ -141,10 +70,9 @@ fn clinic(agent: &mut Agent, root: &Path, options: ClinicOptions<'_>) -> Result<
         extra_extern_files,
         shifted_functions,
         extra_consumers,
-        transport,
     } = options;
     let total_functions = 3 + shifted_functions + extra_consumers;
-    let files: Vec<_> = ["http.clj", "model.clj", "service.clj", "store.clj"]
+    let mut files: Vec<_> = ["http.clj", "model.clj", "service.clj", "store.clj"]
         .into_iter()
         .map(|name| {
             let path = Path::new(project).join(name);
@@ -164,88 +92,79 @@ fn clinic(agent: &mut Agent, root: &Path, options: ClinicOptions<'_>) -> Result<
                         "\n(defn bench-view-{index} {{:t/sig '[::model/patient :-> string?]}} [p]\n  (service/display-name p))")?;
                 }
             }
-            Ok(json!({"path": path, "source": source}))
+            Ok(Snapshot::new(path.to_string_lossy(), source))
         })
         .collect::<Result<_>>()?;
     let extern_path = Path::new(project).join("externs.edn");
-    let externs = fs::read_to_string(root.join(&extern_path))?;
-    let externs = if extra_extern_files == 0 {
-        let mut merged = externs;
+    let mut original_externs = fs::read_to_string(root.join(&extern_path))?;
+    let mut extras = Vec::new();
+    if extra_extern_files == 0 {
         if extra_externs > 0 {
-            let original = merged
+            let original = original_externs
                 .trim_end()
                 .strip_suffix('}')
                 .ok_or("Expected an extern EDN map")?;
-            merged.truncate(original.len());
-            generate_externs(std::slice::from_mut(&mut merged), extra_externs)?;
+            original_externs.truncate(original.len());
+            generate_externs(std::slice::from_mut(&mut original_externs), extra_externs)?;
         }
-        json!({"path": extern_path, "source": merged})
     } else {
-        let mut parts = vec!["{\n".to_owned(); extra_extern_files];
-        generate_externs(&mut parts, extra_externs)?;
-        let mut snapshots = vec![json!({"path": extern_path, "source": externs})];
-        snapshots.extend(parts.into_iter().enumerate().map(|(index, source)| {
-            json!({"path": format!("{project}/bench-externs-{index}.edn"), "source": source})
-        }));
-        json!(snapshots)
-    };
-    let mut payload = json!({"files": files, "externs": externs});
-    let (initial, first_us) = transport.open(agent, &mut payload)?;
-    let errors: Vec<_> = initial["files"]
-        .as_array()
-        .unwrap()
+        extras.resize(extra_extern_files, "{\n".to_owned());
+        generate_externs(&mut extras, extra_externs)?;
+    }
+    let mut externs = vec![Snapshot::new(
+        extern_path.to_string_lossy(),
+        original_externs,
+    )];
+    externs.extend(extras.into_iter().enumerate().map(|(index, source)| {
+        Snapshot::new(format!("{project}/bench-externs-{index}.edn"), source)
+    }));
+
+    let mut session = Session::default();
+    let initial = check_project(&mut session, &files, &externs);
+    let errors: Vec<_> = initial
+        .files
         .iter()
         .flat_map(|file| {
-            file["diagnostics"].as_array().unwrap().iter().map(|d| {
+            file.diagnostics.iter().map(move |d| {
                 json!({
-                    "file": file["path"], "line": d["span"]["start"]["line"],
-                    "code": d["code"], "message": d["message"],
+                    "file": file.path, "line": d.span.start.line,
+                    "code": d.code, "message": d.message,
                 })
             })
         })
         .collect();
-    assert_eq!(errors.len(), 3, "{initial}");
-    assert_eq!(initial["complete"], true, "{initial}");
-    let mut fixes = Vec::new();
-    for (index, file) in payload["files"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .enumerate()
-    {
-        let source = file["source"].as_str().unwrap();
-        let fixed = source
+    assert_eq!(errors.len(), 3, "{initial:?}");
+    assert!(initial.complete, "{initial:?}");
+    for file in &mut files {
+        file.source = file
+            .source
             .replace(
                 "(str/upper-case (:name patient))",
                 "(str/upper-case (or (:name patient) \"Unknown\"))",
             )
             .replace("(store/find-patient 42)", "(store/find-patient id)")
             .replace("(str/starts-with? 42", "(str/starts-with? id");
-        if fixed != source {
-            file["source"] = json!(fixed);
-            fixes.push(index);
-        }
     }
-    let (fixed, fix_us) = transport.check(agent, &mut payload, &fixes)?;
-    assert_eq!(fixed["ok"], true, "{fixed}");
-    let checks = fixed["stats"]["checked_functions"].as_u64().unwrap() as usize;
-    assert!((2..total_functions).contains(&checks), "{fixed}");
-    let service = payload["files"]
-        .as_array()
-        .unwrap()
+    let fixed = check_project(&mut session, &files, &externs);
+    assert!(fixed.ok, "{fixed:?}");
+    assert!(
+        (2..total_functions).contains(&fixed.stats.checked_functions),
+        "{fixed:?}"
+    );
+    let service = files
         .iter()
-        .position(|f| f["path"].as_str().unwrap().ends_with("service.clj"))
+        .position(|file| file.path.ends_with("service.clj"))
         .unwrap();
     let mut warm_times = Vec::with_capacity(iterations);
     let mut edit_times = Vec::with_capacity(iterations);
-    let mut edited = Value::Null;
+    let mut edited = Stats::default();
     for index in 0..iterations {
-        let (warm, elapsed) = transport.check(agent, &mut payload, &[])?;
-        assert_eq!(warm["ok"], true, "{warm}");
-        assert_eq!(warm["stats"]["checked_functions"], 0, "{warm}");
-        assert_eq!(warm["stats"]["reused_functions"], total_functions, "{warm}");
-        assert_eq!(warm["stats"]["parsed_files"], 0, "{warm}");
-        warm_times.push(elapsed);
+        let warm = check_project(&mut session, &files, &externs);
+        assert!(warm.ok, "{warm:?}");
+        assert_eq!(warm.stats.checked_functions, 0, "{warm:?}");
+        assert_eq!(warm.stats.reused_functions, total_functions, "{warm:?}");
+        assert_eq!(warm.stats.parsed_files, 0, "{warm:?}");
+        warm_times.push(warm.stats.elapsed_us as f64);
         let (before, after) = if extra_consumers == 0 {
             ("Unknown", "Anonymous")
         } else {
@@ -256,89 +175,75 @@ fn clinic(agent: &mut Agent, root: &Path, options: ClinicOptions<'_>) -> Result<
         } else {
             (after, before)
         };
-        let source = &mut payload["files"][service]["source"];
-        *source = json!(source.as_str().unwrap().replace(old, new));
-        let (report, elapsed) = transport.check(agent, &mut payload, &[service])?;
-        assert_eq!(report["ok"], true, "{report}");
-        let checks = report["stats"]["checked_functions"].as_u64().unwrap() as usize;
+        files[service].source = files[service].source.replace(old, new);
+        let report = check_project(&mut session, &files, &externs);
+        assert!(report.ok, "{report:?}");
+        let checks = report.stats.checked_functions;
         let expected_checks = if extra_consumers == 0 {
             1..=1 + shifted_functions
         } else {
             0..=2 + shifted_functions + extra_consumers
         };
-        assert!(expected_checks.contains(&checks), "{report}");
-        assert_eq!(report["stats"]["parsed_files"], 1, "{report}");
+        assert!(expected_checks.contains(&checks), "{report:?}");
+        assert_eq!(report.stats.parsed_files, 1, "{report:?}");
         assert_eq!(
-            report["stats"]["reused_functions"],
+            report.stats.reused_functions,
             total_functions - checks,
-            "{report}"
+            "{report:?}"
         );
-        edit_times.push(elapsed);
-        edited = report;
+        edit_times.push(report.stats.elapsed_us as f64);
+        edited = report.stats;
     }
-    let source = &mut payload["files"][service]["source"];
-    *source = json!(source.as_str().unwrap().replacen(
+    files[service].source = files[service].source.replacen(
         "'[::model/patient :-> string?]",
         "'[::model/patient :-> number?]",
         1,
-    ));
-    let (changed, change_us) = transport.check(agent, &mut payload, &[service])?;
-    assert_eq!(changed["ok"], false, "{changed}");
-    let checks = changed["stats"]["checked_functions"].as_u64().unwrap() as usize;
+    );
+    let changed = check_project(&mut session, &files, &externs);
+    assert!(!changed.ok, "{changed:?}");
     assert!(
-        (2 + extra_consumers..total_functions).contains(&checks),
-        "{changed}"
+        (2 + extra_consumers..total_functions).contains(&changed.stats.checked_functions),
+        "{changed:?}"
     );
     assert!(
-        changed["files"]
-            .as_array()
-            .unwrap()
+        changed
+            .files
             .iter()
-            .any(|f| f["ok"] == false && f["path"].as_str().unwrap().ends_with("http.clj")),
-        "{changed}"
+            .any(|f| !f.ok && f.path.ends_with("http.clj")),
+        "{changed:?}"
     );
     let mut report = json!({
-        "scenario": "clinic: 4 namespaces + 1 declared library contract",
-        "transport": transport.name(),
+        "scenario": "clinic: 4 namespaces + declared library contracts",
         "extra_externs": extra_externs,
         "extra_extern_files": extra_extern_files,
         "shifted_functions": shifted_functions,
         "extra_consumers": extra_consumers,
         "iterations": iterations, "initial_errors": errors,
-        "first_round_trip_us": first_us, "fix_round_trip_us": fix_us,
-        "after_fix": fixed["stats"],
-        "warm_round_trip": summarize(warm_times),
-        "signature_change": {"round_trip_us": change_us, "stats": changed["stats"]},
-        "scope": "Release CLI process; Rust JSON encoding, pipes and response decoding. Local fixture, not a production-scale benchmark.",
+        "first_check_us": initial.stats.elapsed_us, "fix_check_us": fixed.stats.elapsed_us,
+        "after_fix": fixed.stats,
+        "warm_check": summarize(warm_times),
+        "signature_change": {"check_us": changed.stats.elapsed_us, "stats": changed.stats},
+        "scope": "Release Session check time in memory. No process startup, source file I/O or JSON transport.",
     });
     let edit = if extra_consumers == 0 {
         "body_edit"
     } else {
         "unused_export_edit"
     };
-    report[format!("{edit}_round_trip")] = summarize(edit_times);
-    report[edit] = edited["stats"].take();
+    report[format!("{edit}_check")] = summarize(edit_times);
+    report[edit] = json!(edited);
     if extra_extern_files > 0 {
-        let source = &mut payload["externs"][1]["source"];
-        *source = json!(
-            source
-                .as_str()
-                .unwrap()
-                .replacen(":-> string?", ":-> number?", 1)
-        );
-        let (updated, elapsed) = match transport {
-            ProjectTransport::Snapshot => agent.send(&mut payload)?,
-            ProjectTransport::Delta => {
-                agent.send(&mut json!({"op": "update", "externs": payload["externs"]}))?
-            }
-        };
-        assert_eq!(updated["stats"]["parsed_files"], 1, "{updated}");
-        assert_eq!(updated["stats"]["checked_functions"], 0, "{updated}");
+        externs[1].source = externs[1].source.replacen(":-> string?", ":-> number?", 1);
+        let updated = check_project(&mut session, &files, &externs);
+        assert_eq!(updated.stats.parsed_files, 1, "{updated:?}");
+        assert_eq!(updated.stats.checked_functions, 0, "{updated:?}");
         assert_eq!(
-            updated["stats"]["reused_functions"], total_functions,
-            "{updated}"
+            updated.stats.reused_functions, total_functions,
+            "{updated:?}"
         );
-        report["unused_extern_edit"] = json!({"round_trip_us": elapsed, "stats": updated["stats"]});
+        report["unused_extern_edit"] = json!({
+            "check_us": updated.stats.elapsed_us, "stats": updated.stats
+        });
     }
     Ok(report)
 }
@@ -357,39 +262,35 @@ fn generate_externs(parts: &mut [String], count: usize) -> Result<()> {
     Ok(())
 }
 
-fn synthetic(
-    agent: &mut Agent,
-    root: &Path,
-    binary: &Path,
-    iterations: usize,
-    functions: usize,
-) -> Result<Value> {
+fn synthetic(root: &Path, binary: &Path, iterations: usize, functions: usize) -> Result<Value> {
+    let mut session = Session::default();
     let bad = "(ns demo (:require [clojure.spec.alpha :as s] [clojure.string :as str]))\n\
                (defn label {:t/sig '[(s/nilable string?) :-> string?]} [name] (str/upper-case name))";
-    let (report, _) = agent.file("edit.clj", bad)?;
-    assert_eq!(report["ok"], false, "{report}");
-    assert_eq!(report["complete"], true, "{report}");
-    assert_eq!(report["diagnostics"][0]["code"], "PNX2322", "{report}");
+    let report = session.check("edit.clj", bad);
+    assert!(!report.ok, "{report:?}");
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.diagnostics[0].code, "PNX2322", "{report:?}");
     let fixed = bad.replace(
         "(str/upper-case name)",
         "(str/upper-case (or name \"Unknown\"))",
     );
-    let (report, _) = agent.file("edit.clj", &fixed)?;
-    assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(report["stats"]["checked_functions"], 1, "{report}");
-    let (report, _) = agent.file("edit.clj", &fixed)?;
-    assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(report["stats"]["reused_functions"], 1, "{report}");
+    let report = session.check("edit.clj", &fixed);
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.stats.checked_functions, 1, "{report:?}");
+    let report = session.check("edit.clj", &fixed);
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.stats.reused_functions, 1, "{report:?}");
 
     let small = fs::read_to_string(root.join("examples/good.clj"))?;
-    let (report, small_first) = agent.file("small.clj", &small)?;
-    assert_eq!(report["ok"], true, "{report}");
+    let report = session.check("small.clj", &small);
+    assert!(report.ok, "{report:?}");
+    let small_first = report.stats.elapsed_us;
     let mut small_times = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        let (report, elapsed) = agent.file("small.clj", &small)?;
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["stats"]["reused_functions"], 4, "{report}");
-        small_times.push(elapsed);
+        let report = session.check("small.clj", &small);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.stats.reused_functions, 4, "{report:?}");
+        small_times.push(report.stats.elapsed_us as f64);
     }
     let mut large = String::from("(ns generated)\n");
     for index in 0..functions {
@@ -397,31 +298,28 @@ fn synthetic(
             "(defn f{index} {{:t/sig '[number? :-> number?]}} [x] (+ x 1))\n"
         ));
     }
-    let (report, large_first) = agent.file("large.clj", &large)?;
-    assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(report["stats"]["checked_functions"], functions, "{report}");
+    let report = session.check("large.clj", &large);
+    assert!(report.ok, "{report:?}");
+    let large_first = report.stats.elapsed_us;
+    assert_eq!(report.stats.checked_functions, functions, "{report:?}");
     let mut warm_times = Vec::with_capacity(iterations);
     let mut edit_times = Vec::with_capacity(iterations);
     for index in 0..iterations {
-        let (report, elapsed) = agent.file("large.clj", &large)?;
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["stats"]["reused_functions"], functions, "{report}");
-        warm_times.push(elapsed);
+        let report = session.check("large.clj", &large);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.stats.reused_functions, functions, "{report:?}");
+        warm_times.push(report.stats.elapsed_us as f64);
         // A same-width edit in the last body preserves all other source ranges.
         let position = large.rfind("(+ x ").unwrap() + "(+ x ".len();
         large.replace_range(
             position..position + 1,
             if index % 2 == 0 { "2" } else { "1" },
         );
-        let (report, elapsed) = agent.file("large.clj", &large)?;
-        assert_eq!(report["ok"], true, "{report}");
-        assert_eq!(report["stats"]["checked_functions"], 1, "{report}");
-        assert_eq!(
-            report["stats"]["reused_functions"],
-            functions - 1,
-            "{report}"
-        );
-        edit_times.push(elapsed);
+        let report = session.check("large.clj", &large);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.stats.checked_functions, 1, "{report:?}");
+        assert_eq!(report.stats.reused_functions, functions - 1, "{report:?}");
+        edit_times.push(report.stats.elapsed_us as f64);
     }
     let mut cold_times = Vec::new();
     for _ in 0..iterations.min(30) {
@@ -441,23 +339,17 @@ fn synthetic(
     }
     Ok(json!({
         "iterations": iterations, "agent_edit_fix_recheck": "passed",
-        "small_file": {"bytes": small.len(), "functions": 4, "first_round_trip_us": small_first,
-            "warm_round_trip": summarize(small_times)},
+        "small_file": {"bytes": small.len(), "functions": 4, "first_check_us": small_first,
+            "warm_check": summarize(small_times)},
         "generated_file": {"bytes": large.len(), "functions": functions,
-            "first_round_trip_us": large_first, "warm_round_trip": summarize(warm_times),
-            "single_body_edit_round_trip": summarize(edit_times)},
+            "first_check_us": large_first, "warm_check": summarize(warm_times),
+            "single_body_edit_check": summarize(edit_times)},
         "fresh_cli_process": {"iterations": iterations.min(30), "timings": summarize(cold_times)},
-        "scope": "Synthetic single-file fixtures. Rust JSON encoding, pipes, full source transfer and response decoding. Fresh CLI includes process startup and file I/O. No JVM or macro expansion.",
+        "scope": "Synthetic single-file Session checks in memory. Fresh CLI timings separately include startup and file I/O.",
     }))
 }
 
-fn wide_project(
-    root: &Path,
-    binary: &Path,
-    iterations: usize,
-    functions: usize,
-    consumers: usize,
-) -> Result<Value> {
+fn wide_project(iterations: usize, functions: usize, consumers: usize) -> Result<Value> {
     const CALLS_PER_CONSUMER: usize = 64;
 
     let mut provider = String::from("(ns bench.provider)\n");
@@ -467,7 +359,7 @@ fn wide_project(
             "(defn f{index} {{:t/sig '[number? :-> number?]}} [n] n)"
         )?;
     }
-    let mut files = vec![json!({"path": "provider.clj", "source": provider})];
+    let mut files = vec![Snapshot::new("provider.clj", provider)];
     for index in 0..consumers {
         let mut consumer = format!(
             "(ns bench.consumer-{index} (:require [bench.provider :as p]))\n(defn run []\n"
@@ -477,50 +369,48 @@ fn wide_project(
             writeln!(consumer, "  (p/f{target} 1)")?;
         }
         consumer.push_str("  (p/f0))\n");
-        files.push(json!({"path": format!("consumer_{index}.clj"), "source": consumer}));
+        files.push(Snapshot::new(format!("consumer_{index}.clj"), consumer));
     }
-    let mut snapshot = json!({"files": files});
-    let transport = ProjectTransport::Delta;
-    let check_findings = |report: &Value, expected: usize| {
-        let findings = report["files"]
-            .as_array()
-            .unwrap()
+    let check_findings = |report: &ProjectReport, expected: usize| {
+        let findings: Vec<_> = report
+            .files
             .iter()
-            .flat_map(|file| file["diagnostics"].as_array().unwrap())
-            .filter(|finding| finding["severity"] == "error")
-            .collect::<Vec<_>>();
+            .flat_map(|file| &file.diagnostics)
+            .filter(|finding| finding.severity == "error")
+            .collect();
         assert_eq!(findings.len(), expected, "{findings:?}");
-        assert!(findings.iter().all(|finding| finding["code"] == "PNX2554"));
-        assert_eq!(report["complete"], false);
+        assert!(findings.iter().all(|finding| finding.code == "PNX2554"));
+        assert!(!report.complete);
     };
     let mut cold_times = Vec::new();
     for _ in 0..iterations.min(30) {
-        let mut agent = Agent::start(binary, root)?;
-        let (report, elapsed) = transport.open(&mut agent, &mut snapshot)?;
+        let report = check_project(&mut Session::default(), &files, &[]);
         check_findings(&report, consumers);
-        assert_eq!(report["stats"]["checked_functions"], functions);
-        cold_times.push(elapsed);
+        assert_eq!(report.stats.checked_functions, functions);
+        cold_times.push(report.stats.elapsed_us as f64);
     }
-    let mut agent = Agent::start(binary, root)?;
-    let (report, _) = transport.open(&mut agent, &mut snapshot)?;
+    let mut session = Session::default();
+    let report = check_project(&mut session, &files, &[]);
     check_findings(&report, consumers);
     let mut warm_times = Vec::with_capacity(iterations);
     let mut edit_times = Vec::with_capacity(iterations);
-    let bad = snapshot["files"][1]["source"].as_str().unwrap().to_owned();
+    let bad = files[1].source.clone();
     let fixed = bad.replace("(p/f0))", "(p/f0 1))");
     for index in 0..iterations {
-        let (report, elapsed) = transport.check(&mut agent, &mut snapshot, &[])?;
+        let report = check_project(&mut session, &files, &[]);
         check_findings(&report, consumers - index % 2);
-        assert_eq!(report["stats"]["parsed_files"], 0);
-        assert_eq!(report["stats"]["reused_functions"], functions);
-        warm_times.push(elapsed);
+        assert_eq!(report.stats.parsed_files, 0);
+        assert_eq!(report.stats.reused_functions, functions);
+        warm_times.push(report.stats.elapsed_us as f64);
 
-        snapshot["files"][1]["source"] = json!(if index % 2 == 0 { &fixed } else { &bad });
-        let (report, elapsed) = transport.check(&mut agent, &mut snapshot, &[1])?;
+        files[1]
+            .source
+            .clone_from(if index % 2 == 0 { &fixed } else { &bad });
+        let report = check_project(&mut session, &files, &[]);
         check_findings(&report, consumers - (index + 1) % 2);
-        assert_eq!(report["stats"]["parsed_files"], 1);
-        assert_eq!(report["stats"]["reused_functions"], functions);
-        edit_times.push(elapsed);
+        assert_eq!(report.stats.parsed_files, 1);
+        assert_eq!(report.stats.reused_functions, functions);
+        edit_times.push(report.stats.elapsed_us as f64);
     }
     Ok(json!({
         "scenario": "Generated shared provider with unannotated consumers",
@@ -528,10 +418,10 @@ fn wide_project(
         "provider_functions": functions,
         "calls": consumers * (CALLS_PER_CONSUMER + 1),
         "iterations": iterations,
-        "cold_round_trip": {"iterations": cold_times.len(), "timings": summarize(cold_times)},
-        "warm_round_trip": summarize(warm_times),
-        "single_consumer_edit_round_trip": summarize(edit_times),
-        "scope": "Release CLI over JSON Lines; full open and delta updates. No disk source I/O, JVM or macro expansion.",
+        "cold_check": {"iterations": cold_times.len(), "timings": summarize(cold_times)},
+        "warm_check": summarize(warm_times),
+        "single_consumer_edit_check": summarize(edit_times),
+        "scope": "Release Session check time. No disk source I/O or JSON transport.",
     }))
 }
 
@@ -550,13 +440,7 @@ enum JavaWorkload {
     DescriptorArrays,
 }
 
-fn java_project(
-    root: &Path,
-    binary: &Path,
-    iterations: usize,
-    functions: usize,
-    workload: JavaWorkload,
-) -> Result<Value> {
+fn java_project(iterations: usize, functions: usize, workload: JavaWorkload) -> Result<Value> {
     let file_count = if matches!(
         workload,
         JavaWorkload::Descriptors
@@ -569,7 +453,7 @@ fn java_project(
     } else {
         128
     };
-    let files = (0..file_count)
+    let mut files = (0..file_count)
         .map(|index| {
             let mut source = format!("(ns calls-{index}");
             if matches!(workload, JavaWorkload::Fixed) {
@@ -715,32 +599,20 @@ fn java_project(
                 }
               }
             }
-            Ok(json!({"path": format!("calls_{index}.clj"), "source": source}))
+            Ok(Snapshot::new(format!("calls_{index}.clj"), source))
         })
         .collect::<Result<Vec<_>>>()?;
     let count = functions + 1;
-    let transport = ProjectTransport::Delta;
-    let mut snapshot = json!({"files": files});
-    let elapsed = |report: &Value| report["stats"]["elapsed_us"].as_u64().unwrap() as f64;
-    let diagnostics = |report: &Value| {
-        report["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|file| file["diagnostics"].as_array().unwrap())
-            .count()
-    };
     let mut cold = Vec::new();
     for _ in 0..iterations.min(30) {
-        let mut agent = Agent::start(binary, root)?;
-        let (report, _) = transport.open(&mut agent, &mut snapshot)?;
-        assert_eq!(report["stats"]["checked_functions"], count);
-        cold.push(elapsed(&report));
+        let report = check_project(&mut Session::default(), &files, &[]);
+        assert_eq!(report.stats.checked_functions, count);
+        cold.push(report.stats.elapsed_us as f64);
     }
-    let mut agent = Agent::start(binary, root)?;
-    let (report, _) = transport.open(&mut agent, &mut snapshot)?;
-    let initial_diagnostics = diagnostics(&report);
-    let good = snapshot["files"][0]["source"].as_str().unwrap().to_owned();
+    let mut session = Session::default();
+    let report = check_project(&mut session, &files, &[]);
+    let initial_diagnostics: usize = report.files.iter().map(|file| file.diagnostics.len()).sum();
+    let good = files[0].source.clone();
     let edited = match workload {
         JavaWorkload::DescriptorArrays => good.replacen("[-5]", "[-7]", 1),
         JavaWorkload::Fields
@@ -759,14 +631,16 @@ fn java_project(
     let mut warm = Vec::with_capacity(iterations);
     let mut edits = Vec::with_capacity(iterations);
     for index in 0..iterations {
-        let (report, _) = transport.check(&mut agent, &mut snapshot, &[])?;
-        assert_eq!(report["stats"]["reused_functions"], count);
-        warm.push(elapsed(&report));
-        snapshot["files"][0]["source"] = json!(if index % 2 == 0 { &edited } else { &good });
-        let (report, _) = transport.check(&mut agent, &mut snapshot, &[0])?;
-        assert_eq!(report["stats"]["parsed_files"], 1);
-        assert_eq!(report["stats"]["checked_functions"], 1);
-        edits.push(elapsed(&report));
+        let report = check_project(&mut session, &files, &[]);
+        assert_eq!(report.stats.reused_functions, count);
+        warm.push(report.stats.elapsed_us as f64);
+        files[0]
+            .source
+            .clone_from(if index % 2 == 0 { &edited } else { &good });
+        let report = check_project(&mut session, &files, &[]);
+        assert_eq!(report.stats.parsed_files, 1);
+        assert_eq!(report.stats.checked_functions, 1);
+        edits.push(report.stats.elapsed_us as f64);
     }
     Ok(json!({
         "scenario": match workload {
@@ -789,15 +663,16 @@ fn java_project(
         "cold": {"iterations": cold.len(), "timings": summarize(cold)},
         "warm": summarize(warm),
         "edit": summarize(edits),
-        "scope": "Release CLI internal check time; bytecode read at first use, no process startup or protocol overhead.",
+        "scope": "Release Session check time; bytecode read at first use, no process startup or JSON transport.",
     }))
 }
 
 #[derive(Parser)]
-#[command(about = "Measure end-to-end Parenox edit and check scenarios")]
+#[command(about = "Measure Parenox edit and check scenarios")]
 struct Options {
-    #[arg(long, default_value = "target/release/parenox")]
-    binary: PathBuf,
+    /// Binary for the synthetic workload's cold CLI check.
+    #[arg(long, value_name = "FILE")]
+    binary: Option<PathBuf>,
     #[arg(long)]
     project: Option<String>,
     #[arg(long, value_name = "CONSUMERS", conflicts_with = "project")]
@@ -836,8 +711,6 @@ struct Options {
     shifted_functions: usize,
     #[arg(long, default_value_t = 0)]
     extra_consumers: usize,
-    #[arg(long, value_enum, default_value_t = ProjectTransport::Snapshot)]
-    project_transport: ProjectTransport,
 }
 
 fn main() -> Result<()> {
@@ -863,7 +736,6 @@ fn main() -> Result<()> {
         extra_extern_files,
         shifted_functions,
         extra_consumers,
-        project_transport,
     } = Options::parse();
     if iterations == 0 || functions == 0 || wide == Some(0) {
         return Err("Iterations, functions and consumers must be positive".into());
@@ -871,14 +743,9 @@ fn main() -> Result<()> {
     if extra_extern_files > extra_externs {
         return Err("Extra extern files cannot exceed extra declarations".into());
     }
-    if (extra_externs != 0
-        || shifted_functions != 0
-        || project_transport == ProjectTransport::Delta)
-        && project.is_none()
-    {
-        return Err("Project fixtures and delta transport require --project".into());
+    if (extra_externs != 0 || shifted_functions != 0 || extra_consumers != 0) && project.is_none() {
+        return Err("Project fixtures require --project".into());
     }
-    let binary = root.join(binary);
     let java_workload = [
         (java, JavaWorkload::Fixed),
         (overloads, JavaWorkload::Overloads),
@@ -894,13 +761,15 @@ fn main() -> Result<()> {
     ]
     .into_iter()
     .find_map(|(enabled, workload)| enabled.then_some(workload));
+    if binary.is_some() && (java_workload.is_some() || wide.is_some() || project.is_some()) {
+        return Err("--binary is only used for the synthetic workload's cold CLI check".into());
+    }
     let mut report = if let Some(workload) = java_workload {
-        java_project(root, &binary, iterations, functions, workload)?
+        java_project(iterations, functions, workload)?
     } else if let Some(consumers) = wide {
-        wide_project(root, &binary, iterations, functions, consumers)?
+        wide_project(iterations, functions, consumers)?
     } else if let Some(project) = project {
         clinic(
-            &mut Agent::start(&binary, root)?,
             root,
             ClinicOptions {
                 project: &project,
@@ -909,17 +778,11 @@ fn main() -> Result<()> {
                 extra_extern_files,
                 shifted_functions,
                 extra_consumers,
-                transport: project_transport,
             },
         )?
     } else {
-        synthetic(
-            &mut Agent::start(&binary, root)?,
-            root,
-            &binary,
-            iterations,
-            functions,
-        )?
+        let binary = root.join(binary.unwrap_or_else(|| PathBuf::from("target/release/parenox")));
+        synthetic(root, &binary, iterations, functions)?
     };
     report["platform"] = json!({"os": std::env::consts::OS, "arch": std::env::consts::ARCH});
     println!("{}", serde_json::to_string_pretty(&report)?);

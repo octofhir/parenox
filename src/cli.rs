@@ -72,12 +72,6 @@ pub(crate) enum Command {
         #[arg(value_name = "FILE")]
         path: String,
     },
-    /// Check in-memory source snapshots over the JSON Lines protocol.
-    Serve {
-        /// Check recognized function and method bodies without a declared signature.
-        #[arg(long)]
-        check_unannotated: bool,
-    },
     /// Serve editor diagnostics and navigation using LSP over stdio.
     Lsp(LspOptions),
     /// Measure repeated checks of a single source file.
@@ -287,7 +281,7 @@ pub(crate) struct LspOptions {
     /// Publish built-in lint findings for open Clojure buffers.
     #[arg(long)]
     pub(crate) lint: bool,
-    /// Enable lint diagnostics with rule levels from this explicit EDN file.
+    /// Enable lint diagnostics with settings from this explicit EDN file.
     #[arg(long, value_name = "FILE")]
     pub(crate) lint_config: Option<PathBuf>,
 }
@@ -320,15 +314,21 @@ pub(crate) struct LintOptions {
     /// Source files, directories or '-' for stdin; defaults to project paths.
     #[arg(value_name = "PATH")]
     pub(crate) paths: Vec<PathBuf>,
+    /// Read source roots from this deps.edn file.
+    #[arg(long, value_name = "FILE", conflicts_with = "paths")]
+    pub(crate) deps: Option<PathBuf>,
     /// Include paths from a deps.edn alias. Repeat to combine aliases in order.
     #[arg(long = "alias", value_name = "NAME", conflicts_with = "paths")]
     pub(crate) aliases: Vec<String>,
     /// Use this filename for stdin diagnostics and dialect selection; do not open it.
     #[arg(long, value_name = "FILE")]
     pub(crate) stdin_filename: Option<PathBuf>,
-    /// Read rule levels from an explicit EDN file. Rule config is never auto-loaded.
+    /// Read lint settings from an explicit EDN file. Lint config is never auto-loaded.
     #[arg(long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
+    /// Read an explicit JVM source file to verify configured :function-calls. Repeat as needed.
+    #[arg(long = "function-source", value_name = "FILE", requires = "config")]
+    pub(crate) function_sources: Vec<PathBuf>,
     /// Finding output format.
     #[arg(long, value_enum, default_value_t = LintFormat::Plain)]
     pub(crate) format: LintFormat,

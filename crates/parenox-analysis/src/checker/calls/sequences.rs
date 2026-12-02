@@ -21,6 +21,7 @@ use crate::{ContractOrigin, Diagnostic};
 enum ReadSequence {
     Start,
     Head,
+    Last,
     Tail,
     Rest,
 }
@@ -30,6 +31,7 @@ fn reads_array(name: &str) -> bool {
         name,
         "clojure.core/seq"
             | "clojure.core/first"
+            | "clojure.core/last"
             | "clojure.core/next"
             | "clojure.core/rest"
             | "clojure.core/distinct"
@@ -65,10 +67,15 @@ fn fixed_range(start: i64, end: i64, step: i64) -> Type {
 }
 
 impl ReadSequence {
+    fn reads_item(self) -> bool {
+        matches!(self, Self::Head | Self::Last)
+    }
+
     fn fixed(self, items: &[Type]) -> Type {
         match self {
             Self::Start => nonempty_seq(items),
             Self::Head => items.first().cloned().unwrap_or(Type::Nil),
+            Self::Last => items.last().cloned().unwrap_or(Type::Nil),
             Self::Tail => nonempty_seq(items.get(1..).unwrap_or_default()),
             Self::Rest => Type::SeqTuple(items.get(1..).unwrap_or_default().into()),
         }
@@ -76,13 +83,13 @@ impl ReadSequence {
 
     fn open(self, element: &Type, minimum: usize) -> Type {
         let result = match self {
-            Self::Head => element.clone(),
+            Self::Head | Self::Last => element.clone(),
             Self::Start | Self::Tail | Self::Rest => Type::Seq(Box::new(element.clone())),
         };
         match self {
             Self::Rest if minimum < 2 => Type::union([Type::empty_seq(), result]),
             Self::Tail if minimum < 2 => result.nilable(),
-            Self::Start | Self::Head if minimum == 0 => result.nilable(),
+            Self::Start | Self::Head | Self::Last if minimum == 0 => result.nilable(),
             _ => result,
         }
     }
@@ -91,7 +98,7 @@ impl ReadSequence {
         if bounds.max == Some(bounds.min) && bounds.min <= MAX_TUPLE_ITEMS {
             return self.fixed(&vec![element; bounds.min]);
         }
-        if !preserve_bounds || matches!(self, Self::Head) {
+        if !preserve_bounds || self.reads_item() {
             return self.open(&element, bounds.min);
         }
         let remaining = match self {
@@ -123,7 +130,7 @@ impl ReadSequence {
     }
 
     fn list_result(self, result: Type) -> Type {
-        if matches!(self, Self::Head) {
+        if self.reads_item() {
             result
         } else {
             sequence_kind(result, true)
@@ -1824,6 +1831,7 @@ impl Checker<'_> {
             | "clojure.core/partition-all"
             | "clojure.core/partition" => ReadSequence::Start,
             "clojure.core/first" => ReadSequence::Head,
+            "clojure.core/last" => ReadSequence::Last,
             "clojure.core/next" => ReadSequence::Tail,
             "clojure.core/rest" => ReadSequence::Rest,
             _ => unreachable!(),
@@ -1835,15 +1843,20 @@ impl Checker<'_> {
             }
             return result;
         }
-        if matches!(operation, ReadSequence::Head) {
+        if operation.reads_item() {
             if let (Type::Tuple(items), Some(LiteralContainer::Vector(_))) =
                 (&value.known, &value.literal_container)
             {
-                return value.position_value(operation.fixed(items), 0);
+                let index = if matches!(operation, ReadSequence::Last) {
+                    items.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                return value.position_value(operation.fixed(items), index);
             }
             if self.partial_scope.is_some() && !matches!(value.known, Type::Nil | Type::Never) {
                 // A structural vector contract can constrain count and nth
-                // without constraining the sequence read by first.
+                // without constraining sequence traversal.
                 self.may_throw();
                 return Value::new(Type::Unknown);
             }
@@ -1862,11 +1875,17 @@ impl Checker<'_> {
             ),
             _ => self.read_sequence(operation, &value.known, name, span, true),
         };
-        if matches!(operation, ReadSequence::Head) {
+        if operation.reads_item() {
             if matches!(value.known, Type::Map(_)) {
                 return value.traversal_element(result);
             }
-            return value.position_value(result, 0);
+            return match (operation, &value.known) {
+                (ReadSequence::Head, _) => value.position_value(result, 0),
+                (ReadSequence::Last, Type::ListTuple(items) | Type::SeqTuple(items)) => {
+                    value.position_value(result, items.len().saturating_sub(1))
+                }
+                _ => Value::with_notes(result, value.notes.clone()),
+            };
         }
         let mut result = Value::with_notes(result, value.notes.clone());
         let children = value
@@ -2044,7 +2063,8 @@ impl Checker<'_> {
             actual
                 if matches!(
                     name,
-                    "clojure.core/concat"
+                    "clojure.core/last"
+                        | "clojure.core/concat"
                         | "clojure.core/interpose"
                         | "clojure.core/interleave"
                         | "clojure.core/cycle"

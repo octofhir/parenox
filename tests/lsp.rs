@@ -452,7 +452,7 @@ fn structural_navigation_folds_declarations_and_expands_each_selection() {
     let fixture = Fixture::new("structural navigation");
     let path = fixture.0.join("src/demo.clj");
     let file = uri(&path);
-    let row = "  (vector \"🦀\" [x :tag]))";
+    let row = "  (vector \"🦀\" [x, :tag]))";
     let source = format!("(ns demo)\n(defn first-fn [x]\n{row}\n(defn next-fn []\n  0)\n");
     fs::write(&path, &source).unwrap();
     let character = row[..row.find("[x").unwrap() + 1].encode_utf16().count();
@@ -467,7 +467,7 @@ fn structural_navigation_folds_declarations_and_expands_each_selection() {
             "textDocument":{"uri":file}
         }}),
         json!({"jsonrpc":"2.0","id":3,"method":"textDocument/selectionRange","params":{
-            "textDocument":{"uri":file},"positions":[position(2,character),position(2,tag)]
+            "textDocument":{"uri":file},"positions":[position(2,character),position(2,tag),position(2,character+1),position(2,tag+4)]
         }}),
         json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
         json!({"jsonrpc":"2.0","method":"exit"}),
@@ -480,7 +480,7 @@ fn structural_navigation_folds_declarations_and_expands_each_selection() {
         &json!([{"startLine":1,"endLine":2,"kind":"region"}])
     );
     let ranges = response(3).as_array().unwrap();
-    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges.len(), 4);
     assert_eq!(
         ranges[0]["range"],
         json!({"start":position(2,character),"end":position(2,character+1)})
@@ -488,6 +488,11 @@ fn structural_navigation_folds_declarations_and_expands_each_selection() {
     assert_eq!(
         ranges[1]["range"],
         json!({"start":position(2,tag),"end":position(2,tag+4)})
+    );
+    assert_eq!(ranges[2], ranges[0], "the comma boundary keeps the atom");
+    assert_eq!(
+        ranges[3]["range"],
+        json!({"start":position(2,tag+4),"end":position(2,tag+5)})
     );
     let mut outer = &ranges[0];
     while let Some(parent) = outer.get("parent") {
@@ -498,6 +503,192 @@ fn structural_navigation_folds_declarations_and_expands_each_selection() {
         outer["range"]["end"],
         position(2, row.encode_utf16().count())
     );
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot() {
+    use parenox_lsp::text::{Lines, Range};
+
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/src/clojure_lsp/feature/signature_help.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("expand selection at atom end");
+    let buffer = fixture.0.join("src/signature_help.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    // Keep the thread macro unchanged but exercise an astral character and
+    // positions at the start, at the end and in the whitespace after z/up.
+    let source =
+        original
+            .replace('\n', "\r\n")
+            .replacen("       z/up\r\n", "       #_\"🧪\" z/up  \r\n", 1);
+    let position = |character| json!({"line":17,"character":character});
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":file},"positions":[position(11),position(14),position(18),position(19)]
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let reply = messages.iter().find(|msg| msg["id"] == 2).unwrap();
+    let ranges = reply["result"].as_array().unwrap();
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(
+        ranges[0],
+        json!({"range":{"start":position(11),"end":position(11)}})
+    );
+    assert_eq!(ranges[1], ranges[2]);
+    assert_eq!(
+        ranges[2]["range"],
+        json!({"start":position(14),"end":position(18)})
+    );
+    assert_eq!(ranges[2]["parent"], ranges[3]);
+    assert_eq!(
+        ranges[3]["range"],
+        json!({"start":{"line":16,"character":3},"end":{"line":21,"character":15}})
+    );
+    let range: Range = serde_json::from_value(ranges[2]["range"].clone()).unwrap();
+    assert_eq!(
+        &source[Lines::new(&source).byte_range(range).unwrap()],
+        "z/up"
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn expanding_selection_groups_complete_reader_conditional_branches_only() {
+    let fixture = Fixture::new("reader conditional selection");
+    let path = fixture.0.join("src/demo.cljc");
+    let file = uri(&path);
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[#?@(:clj [old] :cljs #_ignored [new])]\r\n",
+        "'(:clj [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs #?(:clj [one] :cljs [new]))\r\n",
+        "#?(:clj [old] :cljs)\r\n",
+        "#?(:else [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs (f [new}]))\r\n",
+        "[#?@(:clj 1 :cljs 2)]\r\n",
+        "#?(:clj #_#?(:cljs skip) [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs [new]",
+    );
+    fs::write(&path, source).unwrap();
+    let negatives = [
+        ("new", Some("[new]"), ":cljs [new]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("old", Some("[old]"), ":else [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("1", None, ":clj 1"),
+        ("old", Some("[old]"), ":clj #_#?(:cljs skip) [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+    ];
+    let positions: Vec<_> = std::iter::once("new")
+        .chain(negatives.iter().map(|(needle, _, _)| *needle))
+        .enumerate()
+        .map(|(index, needle)| {
+            let line = index + 1;
+            let character = source.lines().nth(line).unwrap().find(needle).unwrap();
+            json!({"line":line,"character":character})
+        })
+        .collect();
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":file},"positions":positions
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    let valid = selection_texts(source, &result[0]);
+    assert_eq!(
+        &valid[..4],
+        [
+            "new",
+            "[new]",
+            ":cljs #_ignored [new]",
+            ":clj [old] :cljs #_ignored [new]"
+        ]
+    );
+    for (index, (atom, value, unexpected)) in negatives.into_iter().enumerate() {
+        let texts = selection_texts(source, &result[index + 1]);
+        assert_eq!(texts[0], atom);
+        if let Some(value) = value {
+            assert_eq!(texts[1], value);
+        }
+        assert!(!texts.contains(&unexpected), "{texts:?}");
+    }
+}
+
+fn selection_texts<'a>(source: &'a str, selection: &Value) -> Vec<&'a str> {
+    use parenox_lsp::text::Lines;
+
+    let lines = Lines::new(source);
+    std::iter::successors(Some(selection), |node| node.get("parent"))
+        .map(|node| {
+            let range = serde_json::from_value(node["range"].clone()).unwrap();
+            &source[lines.byte_range(range).unwrap()]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn expanding_a_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("rewrite-clj branch selection");
+    let buffer = fixture.0.join("src/interop.cljc");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        ":cljs (js/parseInt s)",
+        "#_\"🧪\" :cljs (js/parseInt s)",
+        1,
+    );
+    let position = |character| json!({"line":17,"character":character});
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure","text":source
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":file},"positions":[position(20),position(14),position(9),position(11)]
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    let branch = &result[0]["parent"]["parent"]["parent"];
+    assert_eq!(branch, &result[1]["parent"]);
+    assert_eq!(
+        branch["range"],
+        json!({"start":position(12),"end":position(33)})
+    );
+    assert_eq!(
+        branch["parent"]["range"],
+        json!({"start":{"line":16,"character":5},"end":position(33)})
+    );
+    assert_eq!(selection_texts(&source, branch)[0], ":cljs (js/parseInt s)");
+    assert_eq!(
+        result[2],
+        json!({"range":{"start":position(9),"end":position(9)}})
+    );
+    let outside = selection_texts(&source, &result[3]);
+    assert_eq!(&outside[..2], ["\"🧪\"", "#_\"🧪\""]);
+    assert!(!outside.contains(&":cljs (js/parseInt s)"));
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
 #[test]
@@ -682,6 +873,80 @@ fn semantic_tokens_follow_lexical_bindings_in_unsaved_edits() {
     assert_eq!(response(3), &expected(source, 2));
     assert_eq!(response(4), &expected(&edited, 6));
     assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[test]
+fn semantic_tokens_highlight_cljs_keywords_without_jvm_symbols() {
+    let fixture = Fixture::new("CLJS lexical highlights");
+    let file = uri(&fixture.0.join("src/demo.cljs"));
+    let source = "(ns demo)\r\n(defn main [] #js{:key :app/click})\r\n";
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure","text":source
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/full","params":{
+            "textDocument":{"uri":file}
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    assert_eq!(
+        result,
+        &json!({"data":[1,19,3,4,0, 0,5,3,1,0, 0,3,1,8,0, 0,1,5,4,0]})
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Malli checkout in PARENOX_MALLI_PILOT"]
+fn semantic_tokens_follow_reader_discards_in_the_malli_cljs_pilot() {
+    let project =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("set PARENOX_MALLI_PILOT"));
+    let path = project.join("src/malli/instrument.cljs");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("Malli lexical highlights");
+    let buffer = fixture.0.join("src/instrument.cljs");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        "#_:clj-kondo/ignore",
+        "#_\"🧪\" #_:clj-kondo/ignore",
+        1,
+    );
+    let position = |character| json!({"line":21,"character":character});
+    let range = |start, end| json!({"start":position(start),"end":position(end)});
+    let query = |id, start, end| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/semanticTokens/range","params":{
+            "textDocument":{"uri":file},"range":range(start,end)
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojurescript","text":source
+        }}}),
+        query(2, 26, 52),
+        query(3, 30, 52), // A range starting between the emoji's UTF-16 surrogates is invalid.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":range(33,35),"text":""}]
+        }}),
+        query(4, 26, 50),
+        json!({"jsonrpc":"2.0","id":5,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = |id| &messages.iter().find(|msg| msg["id"] == id).unwrap()["result"];
+    // Both discards initially behave as comments. Removing the second #_ must
+    // preserve the first and color the qualifier, slash and keyword instead.
+    assert_eq!(result(2), &json!({"data":[21,26,6,10,0, 0,7,19,10,0]}));
+    assert_eq!(result(3), &Value::Null);
+    assert_eq!(
+        result(4),
+        &json!({"data":[21,26,6,10,0, 0,8,9,1,0, 0,9,1,8,0, 0,1,6,4,0]})
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
 }
 
 #[test]

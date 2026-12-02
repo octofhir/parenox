@@ -5,6 +5,7 @@
 `parenox lint PATH...` checks explicit `.clj`, `.cljs` and `.cljc` files
 or directories. With no paths it uses the project's source roots from
 `parenox.edn` or `deps.edn`, including paths from selected `--alias` values.
+Use `--deps FILE` to lint a project from a different working directory.
 It reads lint rules only from an explicit `--config`. It does not scan
 dependency sources or run project code.
 
@@ -16,7 +17,7 @@ meets the threshold, `0` otherwise, and `2` for usage, configuration or I/O
 errors. The threshold is `warning` by default; `--fail-level error` keeps
 warnings visible without failing the build.
 
-For editor buffers or piped input, use `parenox lint --stdin-filename src/app.clj -`. The filename labels findings and selects the dialect; it is not opened and need not exist. Use exactly one `-`, with no file or directory arguments. The filename must end in `.clj`, `.cljs`, or `.cljc`; stdin must be UTF-8. `--config` and `--format` work the same way as for files.
+For editor buffers or piped input, use `parenox lint --stdin-filename src/app.clj -`. The filename labels findings and selects the dialect; it is not opened and need not exist. Use exactly one `-`, with no file or directory arguments. The filename must end in `.clj`, `.cljs`, or `.cljc`; stdin must be UTF-8 and at most 4 MiB. `--config` and `--format` work the same way as for files.
 
 The `parenox-linter` crate uses the shared reader. It reports reader failures and skips the rest of that branch. Most rules select the `:clj` branch in `.cljc` by default. Rules that inspect expressions visit known positions and skip arguments to unknown calls rather than treating possible macro data as code. The linter doesn't expand macros or resolve names. No findings does not mean the file was type-checked or fully analyzed.
 
@@ -34,6 +35,9 @@ The `parenox-linter` crate uses the shared reader. It reports reader failures an
 | `unused-alias` | An explicit namespace alias with no written use as a prefix in the file | `:off` |
 | `unused-import` | An imported JVM class with no written use by its short name | `:off` |
 | `duplicate-refer` | A repeated symbol in one `:require` libspec's `:refer` vector | `:off` |
+| `docstring-leading-trailing-whitespace` | Whitespace at either end of an explicit top-level docstring | `:off` |
+| `single-key-in` | A written one-element vector path in known JVM `get-in`, `assoc-in` or `update-in` calls | `:off` |
+| `reduce-without-init` | A known JVM `reduce` call without an initial value | `:off` |
 
 To override rule levels, run `parenox lint --config lint.edn src` and put one EDN map in `lint.edn`:
 
@@ -61,6 +65,28 @@ declaration shape also keeps the global levels. This is a conservative
 test for applying overrides, not a namespace validator. It does not
 report errors for those clauses or change how ordinary rules inspect them.
 
+`:macro-body-after` is an optional map from fully qualified symbols to
+non-negative decimal argument counts. It lets `single-key-in` and
+`reduce-without-init` visit a suffix of a JVM macro call already in a
+known expression position. It assumes that the suffix is evaluated in
+the caller's scope and declares no new bindings. The rule walk skips the
+prefix; it neither runs nor inspects the macro definition and does not
+turn on rules by itself. Only a full name or a static `:as` alias from
+an explicit `:require` in a plain `ns` can match the symbol. Namespace
+metadata and attribute maps can run code, so such headers do not enable
+models. This is not a clj-kondo configuration or a hook.
+
+`:function-calls` declares a set of fully qualified ordinary functions.
+It shares static import resolution with macro models and visits all
+arguments, not a suffix. Only files that load one of the declared
+namespaces gain the additional stock test contexts: the body of
+`with-redefs` with statically known external targets and the operands
+of a stock binary equality assertion. This enables those test positions
+throughout such a file, even outside the declared calls. Visible
+assertion extensions and core, test and declared function redefinitions
+keep those contexts opaque. No implementation is loaded
+or executed to infer these declarations.
+
 `:cljc-branches` accepts `:clj` (the default), `:cljs`, or `:both`. It doesn't affect `.clj` or `.cljs` files. In `:both` mode, Parenox checks the two reader branches separately and reports findings in source order. Findings with the same code, level, span and message appear once. An error in one branch does not hide findings in the other. JVM-only rules still run only on the JVM branch. `unused-alias` checks both branches once regardless of this setting.
 
 `unused-binding` starts with JVM `let*`, a [compiler special form](https://github.com/clojure/clojure/blob/master/src/jvm/clojure/lang/Compiler.java), rather than `let`, a macro whose resolution can change. It tracks names in initializers and nested scopes in known expression positions, such as a `def` initializer, `do`, `if`, or a collection literal. It ignores names beginning with `_`. It leaves a binding group alone if any expression could hide a reference, for example an unknown call, a tagged literal, an auto-namespaced map, metadata, or a syntax quote. It does not check destructuring, function parameters, or ClojureScript. Enable it with `{:rules {:unused-binding :warning}}`.
@@ -71,7 +97,7 @@ report errors for those clauses or change how ordinary rules inspect them.
 
 `discarded-pure-do-value` checks explicit JVM [`do`](https://clojure.org/reference/special_forms#do) forms in known expression positions. Only the last expression supplies the result. The rule points at earlier string, number, and keyword literals, but skips literals after a direct `throw`, `nil` and booleans, and values produced by calls. Enable it with `{:rules {:discarded-pure-do-value :warning}}`.
 
-`unused-alias` checks simple `:as` and `:as-alias` declarations in the leading `ns` form. It looks for `alias/name`, `::alias/key` and `#::alias{}` in the rest of the file, including quoted forms and macro arguments. A local with the same plain name, an ordinary `:alias/key` keyword, or text in a comment, string or reader discard does not count. The warning points at the alias, not the library: a require can still be needed for referred vars or side effects.
+`unused-alias` checks simple `:as` and `:as-alias` declarations in the leading `ns` form. It looks for `alias/name`, `::alias/key` and `#::alias{}` in the rest of the file, including quoted forms and macro arguments. A bare name normally does not count, but a ClojureScript string module imported with `:as` can be used as a bare value or constructor. The rule keeps these potential uses without resolving local bindings. An ordinary `:alias/key` keyword or text in a comment, string or reader discard does not count. The warning points at the alias, not the library: a require can still be needed for referred vars or side effects.
 
 On `.cljc`, a shared declaration is kept if either the JVM or ClojureScript branch uses it. Separate declarations are checked separately. The rule skips files with reader errors or conditional features other than `:clj`, `:cljs` and `:default`. It also skips ambiguous declarations and files that visibly change or inspect namespaces at runtime. It cannot infer uses generated by arbitrary macros or constructed at runtime. Enable it with `{:rules {:unused-alias :warning}}`.
 
@@ -86,6 +112,22 @@ Parenox and [clj-kondo 2026.10.26](https://github.com/clj-kondo/clj-kondo/releas
 On the same preloaded files, 20 alternating runs per configuration through the release Rust linter API had a median of 119.6 ms with the rule off and 127.7 ms with it on, including reader work. The timing ranges overlapped. This sample contains only `.clj` files; it does not measure the extra reads on `.cljc`.
 
 In a separate copy of the same `signature_help.clj`, adding a second `fast=` to `:refer` produced one `duplicate-refer` warning in both Parenox and [clj-kondo](https://github.com/clj-kondo/clj-kondo/blob/master/doc/linters.md#duplicate-refer). Both pointed at the added token on line 7, columns 60–65 (exclusive end). Neither reported a duplicate in the unmodified file.
+
+With `docstring-leading-trailing-whitespace` enabled, both tools reported
+one warning on those files, at `lib/src/clojure_lsp/shared.clj:109:3–42`
+(exclusive end). Both were silent on the docstring after removing its
+trailing space in a temporary copy.
+
+For `single-key-in`, Parenox and clj-kondo agreed on two findings:
+`lib/src/clojure_lsp/internal_api.clj:32:43–62` and
+`lib/test/clojure_lsp/feature/completion_test.clj:920:99–111`.
+The other two clj-kondo findings are inside `with-redefs` and other
+calls outside the supported expressions.
+
+With `reduce-without-init`, Parenox matched two of clj-kondo's five
+findings, at `lib/src/clojure_lsp/classpath.clj:159:10–28` and
+`lib/src/clojure_lsp/feature/completion_lib.clj:153:8–22`.
+Other findings occur in expressions the rule does not follow.
 
 ### Unused imports on Malli
 

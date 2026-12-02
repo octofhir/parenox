@@ -67,10 +67,6 @@ impl ProjectOptions {
         [config, deps]
     }
 
-    pub(super) fn load_for_check_at(&self, root: &Path) -> Result<ProjectConfig, String> {
-        self.load_context(root, LoadFor::Check)
-    }
-
     pub(super) fn dependency_classpath(&self, root: &Path) -> Result<Vec<PathBuf>, String> {
         let [_, manifest] = self.manifests(root);
         parenox_classpath::editor_manifest_classpath(&manifest, &self.aliases)

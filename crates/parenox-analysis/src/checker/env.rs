@@ -34,6 +34,7 @@ struct Binding {
     id: BindingId,
     value: Value,
     jvm_class: JvmValueClass,
+    qualified_identifier: bool,
     // Compiler evidence from a simple immutable initializer, not flow type.
     jvm_descriptor: Option<Arc<str>>,
 }
@@ -145,6 +146,30 @@ impl Env {
         self.bindings.contains_key(name)
     }
 
+    pub(super) fn prove_qualified_identifier(&mut self, name: &str, wanted: Type) {
+        if let Some(binding) = self.bindings.get_mut(name) {
+            let known = &binding.value.known;
+            let parts = match known {
+                Type::Union(parts) => parts.as_slice(),
+                ty => std::slice::from_ref(ty),
+            };
+            // Do not replace a generic witness with a concrete identifier type.
+            if parts.iter().any(|ty| matches!(ty, Type::Parameter(_))) {
+                return;
+            }
+            let narrowed = known.known_intersection(&wanted).unwrap_or(wanted);
+            self.impossible |= narrowed == Type::Never;
+            binding.value.narrow(narrowed);
+            binding.qualified_identifier = true;
+        }
+    }
+
+    pub(super) fn is_qualified_identifier(&self, name: &str) -> bool {
+        self.bindings
+            .get(name)
+            .is_some_and(|binding| binding.qualified_identifier)
+    }
+
     pub(super) fn inline_function(&self, name: &str) -> Option<&CapturedInline> {
         self.inline_functions.get(name)
     }
@@ -205,6 +230,7 @@ impl Env {
             id,
             value,
             jvm_class: JvmValueClass::Unknown,
+            qualified_identifier: false,
             jvm_descriptor: None,
         };
         if let Some(old) = self.bindings.insert(name, binding)

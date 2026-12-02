@@ -46,17 +46,61 @@ pilot-check format="pretty": build
 pilot-contract-smoke coercer:
     PARENOX_LSP4CLJ_COERCER={{quote(coercer)}} cargo test --locked --release --test spec_contract_proposals pinned_lsp4clj_proposals -- --ignored --nocapture
 
-# Verify formatting is lossless and idempotent on the local pilot without writing to it.
+# Verify lossless whole-file and exact range formatting without modifying the pilot.
 pilot-format-smoke project="playground/clojure-lsp":
     PARENOX_FORMAT_PILOT={{quote(project)}} cargo test --locked --release --test formatter pilot_formatting_is_lossless_and_idempotent -- --ignored --nocapture
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp range_formatting_aligns_an_unquoted_call_in_the_clojure_lsp_pilot -- --ignored
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot -- --ignored
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp enter_indents_an_unclosed_namespaced_map_in_the_clojure_lsp_pilot -- --ignored
 
 # Verify project search and references on the local pilot, including unopened source and test files.
 pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot -- --ignored
 
-# Compare the opt-in unused-alias rule against a supplied clj-kondo.
+# Verify threading actions in a reader conditional and a macro template from pinned rewrite-clj.
+rewrite-thread-smoke reader_source:
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp -- --ignored threading_preserves_conditional_table_in_rewrite_clj threading_refactors_an_unquoted_call_in_the_rewrite_clj_pilot
+
+# Verify branch selection on the pinned rewrite-clj reader conditional.
+rewrite-selection-smoke reader_source:
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp expanding_a_reader_conditional_branch_in_the_rewrite_clj_pilot -- --ignored
+
+# Verify links from selected JVM reader branches in the pinned rewrite-clj source.
+rewrite-link-smoke reader_source:
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp document_links_follow_jvm_spliced_requires_in_the_rewrite_clj_pilot -- --ignored
+
+# Verify Enter indentation after a completed branch in an open JVM reader table.
+rewrite-conditional-enter-smoke reader_source:
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp -- --ignored --exact formatting::enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot formatting::enter_indents_after_a_splicing_reader_conditional_branch_in_the_rewrite_clj_pilot
+
+# Verify lexical semantic tokens on the pinned Malli ClojureScript source.
+malli-cljs-smoke project:
+    PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --release --test lsp semantic_tokens_follow_reader_discards_in_the_malli_cljs_pilot -- --ignored
+
+# Verify links from whole conditional JVM require clauses on pinned Malli.
+malli-require-link-smoke project:
+    PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --release --test lsp document_links_follow_a_whole_conditional_require_in_the_malli_pilot -- --ignored
+
+# Compare exact shared findings with and without explicit macro and function models.
 pilot-lint-smoke kondo project="playground/clojure-lsp":
-    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli unused_alias_matches_clj_kondo -- --ignored
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli clj_kondo_pilot_ -- --ignored
+
+# Compare exact single-key-in ranges in the pinned rewrite-clj editz and paredit sources.
+rewrite-lint-smoke kondo reader_source:
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --test lint_cli rewrite_ -- --ignored
+
+# Compare reduce in a stock cond branch on pinned Malli.
+malli-cond-lint-smoke kondo project:
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --test lint_cli malli_cond_reduce_matches_clj_kondo_in_jvm_modes -- --ignored
+
+# Compare reduce in a proved reify method on pinned Malli.
+malli-reify-lint-smoke kondo project:
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --test lint_cli malli_reify_reduce_matches_clj_kondo_in_jvm_modes -- --ignored
+
+# Normalize two lint reports to source byte ranges without running project code.
+lint-report-diff source_root parenox_report kondo_report:
+    cargo run --locked --release --example lint_report_diff -- {{quote(source_root)}} {{quote(parenox_report)}} {{quote(kondo_report)}}
 
 # Report advertised Clojure LSP capabilities and commands missing in Parenox.
 lsp-parity reference="clojure-lsp" mode="report":
@@ -74,65 +118,61 @@ errors format="pretty" color="auto": build
 good: build
     @./target/release/parenox check examples/good.clj
 
-# Start the persistent JSON Lines checker.
-serve: build
-    @./target/release/parenox serve
-
 # Fix clinic errors in memory, then measure warm checks and edits.
-agent-loop iterations="100" binary="target/release/parenox" extra_externs="0" shifted_functions="0" transport="snapshot" extra_consumers="0" extra_extern_files="0": build
-    cargo run --locked --release --example agent_loop -- --project examples/clinic --iterations {{quote(iterations)}} --binary {{quote(binary)}} --extra-externs {{quote(extra_externs)}} --shifted-functions {{quote(shifted_functions)}} --project-transport {{quote(transport)}} --extra-consumers {{quote(extra_consumers)}} --extra-extern-files {{quote(extra_extern_files)}}
+agent-loop iterations="100" extra_externs="0" shifted_functions="0" extra_consumers="0" extra_extern_files="0":
+    cargo run --locked --release --example agent_loop -- --project examples/clinic --iterations {{quote(iterations)}} --extra-externs {{quote(extra_externs)}} --shifted-functions {{quote(shifted_functions)}} --extra-consumers {{quote(extra_consumers)}} --extra-extern-files {{quote(extra_extern_files)}}
 
 # Measure synthetic single-file sessions and fresh CLI processes.
-bench iterations="100" functions="1000": build
-    cargo run --locked --release --example agent_loop -- --iterations {{quote(iterations)}} --functions {{quote(functions)}}
+bench iterations="100" functions="1000" binary="target/release/parenox": build
+    cargo run --locked --release --example agent_loop -- --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
 
 # Measure cold checks, warm checks and edits in a 129-namespace project.
-bench-wide-project iterations="30" functions="4000" binary="target/release/parenox" consumers="128": build
-    cargo run --locked --release --example agent_loop -- --wide-project {{quote(consumers)}} --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-wide-project iterations="30" functions="4000" consumers="128":
+    cargo run --locked --release --example agent_loop -- --wide-project {{quote(consumers)}} --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure class-file checks across 128 files with a local JDK.
-bench-java-project iterations="30" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-project iterations="30" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure overload and varargs checks across 128 files with a local JDK.
-bench-java-overload-project iterations="50" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-overload-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-overload-project iterations="50" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-overload-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure overloaded constructors and :param-tags across 128 files with a local JDK.
-bench-java-constructor-project iterations="50" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-constructor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-constructor-project iterations="50" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-constructor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure tagged Java methods and constructors used as functions.
-bench-java-value-project iterations="50" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-value-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-value-project iterations="50" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-value-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure Java constructor and method chains without explicit type hints.
-bench-java-chain-project iterations="50" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-chain-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-chain-project iterations="50" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-chain-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure Java field reads across 128 files with a local JDK.
-bench-java-field-project iterations="50" functions="2048" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-field-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-field-project iterations="50" functions="2048":
+    cargo run --locked --release --example agent_loop -- --java-field-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure descriptor-driven Java overloads in a larger, 512-file project.
-bench-java-descriptor-project iterations="30" functions="16384" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-descriptor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-descriptor-project iterations="30" functions="16384":
+    cargo run --locked --release --example agent_loop -- --java-descriptor-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure Java descriptor flow through simple locals in 512 source files.
-bench-java-local-project iterations="30" functions="16384" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-local-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-local-project iterations="30" functions="16384":
+    cargo run --locked --release --example agent_loop -- --java-local-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure overload selection through loop/recur in 512 source files.
-bench-java-loop-project iterations="30" functions="16384" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-loop-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-loop-project iterations="30" functions="16384":
+    cargo run --locked --release --example agent_loop -- --java-loop-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure overload selection from if and do results in 512 source files.
-bench-java-branch-project iterations="30" functions="16384" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-branch-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-branch-project iterations="30" functions="16384":
+    cargo run --locked --release --example agent_loop -- --java-branch-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure overload selection after array reads in 512 source files.
-bench-java-array-project iterations="30" functions="16384" binary="target/release/parenox": build
-    cargo run --locked --release --example agent_loop -- --java-array-project --iterations {{quote(iterations)}} --functions {{quote(functions)}} --binary {{quote(binary)}}
+bench-java-array-project iterations="30" functions="16384":
+    cargo run --locked --release --example agent_loop -- --java-array-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
 # Measure checked source and verified EDN for a chain or a shared spec graph.
 bench-export shape="shared" levels="15" iterations="10":

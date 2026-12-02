@@ -640,6 +640,242 @@ fn enter_indents_an_unclosed_form_in_the_clojure_lsp_pilot() {
 }
 
 #[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
+    check_enter_inside_unclosed_prefix_in_pilot("parser.clj", "  `(do", 11, "    ");
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_an_unclosed_namespaced_map_in_the_clojure_lsp_pilot() {
+    check_enter_inside_unclosed_prefix_in_pilot(
+        "feature/completion_lib.clj",
+        "        #:dep{:type :version",
+        33,
+        "              ",
+    );
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    check_enter_inside_unclosed_prefix(&path, "  #?(:clj (Long/parseLong s)", 33, "     ");
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn enter_indents_after_a_splicing_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("node")
+        .join("coercer.cljc");
+    check_enter_inside_unclosed_prefix(
+        &path,
+        "        [rewrite-clj.parser.impl :as pimpl]]",
+        49,
+        "       ",
+    );
+}
+
+fn check_enter_inside_unclosed_prefix_in_pilot(
+    relative: &str,
+    opening_line: &str,
+    split_column: usize,
+    indent: &str,
+) {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/src/clojure_lsp").join(relative);
+    check_enter_inside_unclosed_prefix(&path, opening_line, split_column, indent);
+}
+
+fn check_enter_inside_unclosed_prefix(
+    path: &std::path::Path,
+    opening_line: &str,
+    split_column: usize,
+    indent: &str,
+) {
+    let original = fs::read_to_string(path).unwrap();
+    let filename = path.file_name().unwrap();
+    let fixture = Fixture::new(filename.to_str().unwrap());
+    let buffer = fixture.0.join("src").join(filename);
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+
+    // Simulate typing up to the start of the form. The comment puts an
+    // astral character immediately before the Enter position.
+    let start = original.find(&format!("\n{opening_line}\n")).unwrap() + 1;
+    let prefix = format!(
+        "{} ; 🧪",
+        original[..start + opening_line.len()].replace('\n', "\r\n")
+    );
+    let before = format!("{prefix}\t");
+    let line = before.lines().count() - 1;
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":before}
+        }}),
+        on_type(2, &file, line, split_column - 1, "\n"), // Between the emoji's UTF-16 surrogates.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":{
+                "start":{"line":line,"character":split_column},"end":{"line":line,"character":split_column}
+            },"text":"\r\n"}]
+        }}),
+        on_type(3, &file, line + 1, 1, "\n"),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    assert_eq!(response(&messages, 2), &json!([]));
+    let edits = response(&messages, 3);
+    assert_eq!(
+        edits,
+        &json!([{"range":{
+        "start":{"line":line + 1,"character":0},"end":{"line":line + 1,"character":1}
+        },"newText":indent}])
+    );
+    let mut after = format!("{prefix}\r\n\t");
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    after.replace_range(
+        Lines::new(&after).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(after, format!("{prefix}\r\n{indent}"));
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_past_an_isolated_reader_error_in_the_clojure_lsp_pilot() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/src/clojure_lsp/source_paths.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("recover Enter in real source");
+    fs::write(
+        fixture.0.join("parenox.edn"),
+        "{:format {:indent-rules {->> :align}}}",
+    )
+    .unwrap();
+    let buffer = fixture.0.join("src/source_paths.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+
+    let before = original
+        .replace('\n', "\r\n")
+        .replacen(
+            "(defn ^:private extract-local-roots",
+            "(def broken {:key})\r\n\r\n(defn ^:private extract-local-roots",
+            1,
+        )
+        .replacen("(vec deps)\r\n         (map", "(vec deps) ;; 🦊\t(map", 1);
+    let split = before.find("\t(map").unwrap();
+    let line = before[..split].bytes().filter(|&b| b == b'\n').count();
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":before}
+        }}),
+        // The emoji at the end of the comment occupies two UTF-16 units.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":{
+                "start":{"line":line,"character":25},"end":{"line":line,"character":25}
+            },"text":"\r\n"}]
+        }}),
+        on_type(2, &file, line + 1, 1, "\n"),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let edits = response(&messages, 2);
+    assert_eq!(
+        edits,
+        &json!([{"range":{"start":{"line":line + 1,"character":0},"end":{"line":line + 1,"character":1}},"newText":"         "}])
+    );
+    let mut after = format!("{}\r\n{}", &before[..split], &before[split..]);
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    after.replace_range(
+        Lines::new(&after).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    let intact = original
+        .replace('\n', "\r\n")
+        .replacen("(vec deps)\r\n", "(vec deps) ;; 🦊\r\n", 1)
+        .replacen(
+            "(defn ^:private extract-local-roots",
+            "(def broken {:key})\r\n\r\n(defn ^:private extract-local-roots",
+            1,
+        );
+    assert_eq!(after, intact);
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn range_formatting_aligns_an_unquoted_call_in_the_clojure_lsp_pilot() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/test/clojure_lsp/feature/restructure_keys_test.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("unquote range formatting");
+    let buffer = fixture.0.join("src/restructure_keys_test.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        "              original-codes)))\r\n",
+        "                original-codes))) ; 🧪\r\n",
+        1,
+    );
+    let range = |id, character| {
+        let position = json!({"line":34,"character":character});
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/rangeFormatting","params":{
+            "textDocument":{"uri":file},
+            "range":{"start":position,"end":position},
+            "options":{"tabSize":2,"insertSpaces":true}
+        }})
+    };
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+        range(2, 37), // Inside the emoji's UTF-16 surrogate pair.
+        range(3, 38), // At the end of the comment.
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    assert_eq!(response(&messages, 2), &json!([]));
+    let edits = response(&messages, 3);
+    assert_eq!(
+        edits,
+        &json!([{"range":{"start":{"line":34,"character":14},"end":{"line":34,"character":16}},"newText":""}])
+    );
+    let mut formatted = source.clone();
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    formatted.replace_range(
+        Lines::new(&source).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(
+        formatted,
+        original.replace('\n', "\r\n").replacen(
+            "              original-codes)))\r\n",
+            "              original-codes))) ; 🧪\r\n",
+            1,
+        )
+    );
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 #[ignore = "measures Enter and selection on the pinned Clojure LSP checkout"]
 fn clojure_lsp_pilot_syntax_latency() {
     let project = std::env::var_os("PARENOX_LSP_PILOT")

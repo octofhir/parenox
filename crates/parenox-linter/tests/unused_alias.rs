@@ -90,3 +90,127 @@ fn recognizes_clojurescript_module_and_macro_aliases() {
         "react"
     );
 }
+
+#[test]
+fn cljs_string_modules_can_be_values_or_constructors_without_a_qualifier() {
+    let source = r#"(ns demo
+  (:require ["react-native-button" :as NativeButton]
+            ["constructor-export" :as ConstructorExport]
+            ["quoted-module" :as Quoted]
+            ["unused-module" :as Unused]
+            ["keyword-module" :as Keyword]
+            ["alias-only-module" :as-alias AliasOnly]
+            [example.ordinary :as Ordinary])
+  (:require-macros [example.macros :as Macros]))
+(def button (adapt-react-class NativeButton))
+(def obj (ConstructorExport.))
+(def quoted 'Quoted)
+(def negative [UnusedExtra (Unused.Other.) :Keyword "Keyword" AliasOnly Ordinary Macros])
+"#;
+    let findings = checks(source, Language::ClojureScript);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding.code, Code::UnusedAlias);
+                let span = finding.span;
+                (span.start.line, &source[span.start.offset..span.end.offset])
+            })
+            .collect::<Vec<_>>(),
+        [
+            (5, "Unused"),
+            (6, "Keyword"),
+            (7, "AliasOnly"),
+            (8, "Ordinary"),
+            (9, "Macros")
+        ],
+    );
+
+    let source = r#"(ns demo (:require ["browser-module" :as Module]))
+(def candidate [Module (Module.)])
+"#;
+    let findings = checks(source, Language::Clojure);
+    let [unused] = &findings[..] else {
+        panic!("{findings:?}")
+    };
+    assert_eq!(unused.code, Code::UnusedAlias);
+    let span = unused.span;
+    assert_eq!(&source[span.start.offset..span.end.offset], "Module");
+}
+
+#[test]
+fn a_trailing_period_can_be_part_of_the_module_alias_or_constructor_syntax() {
+    for (imports, use_form, unused) in [
+        (r#"["package" :as D.]"#, "D.", &[][..]),
+        (r#"["one" :as D] ["two" :as D.]"#, "D.", &[][..]),
+        (r#"["one" :as D] ["two" :as D.]"#, "(D.)", &[][..]),
+        (r#"["package" :as D] [example.lib :as D.]"#, "(D.)", &["D."]),
+        (r#"["package" :as D]"#, "(D..)", &["D"]),
+    ] {
+        let source = format!("(ns demo (:require {imports}))\n(def value {use_form})");
+        let findings = checks(&source, Language::ClojureScript);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| {
+                    assert_eq!(finding.code, Code::UnusedAlias);
+                    let span = finding.span;
+                    &source[span.start.offset..span.end.offset]
+                })
+                .collect::<Vec<_>>(),
+            unused,
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn module_uses_are_merged_across_dialects_without_hiding_other_aliases() {
+    let source = r#"(ns demo
+  (:require #?(:clj [example.jvm :as platform]
+               :cljs ["example-js" :as platform])
+            #?(:cljs ["unused-js" :as browser])))
+#?(:clj platform :cljs (platform.))
+"#;
+    for branch in [":clj", ":cljs", ":both"] {
+        let config = Config::from_edn(&format!(
+            "{{:rules {{:unused-alias :warning}} :cljc-branches {branch}}}"
+        ))
+        .unwrap();
+        let findings = lint_with_config(source, Language::Cljc, &config);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|finding| {
+                    assert_eq!(finding.code, Code::UnusedAlias);
+                    let span = finding.span;
+                    (span.start.line, &source[span.start.offset..span.end.offset])
+                })
+                .collect::<Vec<_>>(),
+            [(2, "platform"), (4, "browser")],
+            "{branch}",
+        );
+    }
+}
+
+#[test]
+fn an_all_used_branch_still_checks_for_namespace_changes_in_portable_files() {
+    let source = r#"(ns demo
+  (:require [common :as shared]
+            #?(:cljs [other :as browser])))
+#?(:clj (do (shared/use) (ns-aliases *ns*))
+   :cljs (shared/use))
+"#;
+    assert!(checks(source, Language::Cljc).is_empty());
+
+    let source = source.replace("(ns-aliases *ns*)", "nil");
+    let findings = checks(&source, Language::Cljc);
+    let [unused] = &findings[..] else {
+        panic!("{findings:?}");
+    };
+    assert_eq!(unused.code, Code::UnusedAlias);
+    assert_eq!(
+        &source[unused.span.start.offset..unused.span.end.offset],
+        "browser"
+    );
+}
