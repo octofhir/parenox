@@ -562,6 +562,134 @@ fn expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot() {
 }
 
 #[test]
+fn expanding_selection_groups_complete_reader_conditional_branches_only() {
+    let fixture = Fixture::new("reader conditional selection");
+    let path = fixture.0.join("src/demo.cljc");
+    let file = uri(&path);
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[#?@(:clj [old] :cljs #_ignored [new])]\r\n",
+        "'(:clj [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs #?(:clj [one] :cljs [new]))\r\n",
+        "#?(:clj [old] :cljs)\r\n",
+        "#?(:else [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs (f [new}]))\r\n",
+        "[#?@(:clj 1 :cljs 2)]\r\n",
+        "#?(:clj #_#?(:cljs skip) [old] :cljs [new])\r\n",
+        "#?(:clj [old] :cljs [new]",
+    );
+    fs::write(&path, source).unwrap();
+    let negatives = [
+        ("new", Some("[new]"), ":cljs [new]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("old", Some("[old]"), ":else [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+        ("1", None, ":clj 1"),
+        ("old", Some("[old]"), ":clj #_#?(:cljs skip) [old]"),
+        ("old", Some("[old]"), ":clj [old]"),
+    ];
+    let positions: Vec<_> = std::iter::once("new")
+        .chain(negatives.iter().map(|(needle, _, _)| *needle))
+        .enumerate()
+        .map(|(index, needle)| {
+            let line = index + 1;
+            let character = source.lines().nth(line).unwrap().find(needle).unwrap();
+            json!({"line":line,"character":character})
+        })
+        .collect();
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":file},"positions":positions
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    let valid = selection_texts(source, &result[0]);
+    assert_eq!(
+        &valid[..4],
+        [
+            "new",
+            "[new]",
+            ":cljs #_ignored [new]",
+            ":clj [old] :cljs #_ignored [new]"
+        ]
+    );
+    for (index, (atom, value, unexpected)) in negatives.into_iter().enumerate() {
+        let texts = selection_texts(source, &result[index + 1]);
+        assert_eq!(texts[0], atom);
+        if let Some(value) = value {
+            assert_eq!(texts[1], value);
+        }
+        assert!(!texts.contains(&unexpected), "{texts:?}");
+    }
+}
+
+fn selection_texts<'a>(source: &'a str, selection: &Value) -> Vec<&'a str> {
+    use parenox_lsp::text::Lines;
+
+    let lines = Lines::new(source);
+    std::iter::successors(Some(selection), |node| node.get("parent"))
+        .map(|node| {
+            let range = serde_json::from_value(node["range"].clone()).unwrap();
+            &source[lines.byte_range(range).unwrap()]
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn expanding_a_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("interop.cljc");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("rewrite-clj branch selection");
+    let buffer = fixture.0.join("src/interop.cljc");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+    let source = original.replace('\n', "\r\n").replacen(
+        ":cljs (js/parseInt s)",
+        "#_\"🧪\" :cljs (js/parseInt s)",
+        1,
+    );
+    let position = |character| json!({"line":17,"character":character});
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":file,"version":1,"languageId":"clojure","text":source
+        }}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"textDocument/selectionRange","params":{
+            "textDocument":{"uri":file},"positions":[position(20),position(14),position(9),position(11)]
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &messages.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    let branch = &result[0]["parent"]["parent"]["parent"];
+    assert_eq!(branch, &result[1]["parent"]);
+    assert_eq!(
+        branch["range"],
+        json!({"start":position(12),"end":position(33)})
+    );
+    assert_eq!(
+        branch["parent"]["range"],
+        json!({"start":{"line":16,"character":5},"end":position(33)})
+    );
+    assert_eq!(selection_texts(&source, branch)[0], ":cljs (js/parseInt s)");
+    assert_eq!(
+        result[2],
+        json!({"range":{"start":position(9),"end":position(9)}})
+    );
+    let outside = selection_texts(&source, &result[3]);
+    assert_eq!(&outside[..2], ["\"🧪\"", "#_\"🧪\""]);
+    assert!(!outside.contains(&":cljs (js/parseInt s)"));
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn range_formatting_accepts_an_unsaved_cljs_buffer() {
     let fixture = Fixture::new("cljs formatting");
     let path = fixture.0.join("src/demo.cljs");

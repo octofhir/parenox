@@ -32,12 +32,22 @@ pub(super) fn check(
     if matches!(name, "clojure.core" | "clojure.test") || single_namespace(forms).is_none() {
         return;
     }
+    let core_exclusions = core_exclusions(&forms[0], clauses);
     let mut names = WrittenNames {
-        bare_is_visible: !clauses.iter().any(unknown_core_imports),
+        bare_is_visible: !clauses.iter().any(|clause| {
+            !core_exclusions
+                .as_ref()
+                .is_some_and(|exclusions| std::ptr::eq(exclusions.clause, clause))
+                && unknown_core_imports(clause)
+        }),
+        core_exclusions,
         ..WrittenNames::default()
     };
     if !body.iter().all(|form| names.collect(form)) {
         return;
+    }
+    if names.core_exclusions.is_some() && names.mutates_namespaces {
+        names.bare_is_visible = false;
     }
     // Refers are written in the ns form, so only body bindings can shadow
     // an otherwise unambiguous test import here.
@@ -50,7 +60,7 @@ pub(super) fn check(
     } else {
         CallImports::default()
     };
-    if !names.collect(&forms[0]) {
+    if !names.collect_namespace(&forms[0]) {
         return;
     }
     let before = findings.len();
@@ -67,6 +77,141 @@ pub(super) fn check(
     if findings.len() != before {
         findings.sort_by_key(|finding| finding.span.start.offset);
     }
+}
+
+struct CoreExclusions<'a> {
+    clause: &'a Form,
+    names: BTreeSet<&'a str>,
+}
+
+fn core_exclusions<'a>(declaration: &Form, clauses: &'a [Form]) -> Option<CoreExclusions<'a>> {
+    let mut clauses = clauses.iter().filter_map(|clause| {
+        let Kind::List(items) = &clause.without_metadata().kind else {
+            return None;
+        };
+        let (head, args) = items.split_first()?;
+        (head.keyword() == Some(":refer-clojure")).then_some((clause, args))
+    });
+    let (clause, [key, names]) = clauses.next()? else {
+        return None;
+    };
+    if key.keyword() != Some(":exclude")
+        || clauses.next().is_some()
+        || !inert_namespace_prelude(declaration)
+    {
+        return None;
+    }
+    let (Kind::Vector(items) | Kind::List(items)) = &names.without_metadata().kind else {
+        return None;
+    };
+    let mut names = BTreeSet::new();
+    for form in items {
+        // single_namespace already validates that every entry is a simple symbol.
+        if !names.insert(form.symbol()?) {
+            return None;
+        }
+    }
+    Some(CoreExclusions { clause, names })
+}
+
+fn inert_namespace_prelude(declaration: &Form) -> bool {
+    let Kind::List(forms) = &declaration.kind else {
+        return false;
+    };
+    let [head, name, tail @ ..] = forms.as_slice() else {
+        return false;
+    };
+    if !matches!(head.kind, Kind::Symbol(_)) {
+        return false;
+    }
+    let scalar_metadata = |form: &Form| {
+        matches!(&form.kind, Kind::Map(items) if items.iter().all(|item| matches!(
+            item.kind,
+            Kind::Keyword(_) | Kind::Bool(_) | Kind::Nil | Kind::String(_) |
+            Kind::Utf16String(_) | Kind::Number | Kind::Character(_)
+        )))
+    };
+    // ns evaluates its metadata map before importing Vars. Simple metadata
+    // like ^:no-doc or a literal docstring cannot change name resolution.
+    let mut name = name;
+    while let Kind::Metadata(meta, target) = &name.kind {
+        if !scalar_metadata(meta) {
+            return false;
+        }
+        name = target;
+    }
+    strip_first(tail, Form::is_string)
+        .first()
+        .filter(|form| form.map().is_some())
+        .is_none_or(scalar_metadata)
+}
+
+fn inert_body_metadata(form: &Form) -> bool {
+    let Kind::Map(fields) = &form.kind else {
+        return false;
+    };
+    fields.as_chunks::<2>().0.iter().all(|[key, value]| {
+        inert_metadata_value(key, false)
+            && (inert_metadata_value(value, false)
+                || key.keyword() == Some(":tag") && matches!(value.kind, Kind::Symbol(_)))
+    })
+}
+
+fn inert_metadata_value(form: &Form, quoted: bool) -> bool {
+    match &form.kind {
+        Kind::Keyword(_)
+        | Kind::Bool(_)
+        | Kind::Nil
+        | Kind::String(_)
+        | Kind::Utf16String(_)
+        | Kind::Number
+        | Kind::SymbolicNumber(_)
+        | Kind::Character(_)
+        | Kind::Regex { .. } => true,
+        Kind::Symbol(_) => quoted,
+        Kind::Quote(value) => inert_metadata_value(value, true),
+        Kind::List(values) if quoted => {
+            values.iter().all(|value| inert_metadata_value(value, true))
+        }
+        Kind::Map(values) | Kind::Vector(values) | Kind::Set(values) => values
+            .iter()
+            .all(|value| inert_metadata_value(value, quoted)),
+        // A data reader can run inside quote. Other prefixes also need
+        // context to distinguish inert data from an evaluated expression.
+        _ => false,
+    }
+}
+
+fn referral_mutator(name: &str) -> bool {
+    matches!(
+        name,
+        "alias"
+            | "require"
+            | "use"
+            | "refer"
+            | "refer-clojure"
+            | "ns-unmap"
+            | "ns-unalias"
+            | "intern"
+            | "with-redefs-fn"
+            | "alter-var-root"
+    )
+}
+
+fn namespace_sensitive_value(name: &str) -> bool {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    referral_mutator(name)
+        || matches!(
+            name,
+            "*ns*"
+                | "create-ns"
+                | "remove-ns"
+                | "in-ns"
+                | "eval"
+                | "load"
+                | "load-file"
+                | "load-string"
+        )
 }
 
 fn unknown_core_imports(clause: &Form) -> bool {
@@ -95,18 +240,56 @@ fn unknown_core_imports(clause: &Form) -> bool {
 #[derive(Default)]
 struct WrittenNames<'a> {
     bare_is_visible: bool,
+    core_exclusions: Option<CoreExclusions<'a>>,
     mutates_namespaces: bool,
     possibly_bound: BTreeSet<&'a str>,
 }
 
 impl<'a> WrittenNames<'a> {
+    fn collect_namespace(&mut self, form: &'a Form) -> bool {
+        let Some(exclusions) = self.core_exclusions.take() else {
+            return self.collect(form);
+        };
+        // Exclusions filter bare core names; they do not bind them or create aliases.
+        let known = match &form.kind {
+            Kind::List(items) => items
+                .iter()
+                .skip(1)
+                .all(|item| std::ptr::eq(item, exclusions.clause) || self.collect(item)),
+            _ => false,
+        };
+        self.core_exclusions = Some(exclusions);
+        known
+    }
+
+    fn observe_metadata(&mut self, mut form: &'a Form) -> &'a Form {
+        while let Kind::Metadata(meta, target) = &form.kind {
+            // Metadata on a definition can run code that changes referrals.
+            if self.core_exclusions.is_some() && self.bare_is_visible && !inert_body_metadata(meta)
+            {
+                self.bare_is_visible = false;
+            }
+            form = target;
+        }
+        form
+    }
+
     // Every ordinary lexical binding, definition, alias and explicit refer
     // writes its name outside call-head position. Treat those names as
     // ambiguous throughout the file, even if they occur in unrelated scopes.
     // The basename also covers :keys destructuring and imported class names.
     fn collect(&mut self, form: &'a Form) -> bool {
-        match &form.without_metadata().kind {
+        let form = self.observe_metadata(form);
+        match &form.kind {
             Kind::Symbol(name) | Kind::Keyword(name) => {
+                if self.core_exclusions.is_some()
+                    && self.bare_is_visible
+                    && matches!(form.kind, Kind::Symbol(_))
+                    && namespace_sensitive_value(name)
+                {
+                    // A Var passed as a value can be invoked indirectly (e.g. apply).
+                    self.bare_is_visible = false;
+                }
                 self.possibly_bound.insert(name);
                 if let Some(last) = name.trim_start_matches(':').rsplit(['/', '.']).next() {
                     self.possibly_bound.insert(last);
@@ -139,7 +322,7 @@ impl<'a> WrittenNames<'a> {
                         .iter()
                         .any(|prefix| name.starts_with(prefix))
                 })
-                && let Kind::List(symbols) = &value.without_metadata().kind
+                && let Kind::List(symbols) = &self.observe_metadata(value).kind
             {
                 return symbols.iter().all(|form| self.collect(form));
             }
@@ -151,12 +334,19 @@ impl<'a> WrittenNames<'a> {
         let Some((head, args)) = forms.split_first() else {
             return true;
         };
+        let head = self.observe_metadata(head);
         if let Some(head) = head.symbol() {
             match head.rsplit('/').next().unwrap_or(head) {
-                "alias" | "require" | "use" | "refer" | "refer-clojure" | "ns-unmap"
-                | "ns-unalias" | "intern" | "with-redefs-fn" | "alter-var-root" => return false,
+                name if referral_mutator(name) => return false,
                 "create-ns" | "remove-ns" => self.mutates_namespaces = true,
                 _ => {}
+            }
+            // In particular, single_namespace cannot recognize a renamed qualifier.
+            if self.core_exclusions.is_some()
+                && self.bare_is_visible
+                && namespace_sensitive_value(head)
+            {
+                self.bare_is_visible = false;
             }
         } else if !self.collect(head) {
             return false;
@@ -173,7 +363,13 @@ impl<'a> WrittenNames<'a> {
         if let Some(name) = spelling.strip_prefix(CORE) {
             return (!self.possibly_bound.contains("clojure.core")).then_some(name);
         }
-        (self.bare_is_visible && !spelling.contains('/')).then_some(spelling)
+        (self.bare_is_visible
+            && !spelling.contains('/')
+            && self
+                .core_exclusions
+                .as_ref()
+                .is_none_or(|exclusions| !exclusions.names.contains(spelling)))
+        .then_some(spelling)
     }
 }
 

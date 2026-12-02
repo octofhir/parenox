@@ -262,3 +262,36 @@ fn does_not_enter_referred_shadowed_or_redefined_when_let() {
 "#;
     assert!(sites(source).is_empty());
 }
+
+#[test]
+fn core_exclusions_are_selected_per_jvm_branch() {
+    let source = r#"(ns example
+  #?(:clj (:refer-clojure :exclude [replace])
+     :cljs (:refer-clojure :exclude [reduce])))
+(defn join [& xs]
+  #?(:clj (reduce merge (map identity xs))
+     :cljs (reduce merge xs)))
+"#;
+    for branch in [":clj", ":both", ":cljs"] {
+        let config = Config::from_edn(&format!(
+            "{{:rules {{:reduce-without-init :warning}} :cljc-branches {branch}}}"
+        ))
+        .unwrap();
+        let findings = lint_with_config(source, Language::Cljc, &config);
+        let sites = findings
+            .iter()
+            .map(|finding| {
+                let span = finding.span;
+                &source[span.start.offset..span.end.offset]
+            })
+            .collect::<Vec<_>>();
+        let expected = if branch == ":cljs" {
+            &[][..]
+        } else {
+            &["(reduce merge (map identity xs))"]
+        };
+        assert_eq!(sites, expected, "{branch}");
+    }
+    let excluded = source.replace(":exclude [replace]", ":exclude (reduce)");
+    assert!(findings(&excluded, Language::Cljc).is_empty());
+}

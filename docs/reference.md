@@ -335,6 +335,10 @@ It suggests choosing an initial value and does not rewrite the call.
 Both rules check the input, results and default of a recognized JVM
 `case`, not its literal dispatch labels. In a recognized JVM `when-let`,
 they check the test expression and body, not the binding pattern.
+A single, static `(:refer-clojure :exclude [name ...])` hides only
+the listed unqualified names. It does not hide qualified
+`clojure.core` calls. Other referral shapes and ambiguous names
+remain conservative.
 
 To let those two rules check the body of a project macro, opt in with a
 data-only contract in the same lint file:

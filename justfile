@@ -62,6 +62,10 @@ pilot-navigation-smoke project="playground/clojure-lsp":
 rewrite-thread-smoke reader_source:
     PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp -- --ignored threading_preserves_conditional_table_in_rewrite_clj threading_refactors_an_unquoted_call_in_the_rewrite_clj_pilot
 
+# Verify branch selection on the pinned rewrite-clj reader conditional.
+rewrite-selection-smoke reader_source:
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp expanding_a_reader_conditional_branch_in_the_rewrite_clj_pilot -- --ignored
+
 # Verify lexical semantic tokens on the pinned Malli ClojureScript source.
 malli-cljs-smoke project:
     PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --release --test lsp semantic_tokens_follow_reader_discards_in_the_malli_cljs_pilot -- --ignored

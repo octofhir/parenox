@@ -106,11 +106,15 @@ fn enclosing_ranges(root: &SyntaxNode, offset: usize) -> Vec<Bytes<usize>> {
             // Inside whitespace or at a delimiter, keep the existing behavior.
             token = left;
         }
+        let span = token.text_range();
+        let anchor = usize::from(span.start())..usize::from(span.end());
         if !matches!(token.kind(), Whitespace | Comma) {
-            let span = token.text_range();
-            include(usize::from(span.start())..usize::from(span.end()));
+            include(anchor.clone());
         }
         for node in token.parent_ancestors().take_while(|node| node != root) {
+            if let Some(branch) = conditional_branch(&node, &anchor) {
+                include(branch);
+            }
             if let Some(inner) = delimited_contents(&node) {
                 include(inner);
             }
@@ -119,6 +123,76 @@ fn enclosing_ranges(root: &SyntaxNode, offset: usize) -> Vec<Bytes<usize>> {
         }
     }
     ranges
+}
+
+fn conditional_branch(table: &SyntaxNode, anchor: &Bytes<usize>) -> Option<Bytes<usize>> {
+    use SyntaxKind::*;
+
+    if table.kind() != List
+        || table.first_child_or_token()?.kind() != OpenParen
+        || table.last_child_or_token()?.kind() != CloseParen
+    {
+        return None;
+    }
+    let node = table.parent().filter(|node| node.kind() == Conditional)?;
+    let marker = node.first_child_or_token()?.into_token()?;
+    let splicing = match marker.text() {
+        "#?" => false,
+        "#?@" => true,
+        _ => return None,
+    };
+    let parts = table
+        .children_with_tokens()
+        .skip(1)
+        .take_while(|part| part.kind() != CloseParen);
+    // A discarded conditional can consume the next written operand when
+    // it has no selected branch. A simple discard (including #_"…") is safe.
+    if parts.clone().any(|part| {
+        part.kind() == Discard
+            && part.into_node().is_some_and(|discard| {
+                discard
+                    .descendants_with_tokens()
+                    .any(|child| matches!(child.kind(), Conditional | Error | ErrorToken))
+            })
+    }) {
+        return None;
+    }
+    let mut forms = parts.filter(|part| !part.kind().is_trivia() && part.kind() != Discard);
+    let mut branch = None;
+    while let Some(feature) = forms.next() {
+        let feature = feature.into_token()?;
+        let value = forms.next()?;
+        // A nested reader prefix can consume, omit or splice a direct
+        // operand. Only group tables of visibly complete feature/value pairs.
+        if feature.kind() != Keyword
+            || matches!(feature.text(), ":else" | ":none")
+            || splicing && !matches!(value.kind(), List | Vector)
+            || !matches!(
+                value.kind(),
+                List | Vector
+                    | Map
+                    | Set
+                    | AnonymousFunction
+                    | Symbol
+                    | Keyword
+                    | String
+                    | Character
+                    | Number
+                    | Boolean
+                    | Nil
+                    | Regex
+                    | SymbolicNumber
+            )
+        {
+            return None;
+        }
+        let start = usize::from(feature.text_range().start());
+        let end = usize::from(value.text_range().end());
+        if start <= anchor.start && anchor.end <= end {
+            branch = Some(start..end);
+        }
+    }
+    branch
 }
 
 fn delimited_contents(node: &SyntaxNode) -> Option<Bytes<usize>> {

@@ -161,6 +161,13 @@ fn does_not_enter_a_referred_macro_or_guess_about_dynamic_namespace_changes() {
 (def x (get-in {} [:ambiguous]))
 "#;
     assert!(paths(source).is_empty());
+
+    let source = r#"(ns example (:refer-clojure :exclude [replace]))
+(remove-ns 'example)
+(get-in {} [:runtime-opaque])
+(clojure.core/get-in {} [:qualified])
+"#;
+    assert_eq!(paths(source), ["[:qualified]"]);
 }
 
 #[test]
@@ -410,4 +417,154 @@ fn threaded_paths_still_inspect_only_the_jvm_branch() {
         };
         assert_eq!(sites, expected, "{branch}");
     }
+}
+
+#[test]
+fn stock_core_exclusion_filters_only_the_written_names() {
+    for exclusions in [
+        "[replace get-in clojure.core]",
+        "(replace get-in clojure.core)",
+    ] {
+        let source = format!(
+            r#"(ns ^:no-doc example (:refer-clojure :exclude {exclusions}))
+(defn edit [m]
+  (let [n (-> m (update-in [:lines] reverse))]
+    [(get-in n [:excluded]) (clojure.core/get-in n [:qualified])]))
+"#
+        );
+        assert_eq!(paths(&source), ["[:lines]", "[:qualified]"], "{exclusions}");
+    }
+    for exclusions in ["[]", "()", "(map)", "(refer replace)"] {
+        let source =
+            format!("(ns example (:refer-clojure :exclude {exclusions})) (get-in {{}} [:known])");
+        assert_eq!(paths(&source), ["[:known]"], "{exclusions}");
+    }
+}
+
+#[test]
+fn other_core_referral_shapes_and_unknown_imports_stay_conservative() {
+    for clauses in [
+        "(:refer-clojure)",
+        "(:refer-clojure :only [get-in])",
+        "(:refer-clojure :rename {update-in edit})",
+        "(:refer-clojure :exclude [replace] :only [get-in])",
+        "(:refer-clojure :exclude [replace] :rename {update-in edit})",
+        "(:refer-clojure :exclude [replace replace])",
+        "(:refer-clojure :exclude [replace]) (:refer-clojure :exclude [get-in])",
+        "(:refer-clojure :exclude [replace]) (:require [fixture.dsl :refer :all])",
+        "(:refer-clojure :exclude [replace]) (:require [fixture.dsl :refer (get-in)])",
+        "(:refer-clojure :exclude [replace]) (:refer fixture.dsl :only [get-in])",
+        "(:refer-clojure :exclude [replace]) (:use [fixture.dsl :only [get-in]])",
+    ] {
+        let source = format!(
+            "(ns example {clauses}) (get-in {{}} [:opaque]) (clojure.core/get-in {{}} [:qualified])"
+        );
+        assert_eq!(paths(&source), ["[:qualified]"], "{clauses}");
+    }
+
+    for malformed in [
+        "(:refer-clojure :exclude reduce)",
+        "(:refer-clojure :exclude [replace] :exclude [update-in])",
+        "(:refer-clojure :exclude [fixture/get-in])",
+        "(:refer-clojure :exclude [replace] :unsupported [])",
+    ] {
+        let source = format!(
+            "(ns example {malformed}) (get-in {{}} [:opaque]) (clojure.core/get-in {{}} [:qualified])"
+        );
+        assert!(paths(&source).is_empty(), "{malformed}");
+    }
+}
+
+#[test]
+fn precise_core_exclusions_keep_other_name_resolution_guards() {
+    let source = r#"(ns example (:refer-clojure :exclude [replace])
+  (:require [fixture.dsl :refer [retrieve save] :rename {retrieve get-in save with-meta}]))
+(get-in {} [:renamed])
+(with-meta (assoc-in {} [:inside-renamed-macro] true) nil)
+(let [update-in identity]
+  (update-in {} [:local] inc)
+  (clojure.core/update-in {} [:qualified] inc))
+(assoc-in {} [:not-excluded] true)
+"#;
+    assert_eq!(paths(source), ["[:qualified]", "[:not-excluded]"]);
+
+    for excluded in ["replace", "get-in"] {
+        let source = format!(
+            r#"(ns example (:refer-clojure :exclude [{excluded}]) (:require [fixture.dsl :refer [get-in]]))
+(get-in {{}} [:referred])
+(update-in {{}} [:unrelated] inc)
+(clojure.core/get-in {{}} [:core-qualified])
+"#
+        );
+        assert_eq!(
+            paths(&source),
+            ["[:unrelated]", "[:core-qualified]"],
+            "{excluded}"
+        );
+    }
+
+    let source = r#"(ns example (:refer-clojure :exclude [clojure.core]) (:require [fixture.dsl :as clojure.core]))
+(clojure.core/get-in {} [:redirected])
+"#;
+    assert!(paths(source).is_empty());
+
+    let source = r#"(ns example (:refer-clojure :exclude [replace]))
+(with-redefs [clojure.core/update-in substitute]
+  (clojure.core/update-in {} [:rebound] inc))
+(update-in {} [:root-guard] inc)
+(get-in {} [:still-core])
+"#;
+    assert_eq!(paths(source), ["[:still-core]"]);
+
+    let source = r#"(ns example (:refer-clojure :exclude [replace]))
+(refer 'fixture.dsl :rename '{retrieve get-in})
+(get-in {} [:runtime-refer])
+(clojure.core/get-in {} [:runtime-opaque])
+"#;
+    assert!(paths(source).is_empty());
+}
+
+#[test]
+fn executable_namespace_metadata_does_not_prove_core_referrals() {
+    for prelude in [
+        "^{:custom (change-namespace-state)} example",
+        "example {:custom (change-namespace-state)}",
+    ] {
+        let source = format!(
+            "(ns {prelude} (:refer-clojure :exclude [replace]))\n\
+             (get-in {{}} [:opaque]) (clojure.core/get-in {{}} [:qualified])"
+        );
+        assert_eq!(paths(&source), ["[:qualified]"], "{prelude}");
+    }
+}
+
+#[test]
+fn executable_body_metadata_and_indirect_mutators_do_not_prove_core_referrals() {
+    for form in [
+        r#"(def ^{:probe (do (ns-unmap *ns* 'get-in) (intern *ns* 'get-in (fn [& _] :replacement)))} marker 1)"#,
+        r#"(def ^{:probe (load-string "(side-effect)")} marker 1)"#,
+        r#"(apply ns-unmap [*ns* (symbol "get-in")]) (apply intern [*ns* (symbol "get-in") (constantly :replacement)])"#,
+        r#"(apply clojure.core/ns-unmap [ns-object (symbol "get-in")])"#,
+        "(.set #'*ns* (find-ns 'exclusion-redirect))",
+        "(core/eval '(side-effect))",
+    ] {
+        let declaration = if form.starts_with("(core/") {
+            "(:require [clojure.core :as core])"
+        } else {
+            ""
+        };
+        let source = format!(
+            "(ns example (:refer-clojure :exclude [replace]) {declaration})\n\
+             {form}\n(get-in {{}} [:opaque])"
+        );
+        assert!(paths(&source).is_empty(), "{form}");
+    }
+
+    let inert = r#"(ns example (:refer-clojure :exclude [replace]))
+(defn ^:private find-key [^String s m]
+  (get-in m [:safe-hints]))
+(def ^{:probe '(ns-unmap *ns* 'get-in)} marker 1)
+(get-in {} [:after-quoted-data])
+"#;
+    assert_eq!(paths(inert), ["[:safe-hints]", "[:after-quoted-data]"]);
 }

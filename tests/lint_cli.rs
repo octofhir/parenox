@@ -282,6 +282,58 @@ fn portable_lint_shows_configured_findings_from_both_platforms() {
 }
 
 #[test]
+fn lint_preserves_unexcluded_core_calls_in_the_selected_jvm_branch() {
+    let project = TestDir::new("core exclude branches");
+    let source = b"(ns demo\n\
+                     #?(:clj (:refer-clojure :exclude [get-in])\n\
+                        :cljs (:refer-clojure :exclude [update-in])))\n\
+                   #?(:clj [(get-in m [:excluded])\n\
+                            (-> m (update-in [:jvm] f))\n\
+                            (clojure.core/get-in m [:qualified])]\n\
+                      :cljs [(-> m (update-in [:js] f)) (get-in m [:js-only])])\n";
+    fs::write(project.0.join("app.cljc"), source).unwrap();
+    let flags = [
+        "--config",
+        "lint.edn",
+        "--format",
+        "json",
+        "--fail-level",
+        "error",
+    ];
+    for (branch, expected) in [
+        ("clj", &[(5, 18, 24), (6, 24, 36)][..]),
+        ("cljs", &[][..]),
+        ("both", &[(5, 18, 24), (6, 24, 36)][..]),
+    ] {
+        fs::write(
+            project.0.join("lint.edn"),
+            format!("{{:cljc-branches :{branch} :rules {{:single-key-in :warning}}}}"),
+        )
+        .unwrap();
+        let file = project.lint(&[&flags[..], &["app.cljc"]].concat());
+        let stdin = project.lint_stdin(
+            &[&flags[..], &["--stdin-filename", "app.cljc", "-"]].concat(),
+            source,
+        );
+        assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+        assert_eq!(stdin.status, file.status, "{stdin:?}");
+        assert_eq!(stdin.stdout, file.stdout);
+        let report: Value = serde_json::from_slice(&file.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{branch}: {findings:?}");
+        for (finding, (line, start, end)) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], "app.cljc");
+            assert_eq!(finding["code"], "single-key-in");
+            assert_eq!(finding["level"], "warning");
+            assert_eq!(finding["span"]["start"]["line"], *line);
+            assert_eq!(finding["span"]["start"]["column"], *start);
+            assert_eq!(finding["span"]["end"]["line"], *line);
+            assert_eq!(finding["span"]["end"]["column"], *end);
+        }
+    }
+}
+
+#[test]
 fn only_lints_configured_macro_suffixes_when_the_model_is_explicit() {
     let project = TestDir::new("macro lint model");
     let source = "(ns sample (:require [example.wrapper :as w]))\n\

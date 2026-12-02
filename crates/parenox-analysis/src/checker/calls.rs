@@ -1523,6 +1523,7 @@ impl<'model> Checker<'model> {
                 resolved,
                 "clojure.core/count"
                     | "clojure.core/first"
+                    | "clojure.core/last"
                     | "clojure.core/nth"
                     | "clojure.core/aget"
                     | "clojure.core/aset"
@@ -2060,8 +2061,8 @@ impl<'model> Checker<'model> {
             }
             "clojure.core/ex-info" => return self.ex_info(args),
             "clojure.core/ex-data" => return self.ex_data(&args[0].0),
-            "clojure.core/seq" | "clojure.core/first" | "clojure.core/next"
-            | "clojure.core/rest" => {
+            "clojure.core/seq" | "clojure.core/first" | "clojure.core/last"
+            | "clojure.core/next" | "clojure.core/rest" => {
                 return self.sequence_call(name, &args[0].0, args[0].1);
             }
             "clojure.core/keys" | "clojure.core/vals" => {
@@ -2527,6 +2528,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/subvec"
             | "clojure.core/seq"
             | "clojure.core/first"
+            | "clojure.core/last"
             | "clojure.core/next"
             | "clojure.core/rest"
             | "clojure.core/keys"
