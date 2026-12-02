@@ -54,9 +54,9 @@ pilot-format-smoke project="playground/clojure-lsp":
 pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
 
-# Compare the opt-in unused-alias rule against a supplied clj-kondo.
+# Compare exact warnings for two shared rules with a supplied clj-kondo.
 pilot-lint-smoke kondo project="playground/clojure-lsp":
-    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli unused_alias_matches_clj_kondo -- --ignored
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli shared_lint_rules_match_clj_kondo -- --ignored
 
 # Report advertised Clojure LSP capabilities and commands missing in Parenox.
 lsp-parity reference="clojure-lsp" mode="report":

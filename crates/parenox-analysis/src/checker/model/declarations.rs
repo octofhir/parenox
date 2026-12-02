@@ -1356,6 +1356,61 @@ impl Declarations {
         uses_spec_composition
     }
 
+    /// Ordering edges for the narrow case where the only function body is a
+    /// direct call to the stock case macro. Leave the broader reference list
+    /// intact for navigation and interface invalidation.
+    pub(crate) fn dependencies_without_case_literals(&self, forms: &[Form]) -> Option<Vec<String>> {
+        let [namespace, definition] = forms else {
+            return None;
+        };
+        let Kind::List(definition_forms) = &definition.kind else {
+            return None;
+        };
+        let [defn, name, params, body] = definition_forms.as_slice() else {
+            return None;
+        };
+        let Kind::List(case_forms) = &body.kind else {
+            return None;
+        };
+        let [case, input, clauses @ ..] = case_forms.as_slice() else {
+            return None;
+        };
+        if !matches!(&name.kind, Kind::Symbol(_))
+            || !matches!(&params.kind, Kind::Vector(params) if params.iter().all(|param| {
+                matches!(&param.kind, Kind::Symbol(name) if name != "&")
+            }))
+            || !matches!(&case.kind, Kind::Symbol(name) if name == "clojure.core/case")
+            || self.names.resolve_parts("clojure.core/case") != ("clojure.core", "case")
+            || !self.is_unshadowed_core_operator(forms, defn, "defn")
+            || !self.has_static_requirements(forms)
+            || self.has_unchecked_dispatch(definition.span)
+        {
+            return None;
+        }
+
+        let (pairs, fallback) = clauses.as_chunks::<2>();
+        let mut dependencies: BTreeSet<_> = self
+            .names
+            .required_libraries
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut collect = |symbol| {
+            dependencies.insert(self.names.resolve_parts(symbol).0);
+            true
+        };
+        for form in [namespace, defn, name, params, case, input]
+            .into_iter()
+            .chain(pairs.iter().map(|[_, result]| result))
+            .chain(fallback)
+        {
+            symbols_match(form, &mut collect);
+        }
+        dependencies.remove(self.namespace());
+        (dependencies.len() < self.dependencies.len())
+            .then(|| dependencies.into_iter().map(str::to_owned).collect())
+    }
+
     fn read_unmodeled_call(&mut self, index: usize, op: &str, span: Span) {
         self.unmodeled_calls.push(index);
         self.error(

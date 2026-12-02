@@ -1,4 +1,26 @@
-# Checker benchmarks
+# Parenox benchmarks
+
+## Linting with the same two rules
+
+On Clojure LSP `1e93ac5`, both tools checked the same 127 `.clj` files with
+only `unused-alias` and `docstring-leading-trailing-whitespace` enabled.
+Both reported exactly two warnings with matching paths, rule IDs, levels
+and start/end positions. Run `just pilot-lint-smoke /path/to/clj-kondo`
+against the pinned checkout to reproduce the comparison of findings.
+
+On macOS arm64, native release Parenox `2f44f04` took 40.32 ms p50 and
+42.71 ms p95; native clj-kondo `2026.10.26` took 939.74 and 978.06 ms.
+These are 30 fresh processes per tool in alternating order after two
+warm-up rounds. The filesystem was warm and JSON traveled through pipes.
+clj-kondo used `--repro`, `--cache false`, an empty config directory and
+`:linters ^:replace` with the two selected rules. These numbers do not
+compare the default rules or prove equivalent lint coverage.
+
+In a separate comparison before and after the `unused-alias` scan change,
+preloaded inputs went through the Rust linter API without subprocesses
+or file I/O. Across eight alternating pairs of 20 scans per revision,
+the median of per-run p50s was 30.85 → 30.36 ms. Findings matched exactly,
+including messages. This sample did not measure `.cljc` with branches.
 
 ## Shared namespace
 

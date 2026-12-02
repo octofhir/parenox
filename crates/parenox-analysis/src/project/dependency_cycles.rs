@@ -1,4 +1,27 @@
-//! Strongly connected components in the part of the graph blocked during scheduling.
+//! Namespace scheduling and strongly connected components in the blocked graph.
+
+use std::collections::VecDeque;
+
+pub(super) fn schedule(
+    consumers: &[Vec<usize>],
+    pending: &mut [usize],
+    built: &mut [bool],
+    order: &mut Vec<usize>,
+) {
+    let mut ready: VecDeque<_> = (0..pending.len())
+        .filter(|&index| pending[index] == 0 && !built[index])
+        .collect();
+    while let Some(index) = ready.pop_front() {
+        built[index] = true;
+        order.push(index);
+        for &consumer in &consumers[index] {
+            pending[consumer] -= 1;
+            if pending[consumer] == 0 {
+                ready.push_back(consumer);
+            }
+        }
+    }
+}
 
 pub(super) struct BlockedDependencies {
     pub(super) dependencies: Vec<Vec<usize>>,

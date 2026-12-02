@@ -15,12 +15,16 @@ pub(super) fn check(
     select_level: impl FnOnce(Option<&[Form]>) -> Option<Level>,
     findings: &mut Vec<Finding>,
 ) {
-    let Some(mut aliases) = clj.or(cljs).and_then(branch_aliases) else {
+    let cross_dialect = matches!(language, Language::Cljc) && source.contains("#?");
+    let Some(mut aliases) = clj
+        .or(cljs)
+        .and_then(|forms| branch_aliases(forms, cross_dialect))
+    else {
         return;
     };
     // A preserved read can see selectors the two understood dialects omit.
     // Without a dispatch marker there are no conditionals to resolve.
-    let level = if matches!(language, Language::Cljc) && source.contains("#?") {
+    let level = if cross_dialect {
         let Ok(preserved) = reader::read_with(source, Conditionals::Preserve) else {
             return;
         };
@@ -40,7 +44,7 @@ pub(super) fn check(
         let Some(level) = select_level(Some(&other)) else {
             return;
         };
-        let Some(other) = branch_aliases(&other) else {
+        let Some(other) = branch_aliases(&other, true) else {
             return;
         };
         for (start, alias) in other {
@@ -80,9 +84,9 @@ struct Alias {
     used: bool,
 }
 
-fn branch_aliases(forms: &[Form]) -> Option<BTreeMap<usize, Alias>> {
+fn branch_aliases(forms: &[Form], cross_dialect: bool) -> Option<BTreeMap<usize, Alias>> {
     let (_, clauses, body) = leading_namespace(forms)?;
-    let mut aliases = BTreeMap::<&str, &Form>::new();
+    let mut aliases = BTreeMap::<&str, (Span, bool)>::new();
     for clause in clauses {
         let Kind::List(items) = &clause.without_metadata().kind else {
             return None;
@@ -92,7 +96,7 @@ fn branch_aliases(forms: &[Form]) -> Option<BTreeMap<usize, Alias>> {
             ":require" | ":require-macros" => {
                 for spec in specs {
                     if let Some((name, form)) = declared_alias(spec)?
-                        && aliases.insert(name, form).is_some()
+                        && aliases.insert(name, (form.span, false)).is_some()
                     {
                         return None;
                     }
@@ -108,26 +112,30 @@ fn branch_aliases(forms: &[Form]) -> Option<BTreeMap<usize, Alias>> {
         return Some(BTreeMap::new());
     }
 
-    let mut aliases: BTreeMap<_, _> = aliases
-        .into_iter()
-        .map(|(name, form)| (name, (form.span, false)))
-        .collect();
-    if !visit_all(body, &mut |form| {
+    let mut unused = aliases.len();
+    let scanned = visit_all(body, &mut |form| {
         if dynamic_namespace(form) {
             return false;
         }
         if let Some(prefix) = alias_prefix(form)
             && let Some((_, used)) = aliases.get_mut(prefix)
+            && !*used
         {
             *used = true;
+            unused -= 1;
         }
-        true
-    }) {
-        return None;
+        cross_dialect || unused != 0
+    });
+    if !scanned {
+        // If no warning is possible, a single-branch scan can stop early.
+        // Portable sources still need the dynamic-namespace guard in both
+        // branches, even if this branch used every alias.
+        return (!cross_dialect && unused == 0).then(BTreeMap::new);
     }
     Some(
         aliases
             .into_iter()
+            .filter(|(_, (_, used))| cross_dialect || !used)
             .map(|(name, (span, used))| {
                 (
                     span.start.offset,

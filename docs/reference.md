@@ -55,6 +55,12 @@ operation inside the callback.
 For a nested argument mismatch, `mismatch_path` describes the failing field
 or element. Literal maps and vectors can locate the exact value in source.
 Computed arguments retain their range and report the failing path in a note.
+`PNX9005` marks files blocked by a cycle in the analysis dependency graph.
+That graph includes both explicit loads such as `:require` and inferred
+source references. The diagnostic points at a load when a site is known;
+otherwise its note says that no explicit load site was recorded. A cycle
+in the analysis graph does not by itself prove a Clojure load cycle.
+
 A call with a definite argument mismatch has an unknown result type.
 Signature help shows the expected arguments and declared result for that call.
 A call target that can be nil because no `cond` test matched reports the

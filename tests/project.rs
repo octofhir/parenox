@@ -3055,6 +3055,24 @@ fn cycle_diagnostics_distinguish_members_from_blocked_namespaces() {
         "b"
     );
     assert_eq!(finding.notes, ["Dependency b is in the same cycle."]);
+    let inferred = report
+        .files
+        .iter()
+        .find(|file| file.path == "inferred.clj")
+        .unwrap();
+    let finding = inferred
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "PNX9005")
+        .unwrap();
+    assert_eq!(finding.span.start.line, 1);
+    assert_eq!(
+        finding.notes,
+        [
+            "Dependency other-a could not be checked.",
+            "No explicit load site was recorded for this dependency.",
+        ]
+    );
 
     let mut edited = sources;
     edited[3].source = "(ns b (:require [independent]))";
@@ -3090,7 +3108,13 @@ fn cycle_diagnostics_distinguish_members_from_blocked_namespaces() {
         &sources[7].source[finding.span.start.offset..finding.span.end.offset],
         "inferred"
     );
-    assert_eq!(finding.notes, ["Dependency other-a could not be checked."]);
+    assert_eq!(
+        finding.notes,
+        [
+            "Dependency other-a could not be checked.",
+            "No explicit load site was recorded for this dependency.",
+        ]
+    );
 }
 
 #[test]

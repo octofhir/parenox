@@ -283,8 +283,8 @@ fn portable_lint_shows_configured_findings_from_both_platforms() {
 
 #[test]
 #[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
-fn unused_alias_matches_clj_kondo_on_the_pinned_clojure_lsp_sources() {
-    let project = TestDir::new("unused alias pilot");
+fn shared_lint_rules_match_clj_kondo_on_the_pinned_clojure_lsp_sources() {
+    let project = TestDir::new("shared lint pilot");
     let pilot = PathBuf::from(std::env::var_os("PARENOX_LINT_PILOT").expect("PARENOX_LINT_PILOT"));
     let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
         .canonicalize()
@@ -292,7 +292,12 @@ fn unused_alias_matches_clj_kondo_on_the_pinned_clojure_lsp_sources() {
     let config = project.0.join("lint.edn");
     let kondo_config = project.0.join("kondo");
     fs::create_dir(&kondo_config).unwrap();
-    fs::write(&config, "{:rules {:unused-alias :warning}}").unwrap();
+    fs::write(
+        &config,
+        "{:rules {:empty-do :off :identical-if-literals :off
+                  :unused-alias :warning :docstring-leading-trailing-whitespace :warning}}",
+    )
+    .unwrap();
     let roots = ["lib/src", "lib/test", "cli/src", "cli/test"];
 
     let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
@@ -312,53 +317,80 @@ fn unused_alias_matches_clj_kondo_on_the_pinned_clojure_lsp_sources() {
     assert_eq!(ours.status.code(), Some(0), "{ours:?}");
     let theirs = Command::new(kondo)
         .current_dir(&pilot)
-        .args(["--config-dir"])
+        .args(["--repro", "--config-dir"])
         .arg(&kondo_config)
         .args([
             "--cache",
             "false",
             "--config",
-            "{:output {:format :json} :linters {:unused-alias {:level :warning}}}",
+            "{:output {:format :json}
+              :linters ^:replace {:unused-alias {:level :warning}
+                                  :docstring-leading-trailing-whitespace {:level :warning}}}",
             "--lint",
         ])
         .args(roots)
         .output()
         .unwrap();
-    assert!(matches!(theirs.status.code(), Some(2 | 3)), "{theirs:?}");
+    assert_eq!(theirs.status.code(), Some(2), "{theirs:?}");
     let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
     let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
-    let ours: Vec<_> = ours["findings"]
+    let mut ours: Vec<_> = ours["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["code"] == "unused-alias")
         .map(|finding| {
             (
                 finding["path"].as_str().unwrap(),
+                finding["code"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
                 finding["span"]["start"]["line"].as_u64().unwrap(),
                 finding["span"]["start"]["column"].as_u64().unwrap(),
+                finding["span"]["end"]["line"].as_u64().unwrap(),
                 finding["span"]["end"]["column"].as_u64().unwrap(),
             )
         })
         .collect();
-    let theirs: Vec<_> = theirs["findings"]
+    let mut theirs: Vec<_> = theirs["findings"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|finding| finding["type"] == "unused-alias")
         .map(|finding| {
             (
                 finding["filename"].as_str().unwrap(),
+                finding["type"].as_str().unwrap(),
+                finding["level"].as_str().unwrap(),
                 finding["row"].as_u64().unwrap(),
                 finding["col"].as_u64().unwrap(),
+                finding["end-row"].as_u64().unwrap(),
                 finding["end-col"].as_u64().unwrap(),
             )
         })
         .collect();
+    ours.sort_unstable();
+    theirs.sort_unstable();
     assert_eq!(ours, theirs);
     assert_eq!(
         ours,
-        [("lib/src/clojure_lsp/feature/signature_help.clj", 7, 28, 34)]
+        [
+            (
+                "lib/src/clojure_lsp/feature/signature_help.clj",
+                "unused-alias",
+                "warning",
+                7,
+                28,
+                7,
+                34
+            ),
+            (
+                "lib/src/clojure_lsp/shared.clj",
+                "docstring-leading-trailing-whitespace",
+                "warning",
+                109,
+                3,
+                109,
+                42
+            ),
+        ]
     );
 }
 

@@ -90,3 +90,25 @@ fn recognizes_clojurescript_module_and_macro_aliases() {
         "react"
     );
 }
+
+#[test]
+fn an_all_used_branch_still_checks_for_namespace_changes_in_portable_files() {
+    let source = r#"(ns demo
+  (:require [common :as shared]
+            #?(:cljs [other :as browser])))
+#?(:clj (do (shared/use) (ns-aliases *ns*))
+   :cljs (shared/use))
+"#;
+    assert!(checks(source, Language::Cljc).is_empty());
+
+    let source = source.replace("(ns-aliases *ns*)", "nil");
+    let findings = checks(&source, Language::Cljc);
+    let [unused] = &findings[..] else {
+        panic!("{findings:?}");
+    };
+    assert_eq!(unused.code, Code::UnusedAlias);
+    assert_eq!(
+        &source[unused.span.start.offset..unused.span.end.offset],
+        "browser"
+    );
+}
