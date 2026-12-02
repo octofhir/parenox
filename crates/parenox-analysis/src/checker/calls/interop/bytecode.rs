@@ -304,12 +304,18 @@ impl Checker<'_> {
                     .split_once(')')
                     .is_some_and(|(_, suffix)| suffix == result))
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
-            ..Value::new(method_result_type(
-                class,
-                method,
-                result,
-                !instance && exact_class,
-            ))
+            ..Value::new(
+                if instance
+                    && class == "java.net.URI"
+                    && method.name == "toString"
+                    && method.descriptor.as_ref() == "()Ljava/lang/String;"
+                {
+                    // URI is final and its text is never null on a normal return.
+                    Type::String
+                } else {
+                    method_result_type(class, method, result, !instance && exact_class)
+                },
+            )
         }
     }
 

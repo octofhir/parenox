@@ -768,3 +768,114 @@ fn unsuccessful_release_keeps_extern_and_source_overlays_for_later_refreshes() {
     let reloaded = client.result(json!({"op":"refresh_project"}));
     assert_eq!(reloaded["files"][0]["diagnostics"][0]["code"], "PNX2322");
 }
+
+#[cfg(unix)]
+#[test]
+fn disk_sessions_accept_source_paths_through_the_opened_root_alias() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("root path alias");
+    let root = fixture.0.join("project");
+    let alias = fixture.0.join("symbolic project");
+    let source = root.join("src");
+    let app = root.join("./src/app.clj");
+    let alias_app = alias.join("src/app.clj");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(root.join("deps.edn"), r#"{:paths ["./src"]}"#).unwrap();
+    fs::write(&app, "(ns app) (def value 1)").unwrap();
+    symlink(&root, &alias).unwrap();
+
+    let mut client = Client::start();
+    let open = client.result(json!({"op":"open_project", "root": alias}));
+    let src_hash = &open["files"][0]["source_hash"];
+    assert_eq!(open["files"][0]["path"], json!(app));
+    assert_eq!(open["files"].as_array().unwrap().len(), 1);
+
+    let buffer = "(ns app) (def value 2) (defn view [] value)";
+    let updated = client.result(json!({
+        "op":"update", "changes":[{"path": alias_app, "source": buffer}]
+    }));
+    assert_eq!(updated["files"].as_array().unwrap().len(), 1, "{updated}");
+    assert_eq!(updated["files"][0]["path"], json!(app));
+    assert_ne!(&updated["files"][0]["source_hash"], src_hash);
+    let request =
+        |op| json!({"op":op, "path": alias_app, "offset": buffer.rfind("value").unwrap()});
+    assert_eq!(client.result(request("definition"))["path"], json!(app));
+    assert_eq!(client.result(request("hover"))["name"], "app/value");
+    assert_eq!(fs::read_to_string(&app).unwrap(), "(ns app) (def value 1)");
+
+    let invalid = client.send(json!({
+        "op":"update", "changes":[{"path": alias_app, "source": buffer}], "remove":[app]
+    }));
+    assert_eq!(invalid["error"]["code"], "invalid_request", "{invalid}");
+    let retained = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(
+        retained["files"][0]["source_hash"],
+        updated["files"][0]["source_hash"]
+    );
+    let released =
+        client.result(json!({"op":"refresh_project", "release":[alias.join("src/./app.clj")]}));
+    assert_eq!(&released["files"][0]["source_hash"], src_hash);
+
+    // Opening a snapshot discards the disk alias and keeps both labels distinct.
+    let snapshot = client.result(json!({
+        "op":"open", "files":[{"path": app, "source":"(ns app)"}]
+    }));
+    assert_eq!(snapshot["files"].as_array().unwrap().len(), 1);
+    let updated = client.result(json!({
+        "op":"update", "changes":[{"path": alias_app, "source":"(ns other)"}]
+    }));
+    assert_eq!(updated["files"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_aliased_virtual_source_keeps_its_identity_when_saved_removed_or_released() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new("alias virtual source");
+    let alias = fixture.0.join("alias");
+    let root = fixture.0.join("project");
+    let app = root.join("src/app.clj");
+    let draft = root.join("src/new/draft.cljc");
+    let alias_draft = alias.join("src/new/draft.cljc");
+    fs::create_dir_all(app.parent().unwrap()).unwrap();
+    fs::write(root.join("deps.edn"), r#"{:paths ["./src"]}"#).unwrap();
+    fs::write(&app, "(ns app)").unwrap();
+    symlink(&root, &alias).unwrap();
+
+    let mut client = Client::start();
+    client.result(json!({"op":"open_project", "root":alias}));
+    let created = client.result(json!({
+        "op":"update", "changes":[{"path":alias_draft, "source":"(ns new.draft) (def value :buffer)"}]
+    }));
+    assert_eq!(created["files"][1]["path"], json!(draft));
+    assert!(!draft.exists());
+
+    fs::create_dir(draft.parent().unwrap()).unwrap();
+    fs::write(&draft, "(ns new.draft) (def value :disk)").unwrap();
+    let saved = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(saved["files"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        saved["files"][1]["source_hash"],
+        created["files"][1]["source_hash"]
+    );
+
+    let removed = client.result(json!({"op":"update", "remove":[alias_draft]}));
+    assert_eq!(removed["files"].as_array().unwrap().len(), 1);
+    let retained = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(retained["files"].as_array().unwrap().len(), 1);
+    let released = client.result(json!({"op":"refresh_project", "release":[draft]}));
+    assert_eq!(
+        released["files"][1]["path"],
+        json!(root.join("./src/new/draft.cljc"))
+    );
+    assert_ne!(
+        released["files"][1]["source_hash"],
+        created["files"][1]["source_hash"]
+    );
+    assert_eq!(
+        fs::read_to_string(draft).unwrap(),
+        "(ns new.draft) (def value :disk)"
+    );
+}

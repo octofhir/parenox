@@ -306,6 +306,10 @@ it does not combine names across library specifications or branches.
 `docstring-leading-trailing-whitespace` is off by default. It marks
 leading or trailing whitespace in explicit top-level docstrings, not
 indentation inside the docstring or `:doc` metadata.
+Enable `single-key-in` to find written one-element vector paths in
+recognized JVM `get-in`, `assoc-in`, and `update-in` calls. It skips
+unknown macro arguments and names that might shadow core. It suggests
+the simpler call but does not apply a rewrite.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
@@ -1399,8 +1403,9 @@ For example,
 A misspelled member can suggest a nearby name. With only a hint, a missing
 method leaves a coverage warning because the JVM can fall back to reflection.
 A hint also does not erase the possible nil from `java.util.Map.get`.
-A resolved `java.util.regex.Matcher/quoteReplacement(String)` returns a
-non-nil string on success; the call can still throw.
+Resolved `java.util.regex.Matcher/quoteReplacement(String)` and
+`java.net.URI.toString()` return non-nil strings on success. A nil
+argument or receiver can still throw, respectively.
 
 The checker also reads public Java fields, such as `Integer/MAX_VALUE`
 and `(.-x (Point. 1 2))` after importing `java.awt.Point`. A bare member
@@ -1852,7 +1857,9 @@ project, a buffer has no project context.
   The `change-coll` command takes `[uri, line, character, type]`.
   When converting to a set, Parenox separates `#{` from a preceding
   token that would otherwise consume `#`. It skips replacements with
-  reader errors on supported branches.
+  reader errors on supported branches. The branch table of a reader
+  conditional stays a list, and a collection directly spliced by `#?@`
+  can only be changed to a list or vector.
 - **Move all expressions to get/get-in** combines nested keyword lookups,
   resolved core `get` calls and `get-in` calls with vector paths. Invoke
   the action or `get-in-all` with `[uri, line, character]` at the opening
@@ -2304,8 +2311,11 @@ contents, not patches.
   for a resolved classpath. `refresh_project` reloads disk while
   retaining unsaved overlays and extern overrides. After saving or
   discarding edits, pass `"release":["/absolute/path/to/file.clj"]` to use
-  disk contents again for those paths. For disk files, use the paths
-  reported by `open_project`. For virtual files, use the paths from `update`.
+  disk contents again for those paths. Disk-backed sessions accept source
+  paths under the absolute root passed to `open_project`, even if that root
+  is a symlink. Edits and queries refer to the same file as the path in the
+  report. Use the reported path for other aliases or paths with `..`.
+  In-memory sessions created with `open` use paths as written.
   Pass `"release_externs":true` to restore the externs configured on disk.
   If the reload fails, the current snapshot and all overlays are kept.
 - `definition` and `hover` use a zero-based UTF-8 byte offset.

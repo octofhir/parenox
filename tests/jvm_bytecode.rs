@@ -1273,6 +1273,70 @@ fn matcher_quote_replacement_returns_a_non_nil_string() {
 }
 
 #[test]
+fn uri_to_string_returns_a_non_nil_string_without_changing_virtual_paths() {
+    let classes = Classpath::new("jvm-uri-string");
+    classes.write(
+        "java/net/URI",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (
+                0x0001,
+                "<init>",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+            ),
+            (0x0001, "toString", "()Ljava/lang/String;"),
+        ],
+    );
+    classes.write(
+        "java/nio/file/Path",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0401, "toString", "()Ljava/lang/String;")],
+    );
+    let source = include_str!("fixtures/jvm-uri-string.clj");
+    let report = classes.session().check("jvm_uri_string.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["(.toString path)", "uri"],
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 4);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn uri_string_matches_the_pinned_clojure_jvm() {
+    let oracle = r#"(do
+      (assert (= "1.13.0-alpha11" (clojure-version)))
+      (assert (= "zipfile:///tmp/test%20file.jar::src/core.clj"
+                 (first (jvm-uri-string/archive-uri "/tmp/test file.jar" "src/core.clj"))))
+      (assert (try (jvm-uri-string/virtual-path-string
+                     (reify java.nio.file.Path (toString [_] nil)))
+                   false
+                   (catch NullPointerException _ true)))
+      (assert (try (jvm-uri-string/nil-uri-receiver)
+                   false
+                   (catch NullPointerException _ true))))"#;
+    let output = Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "-M",
+            "-i",
+            "tests/fixtures/jvm-uri-string.clj",
+            "-e",
+            oracle,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn java_results_feed_chains_without_erasing_nil_or_compiler_dispatch() {
     let classes = Classpath::new("jvm-chains");
     classes.write(

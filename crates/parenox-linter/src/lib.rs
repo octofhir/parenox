@@ -5,6 +5,7 @@ mod docstrings;
 mod jvm_forms;
 mod namespace_aliases;
 mod namespace_declaration;
+mod single_key_in;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
@@ -47,6 +48,7 @@ pub enum Code {
     UnusedAlias,
     DuplicateRefer,
     DocstringLeadingTrailingWhitespace,
+    SingleKeyIn,
     ReaderError,
     ReaderUnsupported,
 }
@@ -64,6 +66,7 @@ impl Code {
         Self::UnusedAlias,
         Self::DuplicateRefer,
         Self::DocstringLeadingTrailingWhitespace,
+        Self::SingleKeyIn,
         Self::ReaderError,
         Self::ReaderUnsupported,
     ];
@@ -80,6 +83,7 @@ impl Code {
             Self::UnusedAlias => "unused-alias",
             Self::DuplicateRefer => "duplicate-refer",
             Self::DocstringLeadingTrailingWhitespace => "docstring-leading-trailing-whitespace",
+            Self::SingleKeyIn => "single-key-in",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
         }
@@ -144,6 +148,14 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
     if let Some((forms, _)) = &clj {
         lint.visit_all(forms);
         jvm_forms::check(forms, rules, &mut lint.findings);
+        if let Some(level) = rules.level(Code::SingleKeyIn) {
+            let before = lint.findings.len();
+            single_key_in::check(forms, level, &mut lint.findings);
+            if lint.findings.len() != before {
+                lint.findings
+                    .sort_by_key(|finding| finding.span.start.offset);
+            }
+        }
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);
@@ -366,31 +378,7 @@ impl Linter<'_> {
     }
 
     fn visit_fn(&mut self, args: &[Form]) {
-        let args = strip_first(args, |form| form.symbol().is_some());
-        if args.first().is_some_and(|form| form.vector().is_some()) {
-            self.visit_fn_arity(args);
-        } else {
-            for arity in args {
-                if let Kind::List(clause) = &arity.without_metadata().kind {
-                    self.visit_fn_arity(clause);
-                }
-            }
-        }
-    }
-
-    fn visit_fn_arity(&mut self, args: &[Form]) {
-        if let Some((parameters, body)) = args.split_first()
-            && parameters.vector().is_some()
-        {
-            // Skip the pre/post condition map in a function signature. A
-            // single map expression, however, is the actual return value.
-            let body = if body.len() > 1 {
-                strip_first(body, |form| form.map().is_some())
-            } else {
-                body
-            };
-            self.visit_all(body);
-        }
+        function_bodies(args, |body| self.visit_all(body));
     }
 
     fn same_literal(&self, left: &Form, right: &Form) -> bool {
@@ -415,5 +403,32 @@ fn strip_first(forms: &[Form], test: impl FnOnce(&Form) -> bool) -> &[Form] {
     match forms.split_first() {
         Some((head, tail)) if test(head) => tail,
         _ => forms,
+    }
+}
+
+fn function_bodies(args: &[Form], mut visit: impl FnMut(&[Form])) {
+    let args = strip_first(args, |form| form.symbol().is_some());
+    let mut visit_arity = |forms: &[Form]| {
+        if let Some((parameters, body)) = forms.split_first()
+            && parameters.vector().is_some()
+        {
+            // Skip the pre/post condition map in a function signature. A
+            // single map expression, however, is the actual return value.
+            let body = if body.len() > 1 {
+                strip_first(body, |form| form.map().is_some())
+            } else {
+                body
+            };
+            visit(body);
+        }
+    };
+    if args.first().is_some_and(|form| form.vector().is_some()) {
+        visit_arity(args);
+    } else {
+        for arity in args {
+            if let Kind::List(clause) = &arity.without_metadata().kind {
+                visit_arity(clause);
+            }
+        }
     }
 }

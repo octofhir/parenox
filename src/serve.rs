@@ -1,7 +1,8 @@
 //! JSON Lines requests and an optional in-memory project for incremental edits.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, absolute};
 
 use parenox::{ProjectReport, Session, Source, VarInfo};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -132,6 +133,7 @@ struct TrackedProject {
 
 struct DiskState {
     root: PathBuf,
+    root_alias: Option<PathBuf>,
     options: ProjectOptions,
     overlays: BTreeSet<String>,
     externs_overridden: bool,
@@ -157,7 +159,8 @@ impl TrackedProject {
         classpath: Option<String>,
         session: Session,
     ) -> Result<Self, String> {
-        let path = Path::new(root)
+        let requested = absolute(root).map_err(|error| format!("{root}: {error}"))?;
+        let path = requested
             .canonicalize()
             .map_err(|error| format!("{root}: {error}"))?;
         if !path.is_dir() {
@@ -187,6 +190,7 @@ impl TrackedProject {
             .collect();
         tracked.update(Vec::new(), Vec::new(), ExternsChange::Replace(externs))?;
         tracked.disk = Some(DiskState {
+            root_alias: (requested != path).then_some(requested),
             root: path,
             options,
             overlays: BTreeSet::new(),
@@ -195,11 +199,61 @@ impl TrackedProject {
         Ok(tracked)
     }
 
+    fn source_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        let Some(disk) = &self.disk else {
+            return path.into();
+        };
+        let Some(suffix) = disk
+            .root_alias
+            .as_ref()
+            .and_then(|alias| Path::new(path).strip_prefix(alias).ok())
+        else {
+            return path.into();
+        };
+        // Keep reported paths authoritative and let new overlays follow the
+        // same root even before the file or its parent exists on disk.
+        if suffix.as_os_str().is_empty()
+            || self.files.contains_key(path)
+            || disk.overlays.contains(path)
+        {
+            return path.into();
+        }
+        let mut resolved = disk.root.clone();
+        for component in suffix.components() {
+            let Component::Normal(name) = component else {
+                return path.into();
+            };
+            // Pushing a drive prefix would replace the root on Windows.
+            if cfg!(windows)
+                && !matches!(
+                    Path::new(name).components().next(),
+                    Some(Component::Normal(_))
+                )
+            {
+                return path.into();
+            }
+            resolved.push(name);
+        }
+        let label = resolved.to_string_lossy();
+        if self.files.contains_key(label.as_ref()) || disk.overlays.contains(label.as_ref()) {
+            return Cow::Owned(label.into_owned());
+        }
+        // A configured root such as `./src` can appear in disk report keys.
+        self.files
+            .keys()
+            .chain(&disk.overlays)
+            .find(|key| Path::new(key) == resolved)
+            .cloned()
+            .unwrap_or_else(|| label.into_owned())
+            .into()
+    }
+
     fn refresh_disk(
         &mut self,
         release: &BTreeSet<String>,
         release_externs: bool,
     ) -> Result<(), String> {
+        let release: BTreeSet<_> = release.iter().map(|path| self.source_path(path)).collect();
         let disk = self
             .disk
             .as_mut()
@@ -217,7 +271,21 @@ impl TrackedProject {
             externs,
             dependency_externs,
         } = DiskProject::read(settings)?;
-        for path in disk.overlays.iter().filter(|path| !release.contains(*path)) {
+        for path in disk
+            .overlays
+            .iter()
+            .filter(|path| !release.contains(path.as_str()))
+        {
+            if disk.root_alias.is_some()
+                && !files.contains_key(path)
+                && let Some(spelling) = files
+                    .keys()
+                    .find(|key| Path::new(key) == Path::new(path))
+                    .cloned()
+            {
+                // A new virtual file may now exist on disk with a different spelling.
+                files.remove(&spelling);
+            }
             if let Some(source) = self.files.get(path) {
                 files.insert(path.clone(), source.clone());
             } else {
@@ -252,17 +320,27 @@ impl TrackedProject {
         if !retain_externs {
             self.externs = disk_externs;
         }
-        disk.overlays.retain(|path| !release.contains(path));
+        disk.overlays
+            .retain(|path| !release.contains(path.as_str()));
         disk.externs_overridden = retain_externs;
         Ok(())
     }
 
     fn update(
         &mut self,
-        changes: Vec<FileSnapshot>,
-        remove: Vec<String>,
+        mut changes: Vec<FileSnapshot>,
+        mut remove: Vec<String>,
         externs: ExternsChange,
     ) -> Result<(), String> {
+        for path in changes
+            .iter_mut()
+            .map(|file| &mut file.path)
+            .chain(&mut remove)
+        {
+            if let Cow::Owned(resolved) = self.source_path(path) {
+                *path = resolved;
+            }
+        }
         let mut updated = BTreeSet::new();
         for file in &changes {
             if !updated.insert(file.path.as_str()) {
@@ -453,7 +531,9 @@ fn write_tracked(
             Some(project) => write_check(
                 output,
                 request.id,
-                project.session.definition(&request.path, request.offset),
+                project
+                    .session
+                    .definition(&project.source_path(&request.path), request.offset),
             ),
             None => write_error(
                 output,
@@ -467,7 +547,7 @@ fn write_tracked(
                 request.id,
                 project
                     .session
-                    .hover_at(&request.path, request.offset)
+                    .hover_at(&project.source_path(&request.path), request.offset)
                     .map(|hover| HoverResponse {
                         info: hover.info,
                         documentation: hover.documentation,

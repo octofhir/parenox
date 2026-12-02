@@ -35,6 +35,7 @@ The `parenox-linter` crate uses the shared reader. It reports reader failures an
 | `unused-alias` | An explicit namespace alias with no written use as a prefix in the file | `:off` |
 | `duplicate-refer` | A repeated symbol in one `:require` libspec's `:refer` vector | `:off` |
 | `docstring-leading-trailing-whitespace` | Whitespace at either end of an explicit top-level docstring | `:off` |
+| `single-key-in` | A written one-element vector path in known JVM `get-in`, `assoc-in` or `update-in` calls | `:off` |
 
 To override rule levels, run `parenox lint --config lint.edn src` and put one EDN map in `lint.edn`:
 
@@ -90,6 +91,11 @@ With `docstring-leading-trailing-whitespace` enabled, both tools reported
 one warning on those files, at `lib/src/clojure_lsp/shared.clj:109:3–42`
 (exclusive end). Both were silent on the docstring after removing its
 trailing space in a temporary copy.
+
+For `single-key-in`, Parenox and clj-kondo both highlighted
+`lib/src/clojure_lsp/internal_api.clj:32:43–62`. Parenox did not report
+the other three clj-kondo findings: they occur inside test macro calls
+whose argument roles Parenox does not infer.
 
 ## What clj-kondo does
 

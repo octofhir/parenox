@@ -72,7 +72,7 @@ impl Selected {
             || node.last_child_or_token()?.kind() != closing
             || node
                 .parent()
-                .is_some_and(|parent| parent.kind() == NamespacedMap)
+                .is_some_and(|parent| matches!(parent.kind(), NamespacedMap | Conditional))
             || node
                 .descendants_with_tokens()
                 .any(|part| matches!(part.kind(), Error | ErrorToken))
@@ -87,7 +87,9 @@ impl Selected {
     }
 
     fn replacement(&self, source: &str, to: Collection) -> Option<String> {
-        if self.kind == to {
+        if self.kind == to
+            || matches!(to, Collection::Map | Collection::Set) && is_spliced(&self.node)
+        {
             return None;
         }
         let body = &source[self.body_start..usize::from(self.node.text_range().end()) - 1];
@@ -128,6 +130,45 @@ impl Selected {
         }
         Some(replacement)
     }
+}
+
+// A splicing conditional inserts each element of its selected list or vector.
+// Metadata, a nonsplicing conditional and a direct syntax-quote unquote
+// can pass the same value through.
+fn is_spliced(node: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+
+    let mut value = node.clone();
+    while let Some(parent) = value.parent() {
+        match parent.kind() {
+            Metadata if parent.last_child().as_ref() == Some(&value) => value = parent,
+            Unquote
+                if parent
+                    .first_token()
+                    .is_some_and(|mark| mark.kind() == UnquoteMark) =>
+            {
+                let Some(quoted) = parent.parent().filter(|node| node.kind() == SyntaxQuote) else {
+                    return false;
+                };
+                value = quoted;
+            }
+            List => {
+                let Some(conditional) = parent.parent().filter(|node| node.kind() == Conditional)
+                else {
+                    return false;
+                };
+                if conditional
+                    .first_token()
+                    .is_some_and(|mark| mark.text() == "#?@")
+                {
+                    return true;
+                }
+                value = conditional;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub(super) fn edit(

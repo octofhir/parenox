@@ -1,0 +1,246 @@
+//! Single-key paths in known JVM expression positions. No macro expansion.
+
+use std::collections::BTreeSet;
+
+use parenox_frontend::reader::{Form, Kind};
+
+use crate::namespace_declaration::{leading_namespace, single_namespace};
+use crate::{Code, Finding, Level, function_bodies, strip_first};
+
+const CORE: &str = "clojure.core/";
+
+pub(super) fn check(forms: &[Form], level: Level, findings: &mut Vec<Finding>) {
+    let Some((name, clauses, body)) = leading_namespace(forms) else {
+        return;
+    };
+    if name == "clojure.core" || single_namespace(forms).is_none() {
+        return;
+    }
+    let mut names = WrittenNames {
+        bare_is_visible: !clauses.iter().any(unknown_core_imports),
+        ..WrittenNames::default()
+    };
+    if !forms.iter().all(|form| names.collect(form)) {
+        return;
+    }
+    Walk {
+        names,
+        level,
+        findings,
+    }
+    .visit_all(body);
+}
+
+fn unknown_core_imports(clause: &Form) -> bool {
+    let Kind::List(items) = &clause.without_metadata().kind else {
+        return true;
+    };
+    let Some((head, specs)) = items.split_first() else {
+        return true;
+    };
+    match head.keyword() {
+        Some(":use" | ":use-macros" | ":refer" | ":refer-clojure") => true,
+        Some(":require" | ":require-macros") => specs.iter().any(|spec| {
+            spec.vector()
+                .and_then(<[_]>::split_first)
+                .is_some_and(|(_, options)| {
+                    options.as_chunks::<2>().0.iter().any(|[key, value]| {
+                        matches!(key.keyword(), Some(":refer" | ":refer-macros"))
+                            && value.vector().is_none()
+                    })
+                })
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct WrittenNames<'a> {
+    bare_is_visible: bool,
+    possibly_bound: BTreeSet<&'a str>,
+}
+
+impl<'a> WrittenNames<'a> {
+    // Every ordinary lexical binding, definition, alias and explicit refer
+    // writes its name outside call-head position. Treat those names as
+    // ambiguous throughout the file, even if they occur in unrelated scopes.
+    // The basename also covers :keys destructuring and imported class names.
+    fn collect(&mut self, form: &'a Form) -> bool {
+        match &form.without_metadata().kind {
+            Kind::Symbol(name) | Kind::Keyword(name) => {
+                self.possibly_bound.insert(name);
+                if let Some(last) = name.trim_start_matches(':').rsplit(['/', '.']).next() {
+                    self.possibly_bound.insert(last);
+                }
+                true
+            }
+            Kind::List(items) => self.collect_call(items),
+            Kind::AnonymousFunction(f) => self.collect_call(&f.body),
+            Kind::Map(items) | Kind::AutoNamespacedMap { entries: items, .. } => {
+                self.collect_map(items)
+            }
+            Kind::Vector(items) | Kind::Set(items) => items.iter().all(|item| self.collect(item)),
+            Kind::Quote(form)
+            | Kind::SyntaxQuote(form)
+            | Kind::Unquote { form, .. }
+            | Kind::Conditional { form, .. } => self.collect(form),
+            Kind::Tagged(tag, value) => self.collect(tag) && self.collect(value),
+            _ => true,
+        }
+    }
+
+    fn collect_map(&mut self, items: &'a [Form]) -> bool {
+        items.as_chunks::<2>().0.iter().all(|[key, value]| {
+            if !self.collect(key) {
+                return false;
+            }
+            if let Some(key) = key.keyword()
+                && key.rsplit([':', '/']).next().is_some_and(|name| {
+                    ["keys", "strs", "syms"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                })
+                && let Kind::List(symbols) = &value.without_metadata().kind
+            {
+                return symbols.iter().all(|form| self.collect(form));
+            }
+            self.collect(value)
+        })
+    }
+
+    fn collect_call(&mut self, forms: &'a [Form]) -> bool {
+        let Some((head, args)) = forms.split_first() else {
+            return true;
+        };
+        if let Some(head) = head.symbol() {
+            if matches!(
+                head.rsplit('/').next().unwrap_or(head),
+                "alias"
+                    | "require"
+                    | "use"
+                    | "refer"
+                    | "refer-clojure"
+                    | "ns-unmap"
+                    | "ns-unalias"
+                    | "intern"
+                    | "with-redefs"
+                    | "with-redefs-fn"
+                    | "alter-var-root"
+            ) {
+                return false;
+            }
+        } else if !self.collect(head) {
+            return false;
+        }
+        args.iter().all(|form| self.collect(form))
+    }
+
+    fn core_name<'head>(&self, spelling: &'head str) -> Option<&'head str> {
+        if self.possibly_bound.contains(spelling) {
+            return None;
+        }
+        if let Some(name) = spelling.strip_prefix(CORE) {
+            return (!self.possibly_bound.contains("clojure.core")).then_some(name);
+        }
+        (self.bare_is_visible && !spelling.contains('/')).then_some(spelling)
+    }
+}
+
+struct Walk<'a, 'report> {
+    names: WrittenNames<'a>,
+    level: Level,
+    findings: &'report mut Vec<Finding>,
+}
+
+impl Walk<'_, '_> {
+    fn visit_all(&mut self, forms: &[Form]) {
+        for form in forms {
+            self.visit(form);
+        }
+    }
+
+    fn visit(&mut self, form: &Form) {
+        match &form.without_metadata().kind {
+            Kind::List(items) => self.visit_call(items),
+            Kind::AnonymousFunction(f) => self.visit_call(&f.body),
+            Kind::Vector(items)
+            | Kind::Map(items)
+            | Kind::Set(items)
+            | Kind::AutoNamespacedMap { entries: items, .. } => self.visit_all(items),
+            _ => {}
+        }
+    }
+
+    fn visit_call(&mut self, forms: &[Form]) {
+        let Some((head, args)) = forms.split_first() else {
+            return;
+        };
+        let Some(spelling) = head.symbol() else {
+            // A literal keyword is an IFn, not a macro.
+            if head.keyword().is_some() {
+                self.visit_all(args);
+            }
+            return;
+        };
+        // JVM special forms cannot be shadowed by a local or a referred var.
+        match (spelling, args) {
+            ("do", _) | ("if", [_, _] | [_, _, _]) | ("throw", [_]) => {
+                self.visit_all(args);
+                return;
+            }
+            ("def", [name, init]) if name.symbol().is_some() => return self.visit(init),
+            ("def", [name, doc, init]) if name.symbol().is_some() && doc.is_string() => {
+                return self.visit(init);
+            }
+            ("let*" | "loop*", _) => return self.visit_bindings(args),
+            ("fn*", _) => return self.visit_fn(args),
+            _ => {}
+        }
+        // Do not inspect argument data under unknown macros.
+        match (self.names.core_name(spelling), args) {
+            (Some("get-in"), [_, path] | [_, path, _]) => self.path(path, "get"),
+            (Some("assoc-in"), [_, path, _]) => self.path(path, "assoc"),
+            (Some("update-in"), [_, path, _, ..]) => self.path(path, "update"),
+            (Some("let" | "loop"), _) => return self.visit_bindings(args),
+            (Some("fn"), _) => return self.visit_fn(args),
+            (Some("defn" | "defn-"), [name, tail @ ..]) if name.symbol().is_some() => {
+                let tail = strip_first(tail, Form::is_string);
+                return self.visit_fn(strip_first(tail, |form| form.map().is_some()));
+            }
+            (Some("apply"), [_, _, ..])
+            | (Some("when" | "when-not"), [_, ..])
+            | (Some("if-not"), [_, _] | [_, _, _])
+            | (Some("and" | "or"), _) => {}
+            _ => return,
+        }
+        self.visit_all(args);
+    }
+
+    fn visit_bindings(&mut self, forms: &[Form]) {
+        if let Some((bindings, body)) = forms.split_first()
+            && let Some(bindings) = bindings.vector()
+            && let (pairs, []) = bindings.as_chunks::<2>()
+        {
+            for [_, init] in pairs {
+                self.visit(init);
+            }
+            self.visit_all(body);
+        }
+    }
+
+    fn visit_fn(&mut self, forms: &[Form]) {
+        function_bodies(forms, |body| self.visit_all(body));
+    }
+
+    fn path(&mut self, path: &Form, replacement: &str) {
+        // A computed/quoted/metadata-bearing path is outside this rule.
+        if matches!(&path.kind, Kind::Vector(items) if items.len() == 1) {
+            self.findings.push(Finding {
+                code: Code::SingleKeyIn,
+                level: self.level,
+                span: path.span,
+                message: format!("Consider clojure.core/{replacement} for a one-key path"),
+            });
+        }
+    }
+}
