@@ -75,10 +75,21 @@ impl ScriptInput {
 
 #[derive(Default)]
 struct Namespace {
-    vars: BTreeMap<String, Value>,
+    vars: BTreeMap<String, VarRoot>,
     macros: BTreeMap<String, Arc<TemplateMacro>>,
     aliases: BTreeMap<String, Arc<str>>,
     core_exclusions: BTreeSet<String>,
+}
+
+struct VarRoot {
+    value: Value,
+    visibility: Visibility,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    Public,
+    Private,
 }
 
 /// A single evaluator session with its own namespace and var roots.
@@ -254,6 +265,8 @@ impl Engine {
         vm::call_main(self, &bindings, output, deadline, closure.clone(), args).map_err(run_exit)
     }
 
+    // Compiled loads and the entry point do not introduce new source
+    // references, so neither rechecks a Var's visibility.
     fn resolve_global<'a>(
         &'a self,
         namespace: &str,
@@ -264,6 +277,10 @@ impl Engine {
             // Dynamic run bindings are owned by the caller, not by Engine.
             return bindings?.resolve(name);
         }
+        Some(&self.var_root(namespace, name)?.value)
+    }
+
+    fn var_root(&self, namespace: &str, name: &str) -> Option<&VarRoot> {
         self.namespaces.get(namespace)?.vars.get(name)
     }
 
@@ -576,25 +593,43 @@ impl Evaluation<'_, '_, '_> {
     }
 
     fn resolve(&self, name: &str) -> Option<&Value> {
-        let (namespace, local) = symbol_location(name);
-        if namespace.is_none()
-            && let Some((_, value)) = self.locals.iter().rev().find(|(name, _)| name == local)
-        {
+        match symbol_location(name) {
+            (Some(namespace), local) => {
+                self.resolve_global(self.symbol_namespace(namespace), local)
+            }
+            (None, local) => self.resolve_unqualified(local),
+        }
+    }
+
+    fn resolve_unqualified(&self, local: &str) -> Option<&Value> {
+        if let Some((_, value)) = self.locals.iter().rev().find(|(name, _)| name == local) {
             return Some(value);
         }
-        let target = namespace
-            .map(|name| {
-                self.namespace_alias(&self.engine.namespace, name)
-                    .unwrap_or(name)
-            })
-            .unwrap_or(&self.engine.namespace);
-        self.resolve_global(target, local).or_else(|| {
-            if namespace.is_none() && !self.core_excluded(local) {
+        self.resolve_global(&self.engine.namespace, local)
+            .or_else(|| {
+                if self.core_excluded(local) {
+                    return None;
+                }
                 self.script.as_ref()?.bindings.resolve(local)
-            } else {
-                None
-            }
-        })
+            })
+    }
+
+    fn resolve_source_global(
+        &self,
+        namespace: &str,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<&Value>, RunError> {
+        if namespace == "clojure.core" {
+            return Ok(self.resolve_global(namespace, name));
+        }
+        let Some(var) = self.engine.var_root(namespace, name) else {
+            return Ok(None);
+        };
+        if var.visibility == Visibility::Private && namespace != &*self.engine.namespace {
+            return Err(self.error(span, format!("var: #'{namespace}/{name} is not public")));
+        }
+        Ok(Some(&var.value))
     }
 
     fn resolve_global(&self, namespace: &str, name: &str) -> Option<&Value> {
@@ -603,6 +638,11 @@ impl Evaluation<'_, '_, '_> {
             name,
             self.script.as_ref().map(|script| script.bindings),
         )
+    }
+
+    fn symbol_namespace<'a>(&'a self, namespace: &'a str) -> &'a str {
+        self.namespace_alias(&self.engine.namespace, namespace)
+            .unwrap_or(namespace)
     }
 
     fn namespace_alias(&self, namespace: &str, alias: &str) -> Option<&str> {
@@ -624,7 +664,13 @@ impl Evaluation<'_, '_, '_> {
     }
 
     fn symbol_value(&self, name: &str, span: Span) -> Result<Value, RunError> {
-        if let Some(value) = self.resolve(name) {
+        let value = match symbol_location(name) {
+            (Some(namespace), local) => {
+                self.resolve_source_global(self.symbol_namespace(namespace), local, span)?
+            }
+            (None, local) => self.resolve_unqualified(local),
+        };
+        if let Some(value) = value {
             return Ok(value.clone());
         }
         if self.find_macro(name).is_some() {
@@ -735,7 +781,9 @@ impl Evaluation<'_, '_, '_> {
             "loop" => self.binding_form(form.span, args, None, true),
             "if-let" => self.if_let(form.span, args, recur_arity),
             "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
-            "defn" if top_level => self.define_function(head.span, args).map(Outcome::Value),
+            "defn" | "defn-" if top_level => self
+                .define_function(core, head.span, args)
+                .map(Outcome::Value),
             "defmacro" if top_level => self.define_macro(head.span, args).map(Outcome::Value),
             "->" | "->>" => self.expand(
                 Rewrite::Thread(core == "->"),
@@ -980,15 +1028,20 @@ impl Evaluation<'_, '_, '_> {
         } else {
             self.form(value, false)?
         };
-        Ok(self.set_var(name, value))
+        Ok(self.set_var(name, value, Visibility::Public))
     }
 
-    fn define_function(&mut self, span: Span, args: &[Form]) -> Result<Value, RunError> {
+    fn define_function(
+        &mut self,
+        form: &str,
+        span: Span,
+        args: &[Form],
+    ) -> Result<Value, RunError> {
         let Some((name, signature)) = args.split_first() else {
-            return Err(self.error(span, "defn requires a name and parameter vector"));
+            return Err(self.error(span, format!("{form} requires a name and parameter vector")));
         };
         let name = binding_name(name)
-            .ok_or_else(|| self.error(name.span, "defn requires a simple symbol"))?;
+            .ok_or_else(|| self.error(name.span, format!("{form} requires a simple symbol")))?;
         let signature = if matches!(
             signature.first().map(|form| &form.kind),
             Some(Kind::String(_))
@@ -1000,17 +1053,24 @@ impl Evaluation<'_, '_, '_> {
         if let Some(token) = signature.first()
             && token.symbol().is_some()
         {
-            return Err(self.error(token.span, "defn requires a parameter vector"));
+            return Err(self.error(token.span, format!("{form} requires a parameter vector")));
         }
         let value = vm::compile(self, span, signature, Some(name))?;
-        Ok(self.set_var(name, value))
+        let visibility = if form == "defn-" {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        };
+        Ok(self.set_var(name, value, visibility))
     }
 
-    fn set_var(&mut self, name: &str, value: Value) -> Value {
+    fn set_var(&mut self, name: &str, value: Value, visibility: Visibility) -> Value {
         let namespace = self.engine.namespace.clone();
         let scope = self.engine.namespaces.get_mut(&namespace).unwrap();
         scope.macros.remove(name);
-        scope.vars.insert(name.into(), value);
+        scope
+            .vars
+            .insert(name.into(), VarRoot { value, visibility });
         Value::Var {
             namespace,
             name: name.into(),

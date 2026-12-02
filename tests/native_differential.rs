@@ -25,6 +25,10 @@ impl Project {
     }
 
     fn pinned(name: &str) -> Self {
+        Self::pinned_with(name, ":paths []")
+    }
+
+    fn pinned_with(name: &str, settings: &str) -> Self {
         let project = Self::new(name);
         // Use the ordinary Maven cache by default, or an explicitly seeded
         // one. The empty local repositories prevent fetching missing files.
@@ -39,7 +43,7 @@ impl Project {
         fs::write(
             project.0.join("deps.edn"),
             format!(
-                r#"{{:paths []
+                r#"{{{settings}
                      :deps {{org.clojure/clojure {{:mvn/version "{VERSION}"}}}}
                      :mvn/local-repo {cache}
                      :mvn/repos {{"central" {{:url "{empty}"}} "clojars" {{:url "{empty}"}}}}}}
@@ -56,7 +60,7 @@ impl Project {
         command
     }
 
-    fn run(&self, backend: &str, args: &[&str]) -> Output {
+    fn runtime(&self, backend: &str) -> Command {
         let mut command = self.cli();
         command.args(["run", "--backend", backend, "--timeout-ms", "30000"]);
         if backend == "parenox" {
@@ -67,6 +71,11 @@ impl Project {
         } else {
             command.env("CLJ_CONFIG", self.0.join("clj-config"));
         }
+        command
+    }
+
+    fn run(&self, backend: &str, args: &[&str]) -> Output {
+        let mut command = self.runtime(backend);
         command.arg(SCRIPT);
         if !args.is_empty() {
             command.arg("--").args(args);
@@ -493,4 +502,127 @@ fn rejects_sequence_and_binding_shapes_outside_the_native_subset() {
         assert!(stderr.contains("generated.clj:"), "{fixture}: {stderr}");
         assert!(stderr.contains(diagnostic), "{fixture}: {stderr}");
     }
+}
+
+fn private_var_project(name: &str) -> Project {
+    let project = Project::pinned_with(name, r#":paths ["src"]"#);
+    let source = project.0.join("src/portable/private_lib.clj");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(source, include_str!("fixtures/native-private-var-lib.clj")).unwrap();
+    project
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn private_vars_and_redefinitions_match_pinned_jvm() {
+    let project = private_var_project("private-vars");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-private-vars.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":lib-loaded\n",
+            "[:public [11 12 13 14]]\n",
+            "[:compiled-internal [2 3 4 5]]\n",
+            "[:internal 2 3 true]\n",
+            "[:late-read [21 22 23 24]]\n",
+            "[:republished :republished-value :republished-function]\n",
+            "[:public-again [31 32 33 34] 35]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn private_vars_reject_new_outside_references_like_pinned_jvm() {
+    let project = private_var_project("private-var-rejections");
+    for name in ["lib/hidden", "portable.private-lib/hidden"] {
+        let call = format!("({name} (do (prn :unexpected) 0))");
+        for form in [
+            format!("(prn {name})"),
+            call.clone(),
+            format!("(fn [] {name})"),
+            format!("(fn [] {call})"),
+        ] {
+            fs::write(
+                project.0.join(SCRIPT),
+                format!(
+                    "(ns portable.private-client (:require [portable.private-lib :as lib]))\n\
+                     (prn :before)\n\
+                     {form}\n"
+                ),
+            )
+            .unwrap();
+            let jvm = project.run("jvm", &[]);
+            let own = project.run("parenox", &[]);
+            assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+            assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+            assert_eq!(jvm.stdout, b":lib-loaded\n:before\n", "{form}: {jvm:?}");
+            assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+
+            // The JVM may mention the written alias in a value reference.
+            let jvm_error = String::from_utf8_lossy(&jvm.stderr);
+            assert!(
+                jvm_error.contains("/hidden is not public"),
+                "{form}: {jvm_error}"
+            );
+            let own_error = String::from_utf8_lossy(&own.stderr);
+            assert!(
+                own_error.contains("generated.clj:3:"),
+                "{form}: {own_error}"
+            );
+            assert!(
+                own_error.contains("var: #'portable.private-lib/hidden is not public"),
+                "{form}: {own_error}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn private_main_alias_matches_pinned_jvm_without_java() {
+    let project = Project::pinned_with(
+        "private-main",
+        r#":paths ["src"]
+           :aliases {:app {:main-opts ["-m" "portable.private-app" "from alias"]}}"#,
+    );
+    let source = project.0.join("src/portable/private_app.clj");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(source, include_str!("fixtures/native-private-main.clj")).unwrap();
+
+    let run = |backend| {
+        project
+            .runtime(backend)
+            .args(["--alias", "app", "--", "", "--flag", "λ🙂"])
+            .output()
+            .unwrap()
+    };
+    let jvm = run("jvm");
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:load (\"from alias\" \"\" \"--flag\" \"λ🙂\")]\n",
+            "[:main \"from alias\" (\"\" \"--flag\" \"λ🙂\") ",
+            "(\"from alias\" \"\" \"--flag\" \"λ🙂\") \"NO_SOURCE_PATH\"]\n",
+        )
+        .as_bytes()
+    );
+    let own = run("parenox");
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
 }

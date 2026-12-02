@@ -1,7 +1,7 @@
 # Native functions in Parenox
 
 Parenox uses the shared reader and CST. The existing evaluator still runs
-script forms. A supported `fn`, `fn*` or top-level `defn` lowers its body
+script forms. A supported `fn`, `fn*`, top-level `defn` or `defn-` lowers its body
 to instructions once per definition. Calling the resulting closure runs
 those instructions in the same process, without invoking the JVM or clojurust.
 
@@ -42,6 +42,13 @@ references to the values it captures. Nested functions forward captures
 that are needed by their own nested functions. Namespace Vars are names,
 not captured roots: each call reads their current values in the definition
 namespace. A named `fn` reads its own closure from the active frame.
+
+`defn-` marks the Var private. A new reference from another namespace
+is rejected, even when it uses a namespace alias. Code in the definition
+namespace can still read the Var or pass its closure to a caller.
+Previously compiled references still read its current value. Redefining
+the Var with plain `def` or `defn` makes it public again. The native
+runner can call a private `-main`; it is not a source reference.
 
 The VM holds the current closure, instruction index and locals per frame.
 It shares an operand stack across frames, with a base index per frame.
@@ -209,9 +216,10 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles `find-first` and `dissoc-in`, including the
-flat vector binding in `if-let`. It stops at the definition of `editable?`:
-`medley/core.cljc:40:2: Unsupported function or macro: defn-`.
+the native runner compiles `find-first` and `dissoc-in` and recognizes
+the private definition of `editable?`. It stops in the body, which
+tests the Java interface `clojure.lang.IEditableCollection`:
+`medley/core.cljc:41:13: Unsupported function or macro: instance?`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

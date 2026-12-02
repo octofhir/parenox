@@ -277,7 +277,7 @@ fn runs_the_last_main_alias_with_defaults_before_cli_arguments() {
 }
 
 #[test]
-fn dispatches_archived_main_after_combining_alias_and_cli_arguments() {
+fn dispatches_private_archived_main_after_combining_alias_and_cli_arguments() {
     let project = Project::new("multi-arity alias main");
     project.file(
         "deps.edn",
@@ -291,7 +291,7 @@ fn dispatches_archived_main_after_combining_alias_and_cli_arguments() {
             "demo/app.clj",
             br#"(ns demo.app)
 (prn [:load *command-line-args*])
-(defn -main
+(defn- -main
   ([] (prn [:zero *file*]))
   ([a b] (prn [:fixed a b *file*]))
   ([a b c & more] (prn [:rest a b c more *file*])))"#,

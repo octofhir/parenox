@@ -257,31 +257,33 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         Ok(Method { arity, entry })
     }
 
-    fn resolve(&mut self, symbol: &str) -> Option<Name> {
+    fn resolve(&mut self, symbol: &str, span: Span) -> Result<Option<Name>, RunError> {
         let (namespace, name) = symbol_location(symbol);
         if namespace.is_none()
             && let Some(slot) = self.lookup(name)
         {
-            return Some(Name::Lexical(slot));
+            return Ok(Some(Name::Lexical(slot)));
         }
         let eval = self.cx.eval;
         let current = &eval.engine.namespace;
         let target = namespace
             .map(|name| eval.namespace_alias(current, name).unwrap_or(name))
             .unwrap_or(current);
-        if eval.resolve_global(target, name).is_some()
+        if eval.resolve_source_global(target, name, span)?.is_some()
             || (target == &**current && self.cx.var == Some(name))
         {
-            return Some(Name::Global(target.into(), name.into()));
+            return Ok(Some(Name::Global(target.into(), name.into())));
         }
-        let core = eval.core_reference(symbol)?;
+        let Some(core) = eval.core_reference(symbol) else {
+            return Ok(None);
+        };
         if namespace.is_none() && eval.resolve_global("clojure.core", core).is_some() {
-            return Some(Name::Global("clojure.core".into(), name.into()));
+            return Ok(Some(Name::Global("clojure.core".into(), name.into())));
         }
         if eval.find_macro(symbol).is_some() {
-            return None;
+            return Ok(None);
         }
-        Builtin::named(core).map(Name::Builtin)
+        Ok(Builtin::named(core).map(Name::Builtin))
     }
 
     fn emit(&mut self, op: Op, span: Span) -> usize {
@@ -328,7 +330,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         eval.deadline.check()?;
         let op = match &form.kind {
             Kind::Symbol(symbol) => self
-                .resolve(symbol)
+                .resolve(symbol, form.span)?
                 .ok_or_else(|| {
                     eval.error(form.span, format!("Unable to resolve symbol: {symbol}"))
                 })?
@@ -404,7 +406,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
             {
                 return self.expand(Rewrite::User(symbol, template), head.span, args, tail);
             }
-            match self.resolve(symbol) {
+            match self.resolve(symbol, head.span)? {
                 Some(Name::Builtin(builtin)) if builtin != Builtin::Reduce => {
                     builtin
                         .check_inline_arity(args.len())
