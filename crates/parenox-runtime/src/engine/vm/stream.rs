@@ -2,7 +2,7 @@
 //! operands normalize in the same continuation, never on the Rust call stack.
 use std::{mem, sync::Arc};
 
-use super::{CallSite, Deadline, Engine, RunError, Span, Value, lazy::Access, pop};
+use super::{CallSite, Deadline, Engine, RunError, Span, Value, keep::Batch, lazy::Access, pop};
 use crate::engine::{
     collection_ops,
     concat::Concat,
@@ -15,7 +15,10 @@ const BUTLAST_LIMIT: usize = 256 * 1024;
 
 pub(super) enum Step {
     Continue,
-    Call(Value),
+    Call {
+        function: Value,
+        argument: Option<Value>,
+    },
     ForceMap(LazyMapId),
     Done(Value),
 }
@@ -24,6 +27,7 @@ enum Cursor {
     Source(Value),
     Ready(Value),
     AwaitThunk(LazySeqId),
+    AwaitKeep(Batch),
     AwaitMap,
 }
 
@@ -74,6 +78,7 @@ impl Demand {
 
     pub(super) fn contains(&self, id: LazySeqId) -> bool {
         matches!(self.cursor, Some(Cursor::AwaitThunk(active)) if active == id)
+            || matches!(&self.cursor, Some(Cursor::AwaitKeep(batch)) if batch.id == id)
             || self.pending.iter().any(|entry| entry.id() == id)
     }
 
@@ -108,6 +113,39 @@ impl Demand {
                 self.pending.push(Pending::Thunk(id));
                 Cursor::Source(result)
             }
+            Cursor::AwaitKeep(mut batch) => {
+                batch.push(pop(stack));
+                if TIMED {
+                    deadline.check()?;
+                }
+                if let Some((function, input)) = batch.next() {
+                    self.cursor = Some(Cursor::AwaitKeep(batch));
+                    return Ok(Step::Call {
+                        function,
+                        argument: Some(input),
+                    });
+                }
+                let id = batch.id;
+                let (items, next) = batch.finish();
+                if items.is_empty() {
+                    if let Some(keep) = next {
+                        // Commit a skipped chunk without consuming an arena slot or
+                        // nesting another demand. If a later chunk fails, a host
+                        // retry does not replay the callbacks from this chunk.
+                        engine.lazy_seqs.set(id, LazySeqState::Keep(keep));
+                        Cursor::Source(Value::LazySeq(id))
+                    } else {
+                        engine.lazy_seqs.set(id, LazySeqState::Ready(Value::Nil));
+                        Cursor::Ready(Value::Nil)
+                    }
+                } else {
+                    engine
+                        .lazy_seqs
+                        .keep_chunk(id, items, next)
+                        .map_err(error)?;
+                    Cursor::Ready(Value::LazySeq(id))
+                }
+            }
             Cursor::AwaitMap => Cursor::Ready(pop(stack)),
             Cursor::Source(source) => match source {
                 Value::LazyMap(id) => {
@@ -116,7 +154,9 @@ impl Demand {
                 }
                 Value::LazySeq(id) => match engine.lazy_seqs.state(id) {
                     LazySeqState::Ready(value) => Cursor::Ready(value.clone()),
-                    LazySeqState::Cell { .. } => Cursor::Ready(Value::LazySeq(id)),
+                    LazySeqState::Cell { .. } | LazySeqState::KeepChunk { .. } => {
+                        Cursor::Ready(Value::LazySeq(id))
+                    }
                     state => {
                         if self.contains(id) || active_parent(id) {
                             return Err(error(
@@ -130,11 +170,33 @@ impl Demand {
                                     deadline.check()?;
                                 }
                                 self.cursor = Some(Cursor::AwaitThunk(id));
-                                return Ok(Step::Call(thunk.clone()));
+                                return Ok(Step::Call {
+                                    function: thunk.clone(),
+                                    argument: None,
+                                });
                             }
                             LazySeqState::Returned(value) => {
                                 self.pending.push(Pending::Thunk(id));
                                 Cursor::Source(value.clone())
+                            }
+                            LazySeqState::Keep(keep) => {
+                                let source = eager_seq(keep.source.clone(), "keep source", false)
+                                    .map_err(error)?;
+                                if TIMED {
+                                    deadline.check()?;
+                                }
+                                if let Value::List(input) = source {
+                                    let mut batch = Batch::new(id, keep.mapper.clone(), input);
+                                    let (function, input) =
+                                        batch.next().expect("nonempty keep input");
+                                    self.cursor = Some(Cursor::AwaitKeep(batch));
+                                    return Ok(Step::Call {
+                                        function,
+                                        argument: Some(input),
+                                    });
+                                }
+                                engine.lazy_seqs.set(id, LazySeqState::Ready(Value::Nil));
+                                Cursor::Ready(Value::Nil)
                             }
                             LazySeqState::Concat(concat) => {
                                 if let Some(first) = concat.current() {
@@ -152,7 +214,7 @@ impl Demand {
                         }
                     }
                 },
-                eager => Cursor::Ready(eager_seq(eager, "lazy sequence").map_err(error)?),
+                eager => Cursor::Ready(eager_seq(eager, "lazy sequence", true).map_err(error)?),
             },
             Cursor::Ready(ready) => {
                 let empty = matches!(ready, Value::Nil);
@@ -275,7 +337,7 @@ impl Demand {
     }
 }
 
-fn eager_seq(value: Value, context: &str) -> Result<Value, String> {
+fn eager_seq(value: Value, context: &str, allows_lazy: bool) -> Result<Value, String> {
     Ok(match value {
         Value::Nil => Value::Nil,
         Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => {
@@ -285,14 +347,19 @@ fn eager_seq(value: Value, context: &str) -> Result<Value, String> {
         Value::Map(map) => return collection_ops::map_seq(&map, 0),
         _ => {
             return Err(format!(
-                "Parenox {context} supports nil, lists, vectors, map entries, maps, queues and lazy sequences"
+                "Parenox {context} supports nil, lists, vectors, map entries, maps and queues{}",
+                if allows_lazy {
+                    ", and lazy sequences"
+                } else {
+                    ""
+                }
             ));
         }
     })
 }
 
 pub(super) fn cons_eager(head: Value, tail: Value) -> Result<Value, String> {
-    let tail = eager_seq(tail, "cons tail")?;
+    let tail = eager_seq(tail, "cons tail", true)?;
     collection_ops::conj(&tail, &[head])
 }
 
@@ -318,12 +385,18 @@ fn split(ready: &Value, engine: &Engine) -> (Value, Value) {
                 tail,
             )
         }
-        Value::LazySeq(id) => {
-            let LazySeqState::Cell { head, tail } = engine.lazy_seqs.state(*id) else {
-                unreachable!("forced lazy sequence cell");
-            };
-            (head.clone(), tail.clone())
-        }
+        Value::LazySeq(id) => match engine.lazy_seqs.state(*id) {
+            LazySeqState::Cell { head, tail } => (head.clone(), tail.clone()),
+            LazySeqState::KeepChunk { items, tail } => {
+                let next = if id.offset() + 1 < items.len() {
+                    Value::LazySeq(id.advance())
+                } else {
+                    tail.clone()
+                };
+                (items[id.offset()].clone(), next)
+            }
+            _ => unreachable!("forced lazy sequence cell"),
+        },
         _ => unreachable!("nonempty normalized lazy sequence"),
     }
 }

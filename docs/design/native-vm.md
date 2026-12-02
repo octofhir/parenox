@@ -224,6 +224,26 @@ Mapping multiple collections, mapping an already lazy sequence, map
 transducers, and direct printing and structural comparison of lazy
 values are not supported. Use the supported consumers to read them.
 
+## Lazy keep
+
+`(keep f coll)` creates a lazy sequence without calling `f`. It
+discards only `nil` callback results, not `false`. A list or other
+unchunked input is read only as far as the next retained item.
+For a vector, map entry or chunked sequence view, demand runs
+the callback over the whole current chunk. Empty chunks are
+skipped; a sliced vector retains its original chunk boundaries.
+
+Supported sources are `nil`, lists, vectors, map entries, queues
+and maps. A map supplies its real entries. Other source types
+fail when read, not at sequence creation. The transducer arity
+and an already-lazy source are unsupported.
+
+Completed chunks, including skipped empty ones, are memoized.
+`rest` can return the deferred tail without reading another chunk.
+The session retains at most 262144 kept items. If a callback fails,
+a later native request may retry the uncommitted chunk; the pinned
+JVM discards the failed producer instead.
+
 ## Reduction
 
 The native `reduce` accepts lists, vectors, map entries and `nil`. Without

@@ -2,6 +2,7 @@
 mod apply;
 mod compiler;
 mod complement;
+mod keep;
 mod lazy;
 mod letfn;
 mod reduce;
@@ -382,6 +383,23 @@ fn invoke<const TIMED: bool>(
                     .map(Dispatch::Value)
                     .map_err(error)
             }
+            Value::Builtin(Builtin::Keep) => {
+                let [mapper, source] = args.try_into().map_err(|args: Vec<_>| {
+                    error(if args.len() == 1 {
+                        "Parenox keep transducers are unsupported".into()
+                    } else {
+                        format!("Wrong number of args ({}) passed to: keep", args.len())
+                    })
+                })?;
+                if TIMED {
+                    deadline.check()?;
+                }
+                engine
+                    .lazy_seqs
+                    .keep(super::lazy::Keep { mapper, source })
+                    .map(Dispatch::Value)
+                    .map_err(error)
+            }
             Value::Builtin(Builtin::Map) => {
                 if TIMED {
                     deadline.check()?;
@@ -567,9 +585,9 @@ fn run_instructions<const TIMED: bool>(
                 debug_assert_eq!(stack.len(), demand.base);
                 match step {
                     stream::Step::Continue => {}
-                    stream::Step::Call(thunk) => invoke::<TIMED>(
-                        thunk,
-                        Vec::new(),
+                    stream::Step::Call { function, argument } => invoke::<TIMED>(
+                        function,
+                        argument.into_iter().collect(),
                         demand.site(),
                         (depth, stack.len()),
                         deadline,

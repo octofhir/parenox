@@ -139,8 +139,8 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
 Native Parenox resolves the same Maven coordinate and compiles past
-`collate-by`. It stops in `interleave-all` at
-`medley/core.cljc:360:15: Unsupported function or macro: keep`
+`interleave-all`. It stops in `distinct-by` at
+`medley/core.cljc:370:18: Unsupported function or macro: volatile!`
 and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 

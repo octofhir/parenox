@@ -1702,3 +1702,114 @@ fn identity_wrong_arities_follow_argument_effects_on_pinned_jvm() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn keep_matches_pinned_jvm_chunking_and_memoization() {
+    let project = Project::pinned("keep");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-keep.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":created\n[:empty nil nil nil]\n",
+            "[:list-step nil]\n[:list-step false]\n[:first false false]\n",
+            "[:list-step nil]\n[:list-step :kept]\n[:next :kept :kept]\n",
+            "[:list-step nil]\n[:end nil nil]\n",
+            ":vector-created\n[:vector-step 0]\n[:vector-step 31]\n[:vector-first 0 0]\n",
+            "[:vector-step 32]\n[:vector-step 63]\n[:vector-step 64]\n[:vector-step 67]\n",
+            "[:vector-next 64 64]\n[:vector-end nil]\n",
+            ":slice-created\n[:slice-step 1]\n[:slice-step 31]\n[:slice-first 1]\n",
+            "[:slice-step 32]\n[:slice-step 35]\n[:slice-next 32]\n[:slice-end nil]\n",
+            ":entry-created\n[:list-step :k]\n[:list-step nil]\n[:entry-first :k]\n[:entry-end nil]\n",
+            ":map-created\n[:map-step :a]\n[:map-step :b]\n[:map-first :b false true]\n[:map-end nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn keep_errors_match_pinned_jvm_effect_boundaries() {
+    let project = Project::pinned("keep-errors");
+    for (form, effects, jvm_error, native_error) in [
+        (
+            "(keep)",
+            ":before\n",
+            "Wrong number of args (0)",
+            "Wrong number of args (0)",
+        ),
+        (
+            "(keep (prn :callback) (prn :source) (prn :extra))",
+            ":before\n:callback\n:source\n:extra\n",
+            "Wrong number of args (3)",
+            "Wrong number of args (3)",
+        ),
+        (
+            "((fn [op] (op (prn :callback) (prn :source) (prn :extra))) keep)",
+            ":before\n:callback\n:source\n:extra\n",
+            "Wrong number of args (3)",
+            "Wrong number of args (3)",
+        ),
+        (
+            "(let [xs (keep identity 42)] (prn :created) (first xs))",
+            ":before\n:created\n",
+            "Don't know how to create ISeq",
+            "Parenox keep source supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_stderr = String::from_utf8_lossy(&jvm.stderr);
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(jvm_stderr.contains(jvm_error), "{form}: {jvm_stderr}");
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn keep_reports_unsupported_transducers_and_lazy_sources() {
+    let project = Project::pinned("keep-unsupported");
+    for (form, jvm_effects, native_effects, native_error) in [
+        (
+            "(keep (do (prn :callback-expression) identity))",
+            ":callback-expression\n",
+            ":callback-expression\n",
+            "Parenox keep transducers are unsupported",
+        ),
+        (
+            "(let [xs (keep identity (lazy-seq (prn :forced) [1]))]\n\
+               (prn :created) (prn (first xs)))",
+            ":created\n:forced\n1\n",
+            ":created\n",
+            "Parenox keep source supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(0), "{form}: {jvm:?}");
+        assert_eq!(own.status.code(), Some(1), "{form}: {own:?}");
+        assert_eq!(jvm.stdout, jvm_effects.as_bytes(), "{form}: {jvm:?}");
+        assert!(jvm.stderr.is_empty(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, native_effects.as_bytes(), "{form}: {own:?}");
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}

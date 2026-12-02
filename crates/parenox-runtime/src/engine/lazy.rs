@@ -227,10 +227,34 @@ fn nesting_limit() -> String {
 const SEQUENCE_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LazySeqId(usize);
+pub(super) struct LazySeqId {
+    slot: usize,
+    offset: usize,
+}
+
+impl LazySeqId {
+    pub(super) fn offset(self) -> usize {
+        self.offset
+    }
+
+    pub(super) fn advance(self) -> Self {
+        Self {
+            offset: self.offset + 1,
+            ..self
+        }
+    }
+}
 
 #[derive(Default)]
-pub(super) struct LazySeqs(Vec<LazySeqState>);
+pub(super) struct LazySeqs {
+    slots: Vec<LazySeqState>,
+    keep_retained: usize,
+}
+
+pub(super) struct Keep {
+    pub(super) mapper: Value,
+    pub(super) source: Value,
+}
 
 pub(super) enum LazySeqState {
     Thunk(Value),
@@ -238,8 +262,10 @@ pub(super) enum LazySeqState {
     // retrying the force need not rerun effects of the outer invocation.
     Returned(Value),
     Concat(Concat),
+    Keep(Keep),
     Ready(Value),
     Cell { head: Value, tail: Value },
+    KeepChunk { items: Vec<Value>, tail: Value },
 }
 
 impl LazySeqs {
@@ -256,25 +282,52 @@ impl LazySeqs {
         self.add(LazySeqState::Cell { head, tail })
     }
 
+    pub(super) fn keep(&mut self, keep: Keep) -> Result<Value, String> {
+        self.add(LazySeqState::Keep(keep))
+    }
+
+    pub(super) fn keep_chunk(
+        &mut self,
+        id: LazySeqId,
+        items: Vec<Value>,
+        next: Option<Keep>,
+    ) -> Result<(), String> {
+        debug_assert!(!items.is_empty());
+        if items.len() > MEMO_LIMIT - self.keep_retained {
+            return Err(format!("Parenox keep memo limit ({MEMO_LIMIT}) exceeded"));
+        }
+        let tail = match next {
+            Some(keep) => self.keep(keep)?,
+            None => Value::Nil,
+        };
+        self.keep_retained += items.len();
+        self.set(id, LazySeqState::KeepChunk { items, tail });
+        Ok(())
+    }
+
     fn add(&mut self, state: LazySeqState) -> Result<Value, String> {
-        let id = self.0.len();
+        let id = self.slots.len();
         if id == SEQUENCE_LIMIT {
             return Err(format!(
                 "Parenox lazy sequence limit ({SEQUENCE_LIMIT}) exceeded"
             ));
         }
-        self.0
+        self.slots
             .try_reserve(1)
             .map_err(|error| format!("Cannot store lazy sequence: {error}"))?;
-        self.0.push(state);
-        Ok(Value::LazySeq(LazySeqId(id)))
+        self.slots.push(state);
+        Ok(Value::LazySeq(LazySeqId {
+            slot: id,
+            offset: 0,
+        }))
     }
 
     pub(super) fn state(&self, id: LazySeqId) -> &LazySeqState {
-        &self.0[id.0]
+        &self.slots[id.slot]
     }
 
     pub(super) fn set(&mut self, id: LazySeqId, state: LazySeqState) {
-        self.0[id.0] = state;
+        debug_assert_eq!(id.offset, 0);
+        self.slots[id.slot] = state;
     }
 }

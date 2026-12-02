@@ -59,6 +59,7 @@ pub(super) enum Builtin {
     ReduceKv,
     Every,
     Map,
+    Keep,
     Apply,
     Vector,
     Reduced,
@@ -124,6 +125,7 @@ impl Builtin {
             "reduce-kv" => Self::ReduceKv,
             "every?" => Self::Every,
             "map" => Self::Map,
+            "keep" => Self::Keep,
             "apply" => Self::Apply,
             "vector" => Self::Vector,
             "reduced" => Self::Reduced,
@@ -143,6 +145,7 @@ impl Builtin {
                 | Self::ReduceKv
                 | Self::Every
                 | Self::Map
+                | Self::Keep
                 | Self::Apply
                 | Self::Complement
                 | Self::LazySeq
@@ -511,6 +514,7 @@ impl Builtin {
             | Self::ReduceKv
             | Self::Every
             | Self::Map
+            | Self::Keep
             | Self::Apply
             | Self::Complement
             | Self::LazySeq
