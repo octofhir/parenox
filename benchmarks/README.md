@@ -50,9 +50,9 @@ clj-kondo's UTF-16 columns and Parenox's Unicode-scalar columns.
 
 | File type / branch | Files | Exact matches | Parenox only | clj-kondo only |
 | --- | ---: | ---: | ---: | ---: |
-| `.cljc` / JVM | 109 | 18 | 4 | 17 |
+| `.cljc` / JVM | 109 | 19 | 4 | 16 |
 | `.cljc` / ClojureScript | 109 | 12 | 0 | 22 |
-| `.cljc` / both | 109 | 21 | 1 | 18 |
+| `.cljc` / both | 109 | 22 | 1 | 17 |
 | `.cljs` | 10 | 0 | 0 | 0 |
 
 All eight docstring findings match in each `.cljc` mode. Neither tool
@@ -90,16 +90,16 @@ also match: `paredit.cljc:241:35–44`, `753:36–47`, and `757:41–44`.
 Supply `node.cljc` and `zip.cljc` with `--function-source` and list their
 three callees in `:function-calls`. The linter reads their JVM `defn`
 declarations; it does not execute or expand them. On the same cohort
-this gives 21 exact matches in the JVM view (4 Parenox only, 14
-clj-kondo only), and 24 in both branches (1 and 15). Both ClojureScript
+this gives 22 exact matches in the JVM view (4 Parenox only, 13
+clj-kondo only), and 25 in both branches (1 and 14). Both ClojureScript
 reports and all other findings remain unchanged. Without this opt-in,
 the table above still applies.
 
-A stock JVM `cond` result adds one exact `reduce-without-init` match
-at Malli `transform.cljc:40:5–45:59`, with or without source evidence.
-The 14 remaining findings reported only by clj-kondo in the JVM view
-with source evidence are one `reduce-without-init` under `reify` and 13
-portable alias-policy differences.
+Two more `reduce-without-init` ranges match with or without source
+evidence: Malli `transform.cljc:40:5–45:59` in a stock `cond`
+result, and `registry.cljc:59:21–71` in a proved `reify` method.
+The 13 remaining findings reported only by clj-kondo in the JVM
+view with source evidence are portable alias-policy differences.
 
 ## Shared namespace
 

@@ -231,7 +231,9 @@ indentation rules to adjust only the current line's leading spaces and tabs.
 It can indent an unfinished collection with missing closing delimiters at
 the end of the buffer, or an intact form separated from a reader error.
 In an unclosed `#?` with complete simple feature/result pairs, Enter
-aligns the next line with the feature names.
+aligns the next line with the feature names. This also applies to an
+unclosed `#?@` in a list or vector when the completed values are lists
+or vectors.
 It leaves ambiguous input alone, including
 unterminated strings and the contents of reader discards. Within syntax
 quotes, `~` and `~@` restore code indentation when they leave the last
@@ -340,6 +342,9 @@ they check the test expression and body, not the binding pattern.
 In stock JVM `cond` with complete test/result pairs, the
 `reduce-without-init` rule checks tests and results without expanding
 the macro.
+For a stock JVM `reify` with methods matched to an earlier local
+`defprotocol`, the rule also checks direct calls in the method bodies.
+Method heads and parameter vectors are not expression positions.
 A single, static `(:refer-clojure :exclude [name ...])` hides only
 the listed unqualified names. It does not hide qualified
 `clojure.core` calls. Other referral shapes and ambiguous names

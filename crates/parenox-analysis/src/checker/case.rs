@@ -8,7 +8,14 @@ use crate::reader::{Form, Kind, Span};
 use crate::types::{IntegerClass, Type};
 
 impl Checker<'_> {
-    pub(super) fn case_form(&mut self, forms: &[Form], span: Span, env: &Env, tail: bool) -> Value {
+    pub(super) fn case_form(
+        &mut self,
+        forms: &[Form],
+        span: Span,
+        env: &Env,
+        tail: bool,
+        stock: bool,
+    ) -> Value {
         let Some((input, clauses)) = forms.split_first() else {
             self.error("PNX2554", span, "case requires an expression");
             return Value::new(Type::Unknown);
@@ -83,12 +90,17 @@ impl Checker<'_> {
             test.exact_long_value()
                 .is_some_and(|value| i32::try_from(value).is_ok())
         });
+        let keyword_identity =
+            stock && !self.globals.has_core_root_writes() && distinct_keyword_hashes(&tests);
         for (keys, result) in branches {
             let select = |ty: &Type| {
-                Type::union(
-                    keys.iter()
-                        .map(|key| narrow_case_match(ty, key, integer_dispatch)),
-                )
+                Type::union(keys.iter().map(|key| {
+                    if keyword_identity {
+                        narrow_keyword_identity(ty, key)
+                    } else {
+                        narrow_case_match(ty, key, integer_dispatch)
+                    }
+                }))
             };
             let selected = select(&remaining);
             for key in &keys {
@@ -198,4 +210,50 @@ fn finite_tag(ty: &Type) -> bool {
         | Type::Sym(_) => true,
         _ => ty.exact_long_value().is_some(),
     }
+}
+
+fn narrow_keyword_identity(actual: &Type, key: &Type) -> Type {
+    match actual {
+        Type::Union(parts) => Type::union(parts.iter().map(|ty| narrow_keyword_identity(ty, key))),
+        // Unlike a plain known keyword, this value witnesses its type parameter.
+        Type::Parameter(_) => actual.clone(),
+        _ => actual
+            .known_intersection(key)
+            .unwrap_or_else(|| key.clone()),
+    }
+}
+
+fn distinct_keyword_hashes(tests: &BTreeSet<Type>) -> bool {
+    // All-keyword JVM case tables check reference identity unless two test
+    // constants have equal Util.hash and share a condp = collision bucket.
+    let mut hashes = BTreeSet::new();
+    !tests.is_empty()
+        && tests.iter().all(|test| {
+            let Type::Key(text) = test else {
+                return false;
+            };
+            let Some(text) = text.strip_prefix(':').filter(|text| !text.starts_with(':')) else {
+                return false;
+            };
+            let (namespace, name) = text
+                .split_once('/')
+                .filter(|(namespace, _)| !namespace.is_empty())
+                .unwrap_or(("", text));
+            // Keyword.hashCode = Symbol.hashCode + golden ratio constant.
+            // Symbol.hashCode = Util.hashCombine(name.hashCode, Util.hash(ns)).
+            let name = java_string_hash(name);
+            let namespace = java_string_hash(namespace);
+            const GOLDEN: i32 = -1_640_531_527;
+            let mixed = namespace
+                .wrapping_add(GOLDEN)
+                .wrapping_add(name << 6)
+                .wrapping_add(name >> 2);
+            hashes.insert((name ^ mixed).wrapping_add(GOLDEN))
+        })
+}
+
+fn java_string_hash(text: &str) -> i32 {
+    text.encode_utf16().fold(0_i32, |hash, code_unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(code_unit))
+    })
 }

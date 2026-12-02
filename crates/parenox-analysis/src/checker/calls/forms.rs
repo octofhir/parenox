@@ -149,7 +149,12 @@ impl Checker<'_> {
             CoreForm::Comprehension { lazy } => self.comprehension(&xs[1..], span, env, lazy, tail),
             CoreForm::Cond => self.cond_form(&xs[1..], span, env, tail),
             CoreForm::Condp => self.condp_form(xs, span, env, tail),
-            CoreForm::Case => self.case_form(&xs[1..], span, env, tail),
+            CoreForm::Case => {
+                let stock = self
+                    .model
+                    .can_use_standard_core(xs[0].symbol().unwrap(), self.globals);
+                self.case_form(&xs[1..], span, env, tail, stock)
+            }
             CoreForm::If(kind) => self.if_form(xs, span, env, kind, tail),
             CoreForm::BindingConditional => self.binding_conditional(xs, span, env, name, tail),
             CoreForm::ShortCircuit(or) => self.short_circuit(xs, env, or, tail),

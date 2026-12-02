@@ -101,7 +101,30 @@ fn enter_indents_only_complete_pairs_in_an_open_reader_conditional() {
         ("#?(:clj #?(:cljs x)\r\n\t|", None),
         ("#?(:clj #_ignored [x]\r\n\t|", None),
         ("#?(:clj [x}\r\n\t|", None),
-        ("[#?@(:clj [x]\r\n\t|", None),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let source = buffer.replacen('|', "", 1);
+        assert_eq!(
+            indent_after_enter(&source, Language::Clojure, &options, cursor),
+            expected.map(|spaces| (cursor - 1..cursor, " ".repeat(spaces))),
+            "{buffer:?}"
+        );
+    }
+}
+
+#[test]
+fn enter_indents_after_complete_splices_in_a_list_or_vector() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("(items #?@(:clj [x]\r\n\t|", Some(11)),
+        ("[#?@(:cljs () :default []\r\n\t|", Some(5)),
+        ("#?@(:clj [x]\r\n\t|", None),
+        ("['#?@(:clj [x]\r\n\t|", None),
+        ("[#?@(:clj 1\r\n\t|", None),
+        ("[#?@(:clj #{x}\r\n\t|", None),
+        ("[#?@(:clj [] :cljs\r\n\t|", None),
+        ("[#?@(:clj [x}\r\n\t|", None),
+        ("[#?@(:bb [x]\r\n\t|", None),
     ] {
         let cursor = buffer.find('|').unwrap();
         let source = buffer.replacen('|', "", 1);

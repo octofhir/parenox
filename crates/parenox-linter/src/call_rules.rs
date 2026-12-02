@@ -2,6 +2,7 @@
 
 mod function_evidence;
 mod local_functions;
+mod local_protocols;
 mod macro_imports;
 mod test_imports;
 
@@ -14,6 +15,7 @@ use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Config, Finding, Level, case_expressions, function_bodies, strip_first};
 pub use function_evidence::JvmFunctionEvidence;
 use local_functions::{LocalFunctions, reflection_flag};
+use local_protocols::LocalProtocols;
 use macro_imports::CallImports;
 use test_imports::{TestForm, TestImports};
 
@@ -81,7 +83,7 @@ pub(super) fn check(
     {
         names.local_functions.clear();
     }
-    let stock_cond = complete
+    let stock_core_calls = complete
         && reduce_without_init.is_some()
         && names.bare_is_visible
         // The JVM macro recursively spells clojure.core/cond, even when
@@ -89,6 +91,9 @@ pub(super) fn check(
         && !names.possibly_bound.contains("clojure.core")
         && inert_namespace_prelude(&forms[0])
         && body.iter().all(function_evidence::inspectable_core_calls);
+    let protocols = stock_core_calls
+        .then(|| LocalProtocols::from_body(body, &names, &forms[0], clauses))
+        .flatten();
     let legacy_functions = function_evidence.is_none();
     let evidence = function_evidence.filter(|evidence| {
         single_key_in.is_some()
@@ -106,7 +111,8 @@ pub(super) fn check(
         config,
         evidence,
         legacy_functions,
-        stock_cond,
+        stock_core_calls,
+        protocols,
         single_key_in,
         reduce_without_init,
         allow_lexical_call_proof: true,
@@ -438,7 +444,8 @@ struct Walk<'a, 'report> {
     config: &'report Config,
     evidence: Option<&'report JvmFunctionEvidence>,
     legacy_functions: bool,
-    stock_cond: bool,
+    stock_core_calls: bool,
+    protocols: Option<LocalProtocols<'a>>,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
     allow_lexical_call_proof: bool,
@@ -488,6 +495,14 @@ impl Walk<'_, '_> {
             }
             return;
         };
+        if self.protocols.as_ref().is_some_and(|p| p.shadows(spelling)) {
+            // A defprotocol interns method Vars, unlike a reify method head.
+            // A formerly stock outer form may no longer evaluate its operands.
+            let protocols = self.protocols.take();
+            self.visit_call(forms, span);
+            self.protocols = protocols;
+            return;
+        }
         // JVM special forms cannot be shadowed by a local or a referred var.
         match (spelling, args) {
             ("do", _) | ("if", [_, _] | [_, _, _]) | ("throw", [_]) => {
@@ -536,7 +551,7 @@ impl Walk<'_, '_> {
                 }
                 return;
             }
-            (Some("cond"), _) if self.stock_cond && self.allow_lexical_call_proof => {
+            (Some("cond"), _) if self.stock_core_calls && self.allow_lexical_call_proof => {
                 if self.reduce_without_init.is_some()
                     && let (_, []) = args.as_chunks::<2>()
                 {
@@ -546,6 +561,14 @@ impl Walk<'_, '_> {
                     self.visit_all(args);
                     self.single_key_in = single_key_in;
                 }
+                return;
+            }
+            (Some("reify"), _)
+                if self.allow_lexical_call_proof
+                    && self.reduce_without_init.is_some()
+                    && matches!(head.kind, Kind::Symbol(_)) =>
+            {
+                self.visit_reify(args, span);
                 return;
             }
             (Some("case"), _) => {
@@ -606,6 +629,27 @@ impl Walk<'_, '_> {
             }
         }
         self.visit_all(args);
+    }
+
+    fn visit_reify(&mut self, args: &[Form], span: Span) {
+        let Some(protocols) = &self.protocols else {
+            return;
+        };
+        let Some(bodies) = protocols.method_bodies(args, span.start.offset) else {
+            return;
+        };
+        // Open only the written method expressions, not names, parameters
+        // or nested opaque forms. Do not extend any other lint rule here.
+        for form in bodies.into_iter().flatten() {
+            if let Kind::List(items) = &form.kind
+                && let [head, _, _] = items.as_slice()
+                && let Kind::Symbol(spelling) = &head.kind
+                && !self.protocols.as_ref().is_some_and(|p| p.shadows(spelling))
+                && self.names.core_name(spelling) == Some("reduce")
+            {
+                self.report_reduce(form.span);
+            }
+        }
     }
 
     fn visit_test(&mut self, test: TestForm, args: &[Form]) {

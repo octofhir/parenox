@@ -125,11 +125,16 @@ pub(super) fn inspectable_core_calls(form: &Form) -> bool {
     inspect(form, Boundary::CoreCalls)
 }
 
+pub(super) fn inspectable_protocol_body(form: &Form) -> bool {
+    inspect(form, Boundary::ProtocolBody)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
     Consumer,
     Provider,
     CoreCalls,
+    ProtocolBody,
 }
 
 fn inspect(form: &Form, boundary: Boundary) -> bool {
@@ -137,7 +142,7 @@ fn inspect(form: &Form, boundary: Boundary) -> bool {
     match &form.kind {
         Kind::Symbol(name) => {
             let (qualifier, member) = name.split_once('/').unwrap_or(("", name));
-            !(boundary == Boundary::CoreCalls && namespace_interop(qualifier, member))
+            !(matches!(boundary, Boundary::CoreCalls | Boundary::ProtocolBody) && namespace_interop(qualifier, member))
                 && !matches!(name.as_str(), "Var" | "clojure.lang.Var")
                 && !matches!(qualifier, "Var" | "clojure.lang.Var")
                 && !matches!(
@@ -160,7 +165,9 @@ fn inspect(form: &Form, boundary: Boundary) -> bool {
                         | "reset-meta!"
                         | "import"
                 )
-                && !(boundary == Boundary::Provider
+                && !(boundary == Boundary::ProtocolBody && matches!(member,
+                    "defprotocol" | "definterface" | "defrecord" | "deftype" | "declare"))
+                && !(matches!(boundary, Boundary::Provider | Boundary::ProtocolBody)
                     && matches!(
                         member,
                         "def" | "defn" | "defn-" | "defmacro" | "set!" | "with-redefs"
@@ -305,7 +312,7 @@ fn provider_functions(
     Some(result)
 }
 
-fn declaration_arities(forms: &[Form]) -> bool {
+pub(super) fn declaration_arities(forms: &[Form]) -> bool {
     if let [args, _, ..] = forms
         && args.vector().is_some()
     {

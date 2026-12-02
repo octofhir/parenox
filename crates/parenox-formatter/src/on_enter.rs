@@ -139,15 +139,20 @@ fn unclosed_prefix(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxN
         UnquoteMark => Unquote,
         UnquoteSplicingMark => UnquoteSplicing,
         NamespacedMapMark => NamespacedMap,
-        ConditionalMark if marker.text() == "#?" => Conditional,
+        ConditionalMark => Conditional,
         _ => return None,
     };
     let operand = node.last_child_or_token()?.into_node()?;
     if operand.kind() != Error || usize::from(operand.text_range().end()) != eof {
         return None;
     }
-    if kind == Conditional && !complete_conditional_pairs(&operand) {
-        return None;
+    if kind == Conditional {
+        let splicing = marker.text() == "#?@";
+        if (splicing && !direct_sequence_item(node))
+            || !complete_conditional_pairs(&operand, splicing)
+        {
+            return None;
+        }
     }
     if kind == NamespacedMap {
         // Distinguish the braces of a simple namespaced map from an
@@ -171,9 +176,23 @@ fn unclosed_prefix(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxN
     Some((kind, operand))
 }
 
+// A splice needs surrounding elements to splice into. At EOF their
+// enclosing list or vector is itself usually an unfinished CST node.
+fn direct_sequence_item(node: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+
+    node.parent().is_some_and(|parent| {
+        matches!(parent.kind(), List | Vector)
+            || parent.kind() == Error
+                && parent
+                    .first_child_or_token()
+                    .is_some_and(|part| matches!(part.kind(), OpenParen | OpenBracket))
+    })
+}
+
 // After a finished branch, the next feature belongs one column past the
 // table opener. Don't infer pairs from incomplete or reader-dependent items.
-fn complete_conditional_pairs(table: &SyntaxNode) -> bool {
+fn complete_conditional_pairs(table: &SyntaxNode, splicing: bool) -> bool {
     use SyntaxKind::*;
 
     let mut parts = table.children_with_tokens();
@@ -186,6 +205,9 @@ fn complete_conditional_pairs(table: &SyntaxNode) -> bool {
         if !feature.into_token().is_some_and(|token| {
             token.kind() == Keyword && matches!(token.text(), ":clj" | ":cljs" | ":default")
         }) || !items.next().is_some_and(|value| {
+            if splicing {
+                return matches!(value.kind(), List | Vector);
+            }
             matches!(
                 value.kind(),
                 List | Vector

@@ -664,6 +664,20 @@ fn enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot() {
     check_enter_inside_unclosed_prefix(&path, "  #?(:clj (Long/parseLong s)", 33, "     ");
 }
 
+#[test]
+#[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
+fn enter_indents_after_a_splicing_reader_conditional_branch_in_the_rewrite_clj_pilot() {
+    let path = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap())
+        .with_file_name("node")
+        .join("coercer.cljc");
+    check_enter_inside_unclosed_prefix(
+        &path,
+        "        [rewrite-clj.parser.impl :as pimpl]]",
+        49,
+        "       ",
+    );
+}
+
 fn check_enter_inside_unclosed_prefix_in_pilot(
     relative: &str,
     opening_line: &str,

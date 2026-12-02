@@ -213,6 +213,7 @@ pub(crate) struct InterfaceKey {
     local: Arc<LocalInterface>,
     dependencies: Vec<Dependency>,
     core_in_project: bool,
+    core_has_root_writes: bool,
     modeled_root_writes: BTreeSet<(String, String)>,
     collection_helper_writes: [Option<&'static str>; COLLECTION_HELPER_USERS.len()],
     unavailable_all_refers: bool,
@@ -301,6 +302,11 @@ impl InterfaceKey {
                 .modeled_root_writes
                 .symmetric_difference(&before.modeled_root_writes)
                 .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+                // The keyword case proof relies on the closed stock macro implementation.
+                .chain(
+                    (self.core_has_root_writes != before.core_has_root_writes)
+                        .then_some(("clojure.core", "case")),
+                )
                 .chain(COLLECTION_HELPER_USERS.into_iter().enumerate().filter_map(
                     |(index, name)| {
                         (self.collection_helper_writes[index]
@@ -557,6 +563,7 @@ impl Model {
             local: self.local_interface.clone(),
             dependencies,
             core_in_project: globals.project_namespaces.contains("clojure.core"),
+            core_has_root_writes: globals.has_core_root_writes(),
             modeled_root_writes: globals
                 .root_writes
                 .iter()

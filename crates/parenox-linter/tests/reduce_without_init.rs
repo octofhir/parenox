@@ -412,3 +412,216 @@ fn cond_preserves_selected_jvm_branches_and_does_not_enter_external_models() {
         );
     }
 }
+
+#[test]
+fn visits_only_direct_reduce_calls_in_proved_local_reify_methods() {
+    let source = r#"(ns checks (:refer-clojure :exclude [make]))
+(clojure.core/defprotocol Reader "Local interface."
+  (read-next [this] [this amount] "Two arities.")
+  (-end? [this]))
+(defn make [xs]
+  (let [closed-over xs]
+    (reify Reader
+      (-end? [_] (clojure.core/reduce end closed-over))
+      (read-next [this]
+        (reduce first closed-over)
+        (reduce explicit [] closed-over)
+        '(reduce quoted closed-over)
+        #_(reduce omitted closed-over)
+        (opaque-macro (reduce data closed-over))
+        (do (reduce not-a-direct-body-form closed-over))
+        (get-in {} [:different-rule]))
+      (read-next [this amount]
+        (reduce second closed-over)))))
+"#;
+    let config =
+        Config::from_edn("{:rules {:reduce-without-init :warning :single-key-in :warning}}")
+            .unwrap();
+    let hits = lint_with_config(source, Language::Clojure, &config);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| {
+                (
+                    hit.code,
+                    &source[hit.span.start.offset..hit.span.end.offset],
+                )
+            })
+            .collect::<Vec<_>>(),
+        [
+            (RULE, "(clojure.core/reduce end closed-over)"),
+            (RULE, "(reduce first closed-over)"),
+            (RULE, "(reduce second closed-over)"),
+        ]
+    );
+}
+
+#[test]
+fn reify_requires_a_complete_earlier_local_protocol_and_matching_signatures() {
+    for form in [
+        "(reify Object (toString [_] (reduce f xs)))",
+        "(reify foreign/Reducer (fold [_] (reduce f xs)))",
+        "(reify :no-print true Reducer (fold [_] (reduce f xs)))",
+        "(reify Reducer java.io.Closeable (fold [_] (reduce f xs)))",
+        "(reify Reducer (unknown [_] (reduce f xs)))",
+        "(reify Reducer (fold [] (reduce f xs)))",
+        "(reify Reducer (fold (_ arg) (reduce f xs)))",
+        "(reify Reducer (fold [_ extra] (reduce f xs)))",
+        "(reify Reducer (fold [_] (reduce f xs)) (fold [this] nil))",
+        "(reify Reducer (fold [^Object _] (reduce f xs)))",
+        "(reify Reducer (fold [[this]] (reduce f xs)))",
+        "(reify Reducer (fold [other/this] (reduce f xs)))",
+        "(reify Reducer (fold [&] (reduce f xs)))",
+        "(reify Reducer (fold [42] (reduce f xs)))",
+        "(reify Reducer (fold [_] (reduce f xs)) (oops [x] nil))",
+        "(reify* [Reducer] (fold [_] (reduce f xs)))",
+        "(reify Reducer (fold [_] (reduce f xs)) [not-a-method])",
+        "(unknown-wrapper (reify Reducer (fold [_] (reduce f xs))))",
+        "'(reify Reducer (fold [_] (reduce f xs)))",
+        "#_(reify Reducer (fold [_] (reduce f xs))) nil",
+    ] {
+        let source =
+            format!("(ns checks) (defprotocol Reducer (fold [this])) (defn make [xs] {form})");
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+
+    for declarations in [
+        "",
+        "(defprotocol Reducer (fold [this]) (fold [this x]))",
+        "(defprotocol Reducer (fold [this] [self]))",
+        "(defprotocol Reducer (fold [this x x]))",
+        "(defprotocol Reducer (fold [this this]))",
+        "(defprotocol Reducer (fold [this]) (fold_name [this]))",
+        "(defprotocol Reducer (fold [this]) (getClass [this]))",
+        "(defprotocol Reducer (fold [this]) (meta [this]))",
+        "(defprotocol Reducer (fold [this x] invalid))",
+        "(defprotocol Reducer (fold [this])) (def Reducer Other)",
+        "(defprotocol Reducer (fold [this])) (defn malformed [1] nil)",
+        "(defprotocol Reducer (fold [this])) (unknown-declaration)",
+        "(defprotocol ^:private Reducer (fold [this]))",
+        "(defprotocol Reducer :extend-via-metadata true (fold [this]))",
+    ] {
+        let source = format!(
+            "(ns checks) {declarations} (defn make [xs] (reify Reducer (fold [_] (reduce f xs))))"
+        );
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+    assert!(
+        sites(
+            "(ns checks) (defn make [xs] (reify Reducer (fold [_] (reduce f xs))))
+         (defprotocol Reducer (fold [this]))"
+        )
+        .is_empty()
+    );
+    assert!(
+        sites(
+            "(ns checks) (defprotocol Reducer (fold [this]))
+         (defn make [xs] (reify Reducer (fold [_] (reduce f xs)))) ("
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn reify_respects_lexical_shadowing_protocol_vars_and_explicit_namespace_effects() {
+    let source = r#"(ns checks)
+(defprotocol Reducer (fold [this]))
+(defn make [xs]
+  (let [reify opaque]
+    (reify Reducer (fold [_] (clojure.core/reduce wrong xs)))
+    (clojure.core/reify Reducer
+      (fold [reduce]
+        (reduce opaque xs)
+        (clojure.core/reduce qualified xs)))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce qualified xs)"]);
+
+    for declarations in [
+        "(defprotocol Other (reduce [this x]))",
+        "(defprotocol Other (reify [this x]))",
+        "(defprotocol Other (defprotocol [this x]))",
+        "(defprotocol Other (let [this x]))",
+        "(defn install [] (defprotocol Hidden (reduce [this x])))",
+        "(defn install [] (alter-var-root #'clojure.core/reduce (constantly replacement)))",
+        "(defn install [] (.addAlias (clojure.lang.Namespace/find 'checks)
+                                     (symbol \"clojure.core\") replacement))",
+    ] {
+        let source = format!(
+            "(ns checks) {declarations} (defprotocol Reducer (fold [this]))
+             (defn make [xs] (let [items xs] (reify Reducer (fold [_] (reduce f items)))))"
+        );
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+
+    for declaration in [
+        "(:require [other :refer [reify]])",
+        "(:require [other :refer [reduce]])",
+        "(:require [other :refer [rename-me] :rename {rename-me reduce}])",
+        "(:require [other :refer [defprotocol]])",
+        "(:require [other :refer [Reducer]])",
+        "(:require [other :as clojure.core])",
+        "(:import (external Reducer))",
+    ] {
+        let source = format!(
+            "(ns checks {declaration}) (defprotocol Reducer (fold [this]))
+             (defn make [xs] (reify Reducer (fold [_] (reduce f xs))))"
+        );
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+    let source = r#"(ns checks)
+(defprotocol Reducer (reduce [this x]))
+(defn make [xs]
+  (reify Reducer (reduce [_ extra]
+    (reduce wrong xs)
+    (clojure.core/reduce qualified xs))))
+"#;
+    assert_eq!(sites(source), ["(clojure.core/reduce qualified xs)"]);
+}
+
+#[test]
+fn reify_proof_is_jvm_only() {
+    let source = r#"(ns checks)
+(defprotocol Reducer (fold [this]))
+(defn make [xs]
+  #?(:clj (clojure.core/reify Reducer (fold [_] (reduce jvm xs)))
+     :cljs (reify Reducer (fold [_] (reduce js xs)))))
+"#;
+    for (branch, expected) in [
+        (":clj", &["(reduce jvm xs)"][..]),
+        (":both", &["(reduce jvm xs)"][..]),
+        (":cljs", &[][..]),
+    ] {
+        let cfg = Config::from_edn(&format!(
+            "{{:rules {{:reduce-without-init :warning}} :cljc-branches {branch}}}"
+        ))
+        .unwrap();
+        let hits = lint_with_config(source, Language::Cljc, &cfg);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| &source[hit.span.start.offset..hit.span.end.offset])
+                .collect::<Vec<_>>(),
+            expected,
+            "{branch}"
+        );
+    }
+}
+
+#[test]
+fn rejects_local_protocols_with_colliding_jvm_signatures_or_interface_names() {
+    for (a, b) in [
+        ("pull?", "pull-QMARK-"),
+        ("fetch!", "fetch-BANG-"),
+        ("a?BANG-", "a-QMARK!"),
+    ] {
+        let source = format!(
+            "(ns checks) (defprotocol Reader ({a} [this]) ({b} [this]))
+             (defn make [xs] (reify Reader ({a} [_] (reduce f xs)) ({b} [_] nil)))"
+        );
+        assert!(sites(&source).is_empty(), "{source}");
+    }
+
+    let source = r#"(ns checks)
+(defprotocol Entry-Reader (pull [this]))
+(defprotocol Entry_Reader (fetch [this]))
+(defn make [xs] (reify Entry-Reader (pull [_] (reduce f xs))))"#;
+    assert!(sites(source).is_empty(), "{source}");
+}

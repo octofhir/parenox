@@ -658,6 +658,22 @@ fn malli_cond_reduce_matches_clj_kondo_in_jvm_modes() {
     );
 }
 
+#[test]
+#[ignore = "requires pinned Malli source and a clj-kondo executable"]
+fn malli_reify_reduce_matches_clj_kondo_in_jvm_modes() {
+    let source =
+        PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").expect("PARENOX_MALLI_PILOT"));
+    portable_lint_smoke(
+        &source,
+        "src/malli/registry.cljc",
+        "reduce-without-init",
+        &[(59, 21, 59, 71)],
+        false,
+        &[],
+        "#{}",
+    );
+}
+
 fn rewrite_clj_source_root() -> PathBuf {
     PathBuf::from(
         std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),

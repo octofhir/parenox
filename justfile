@@ -72,7 +72,7 @@ rewrite-link-smoke reader_source:
 
 # Verify Enter indentation after a completed branch in an open JVM reader table.
 rewrite-conditional-enter-smoke reader_source:
-    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp formatting::enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot -- --ignored --exact
+    PARENOX_REWRITE_CLJ_SOURCE={{quote(reader_source)}} cargo test --locked --release --test lsp -- --ignored --exact formatting::enter_indents_after_a_reader_conditional_branch_in_the_rewrite_clj_pilot formatting::enter_indents_after_a_splicing_reader_conditional_branch_in_the_rewrite_clj_pilot
 
 # Verify lexical semantic tokens on the pinned Malli ClojureScript source.
 malli-cljs-smoke project:
@@ -93,6 +93,10 @@ rewrite-lint-smoke kondo reader_source:
 # Compare reduce in a stock cond branch on pinned Malli.
 malli-cond-lint-smoke kondo project:
     PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --test lint_cli malli_cond_reduce_matches_clj_kondo_in_jvm_modes -- --ignored
+
+# Compare reduce in a proved reify method on pinned Malli.
+malli-reify-lint-smoke kondo project:
+    PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_MALLI_PILOT={{quote(project)}} cargo test --locked --test lint_cli malli_reify_reduce_matches_clj_kondo_in_jvm_modes -- --ignored
 
 # Normalize two lint reports to source byte ranges without running project code.
 lint-report-diff source_root parenox_report kondo_report:
