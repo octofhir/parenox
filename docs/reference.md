@@ -382,6 +382,22 @@ file once it imports a declared namespace. They assume stock assertion
 dispatch and skip a visible `assert-expr` extension or a redefinition of
 a stock form or a declared function. No project code runs.
 
+To verify ordinary calls from source, repeat `--function-source` for the
+actual JVM provider files. This is separate from the paths being linted:
+
+```sh
+parenox lint --config lint.edn --function-source src/example/tools.cljc src/app.cljc
+```
+
+With this flag, a function listed in `:function-calls` must resolve to a
+plain public JVM `defn` with a fixed, matching arity in the supplied
+sources. Missing, ambiguous, or unsupported declarations do not fall back
+to the manual contract. This mode checks `single-key-in` in the arguments
+of verified calls and can follow a suffix of verified steps in stock
+`->`. It stops at unknown steps. Supply the actual source revision:
+Parenox does not discover providers, load namespaces, expand macros, or
+infer arbitrary runtime Var changes.
+
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
 Warnings still appear in plain text, JSON and SARIF, for both files and
@@ -1842,7 +1858,8 @@ project, a buffer has no project context.
   in the first `ns` form's `:require` in `.clj` and `.cljc`.
   In `.cljc`, this includes simple libspecs in a selected JVM reader
   branch. Inactive branches, unknown or ambiguous namespaces, JAR
-  sources, and prefix groups are not linked.
+  sources, and prefix groups are not linked. The reader conditional may
+  wrap an individual libspec or a whole `:require` clause.
 - **Go to Definition** also follows a quoted library name, alias or
   `:refer` name in a completed top-level `(require ...)` form. Later
   uses follow bindings introduced by calls above them. A lexical binding

@@ -71,6 +71,7 @@ const CORE_SET: &str = "clojure.core/set";
 const CORE_KEYWORD: &str = "clojure.core/keyword";
 const CORE_SYMBOL: &str = "clojure.core/symbol";
 const CORE_GENSYM: &str = "clojure.core/gensym";
+const CORE_QUALIFIED_KEYWORD: &str = "clojure.core/qualified-keyword?";
 pub(super) const CORE_FORMAT: &str = "clojure.core/format";
 
 fn inferred_function_result(
@@ -1574,6 +1575,7 @@ impl<'model> Checker<'model> {
                     | CORE_KEYWORD
                     | CORE_SYMBOL
                     | CORE_GENSYM
+                    | CORE_QUALIFIED_KEYWORD
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
@@ -1830,7 +1832,16 @@ impl<'model> Checker<'model> {
                 return self
                     .unsupported(span, format!("{name} requires the standard JVM function"));
             }
-            return self.check_identifier(name, part, &args[0]);
+            let mut value = self.check_identifier(name, part, &args[0]);
+            if matches!(part, IdentifierPart::Namespace)
+                && let Some(call) = written
+                && let [operand] = call.operands
+                && let Some(local) = operand.symbol()
+                && call.env.is_qualified_keyword(local)
+            {
+                value.narrow(value.known.without_nil());
+            }
+            return value;
         }
         if name == CORE_KEYWORD {
             return self.make_keyword(args);
@@ -1889,6 +1900,7 @@ impl<'model> Checker<'model> {
                     | "clojure.core/map?"
                     | "clojure.core/vector?"
                     | "clojure.core/any?"
+                    | CORE_QUALIFIED_KEYWORD
                     | "clojure.core/disj"
                     | "clojure.core/dissoc"
                     | "clojure.core/find"
@@ -2106,6 +2118,7 @@ impl<'model> Checker<'model> {
             "clojure.string/split" => self.split_string(args),
             "clojure.core/str" => self.str_result(args),
             CORE_GENSYM => Type::Symbol,
+            CORE_QUALIFIED_KEYWORD => identifiers::qualified_keyword_result(&args[0].0.known),
             "clojure.core/map?" if self.globals.project_namespaces.contains("clojure.core") => {
                 self.may_throw();
                 return self.unsupported(span, "map? requires the standard clojure.core predicate");
@@ -2472,6 +2485,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | CORE_KEYWORD
             | CORE_SYMBOL
             | CORE_GENSYM
+            | CORE_QUALIFIED_KEYWORD
             | "clojure.core/map?"
             | "clojure.core/vector?"
             | "clojure.core/identity"

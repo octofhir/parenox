@@ -334,6 +334,122 @@ fn lint_preserves_unexcluded_core_calls_in_the_selected_jvm_branch() {
 }
 
 #[test]
+fn lint_explicit_function_source_verifies_but_does_not_lint_the_provider() {
+    let project = TestDir::new("function source");
+    let source = b"(ns example (:require [lib.sample :as a]))\n\
+                   (defn f [data] (-> data (update-in [:threaded] inc) (a/use-value)))\n\
+                   (defn g [data] (a/use-value (get-in data [:direct])))\n";
+    fs::write(project.0.join("app.cljc"), source).unwrap();
+    fs::write(
+        project.0.join("lint.edn"),
+        "{:rules {:single-key-in :warning} :function-calls #{lib.sample/use-value}}",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("provider.cljc"),
+        "(ns lib.sample)
+         #?(:clj (defn use-value [data] (get-in data [:provider-only]))
+            :cljs (defmacro use-value [_] nil))",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("duplicate.clj"),
+        "(ns lib.sample) (defmacro use-value [_] nil)",
+    )
+    .unwrap();
+
+    let flags = [
+        "--config",
+        "lint.edn",
+        "--format",
+        "json",
+        "--fail-level",
+        "error",
+    ];
+    let expectations = [
+        (&[][..], &[(3, "[:direct]")][..]),
+        (
+            &["--function-source", "provider.cljc"][..],
+            &[(2, "[:threaded]"), (3, "[:direct]")][..],
+        ),
+        (&["--function-source", "duplicate.clj"][..], &[][..]),
+        (
+            &[
+                "--function-source",
+                "provider.cljc",
+                "--function-source",
+                "duplicate.clj",
+            ][..],
+            &[][..],
+        ),
+    ];
+    for (proof, expected) in expectations {
+        let options = [&flags[..], proof].concat();
+        let file = project.lint(&[&options[..], &["app.cljc"]].concat());
+        let stdin = project.lint_stdin(
+            &[&options[..], &["--stdin-filename", "app.cljc", "-"]].concat(),
+            source,
+        );
+        assert!(file.status.success() && file.stderr.is_empty(), "{file:?}");
+        assert_eq!(stdin.status, file.status, "{stdin:?}");
+        assert_eq!(stdin.stdout, file.stdout);
+        let report: Value = serde_json::from_slice(&file.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{proof:?}: {findings:?}");
+        for (finding, (line, path)) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], "app.cljc");
+            assert_eq!(finding["code"], "single-key-in");
+            assert_eq!(finding["span"]["start"]["line"], *line);
+            let start = finding["span"]["start"]["offset"].as_u64().unwrap() as usize;
+            let end = finding["span"]["end"]["offset"].as_u64().unwrap() as usize;
+            assert_eq!(&source[start..end], path.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn lint_rejects_unspecified_or_non_jvm_function_source_inputs() {
+    let project = TestDir::new("function source inputs");
+    fs::write(project.0.join("lint.edn"), "{}").unwrap();
+    for (args, message) in [
+        (
+            &["--function-source", "never-open.clj", "app.clj"][..],
+            "--config",
+        ),
+        (
+            &[
+                "--config",
+                "lint.edn",
+                "--function-source",
+                "never-open.cljs",
+                "app.clj",
+            ][..],
+            "--function-source needs a .clj or .cljc file",
+        ),
+        (
+            &[
+                "--config",
+                "lint.edn",
+                "--function-source",
+                "./virtual.clj",
+                "--stdin-filename",
+                "virtual.clj",
+                "-",
+            ][..],
+            "stdin filename conflicts with --function-source",
+        ),
+    ] {
+        let report = project.lint(args);
+        assert_eq!(report.status.code(), Some(2), "{report:?}");
+        assert!(
+            String::from_utf8_lossy(&report.stderr).contains(message),
+            "{report:?}"
+        );
+        assert!(report.stdout.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
 fn only_lints_configured_macro_suffixes_when_the_model_is_explicit() {
     let project = TestDir::new("macro lint model");
     let source = "(ns sample (:require [example.wrapper :as w]))\n\
@@ -496,32 +612,59 @@ fn clj_kondo_pilot_single_key_in_matches_with_function_contracts() {
 #[test]
 #[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
 fn rewrite_editz_single_key_matches_clj_kondo_in_jvm_modes() {
+    rewrite_single_key_smoke("zip/editz.cljc", &[(85, 26, 34), (98, 43, 46)], &[], "#{}");
+}
+
+#[test]
+#[ignore = "requires rewrite-clj 1.2.50 source and a clj-kondo executable"]
+fn rewrite_paredit_single_key_matches_clj_kondo_in_jvm_modes() {
+    rewrite_single_key_smoke(
+        "paredit.cljc",
+        &[(144, 34, 45), (241, 35, 44), (753, 36, 47), (757, 41, 44)],
+        &["node.cljc", "zip.cljc"],
+        "#{rewrite-clj.node/string-node rewrite-clj.zip/replace rewrite-clj.zip/insert-right}",
+    );
+}
+
+fn rewrite_single_key_smoke(
+    relative: &str,
+    spans: &[(u64, u64, u64)],
+    proof_sources: &[&str],
+    functions: &str,
+) {
     let source = PathBuf::from(
         std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").expect("PARENOX_REWRITE_CLJ_SOURCE"),
-    )
-    .with_file_name("zip/editz.cljc");
-    let source = fs::read_to_string(source).unwrap();
-    for token in [
-        ":hooks",
-        ":clj-kondo/config",
-        ":dangerously-allow-string-hooks",
-    ] {
-        assert!(
-            !source.contains(token),
-            "unexpected inline configuration: {token}"
-        );
+    );
+    let root = source.parent().unwrap();
+    let path = std::path::Path::new(relative)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let project = TestDir::new(path);
+    for input in std::iter::once(relative).chain(proof_sources.iter().copied()) {
+        let contents = fs::read_to_string(root.join(input)).unwrap();
+        for token in [
+            ":hooks",
+            ":clj-kondo/config",
+            ":dangerously-allow-string-hooks",
+        ] {
+            assert!(
+                !contents.contains(token),
+                "unexpected inline configuration: {token}"
+            );
+        }
+        let name = std::path::Path::new(input).file_name().unwrap();
+        fs::write(project.0.join(name), contents).unwrap();
     }
-    let project = TestDir::new("rewrite-clj editz");
-    let path = "editz.cljc";
-    fs::write(project.0.join(path), source).unwrap();
     fs::create_dir(project.0.join("kondo")).unwrap();
     let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
         .canonicalize()
         .unwrap();
-    let expected = [
-        (path, "single-key-in", "warning", 85, 26, 85, 34),
-        (path, "single-key-in", "warning", 98, 43, 98, 46),
-    ];
+    let expected: Vec<_> = spans
+        .iter()
+        .map(|&(row, start, end)| (path, "single-key-in", "warning", row, start, row, end))
+        .collect();
     for (branch, features) in [
         ("clj", "[:clj]"),
         ("cljs", "[:cljs]"),
@@ -530,20 +673,24 @@ fn rewrite_editz_single_key_matches_clj_kondo_in_jvm_modes() {
         fs::write(
             project.0.join("lint.edn"),
             format!(
-                "{{:cljc-branches :{branch}
+                "{{:cljc-branches :{branch} :function-calls {functions}
                    :rules {{:empty-do :off :identical-if-literals :off :single-key-in :warning}}}}"
             ),
         )
         .unwrap();
-        let ours = project.lint(&[
+        let mut args = vec![
             "--config",
             "lint.edn",
             "--format",
             "json",
             "--fail-level",
             "error",
-            path,
-        ]);
+        ];
+        for provider in proof_sources {
+            args.extend(["--function-source", *provider]);
+        }
+        args.push(path);
+        let ours = project.lint(&args);
         assert!(ours.status.success() && ours.stderr.is_empty(), "{ours:?}");
         let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
         let ours = parenox_pilot_findings(&ours);

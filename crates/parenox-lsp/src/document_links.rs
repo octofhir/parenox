@@ -31,20 +31,30 @@ pub fn namespace_requires(
         )
     };
     let mut links = Vec::new();
-    for spec in forms(&namespace)
-        .skip(2)
-        .filter_map(require_clause)
-        .flat_map(|clause| forms(&clause).skip(1))
-    {
-        if portable && spec.kind() == SyntaxKind::Conditional {
-            links.extend(
-                conditional_specs(spec)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(&mut resolve),
-            );
+    let mut visit_clause = |clause| {
+        let Some(clause) = require_clause(clause) else {
+            return;
+        };
+        for spec in forms(&clause).skip(1) {
+            if portable && spec.kind() == SyntaxKind::Conditional {
+                links.extend(
+                    conditional_forms(spec)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(&mut resolve),
+                );
+            } else {
+                links.extend(resolve(spec));
+            }
+        }
+    };
+    for clause in forms(&namespace).skip(2) {
+        if portable && clause.kind() == SyntaxKind::Conditional {
+            for candidate in conditional_forms(clause).into_iter().flatten() {
+                visit_clause(candidate);
+            }
         } else {
-            links.extend(resolve(spec));
+            visit_clause(clause);
         }
     }
     links
@@ -73,7 +83,7 @@ fn require_clause(part: SyntaxElement) -> Option<SyntaxNode> {
     (head.kind() == SyntaxKind::Keyword && head.text() == ":require").then_some(node)
 }
 
-fn conditional_specs(part: SyntaxElement) -> Option<Vec<SyntaxElement>> {
+fn conditional_forms(part: SyntaxElement) -> Option<Vec<SyntaxElement>> {
     use SyntaxKind::*;
 
     let conditional = part.into_node()?;
@@ -88,7 +98,7 @@ fn conditional_specs(part: SyntaxElement) -> Option<Vec<SyntaxElement>> {
         .into_node()
         .filter(|node| node.kind() == List)?;
     let mut parts = forms(&table);
-    let mut specs = Vec::new();
+    let mut candidates = Vec::new();
     while let Some(feature) = parts.next() {
         let feature = feature
             .into_token()
@@ -101,12 +111,12 @@ fn conditional_specs(part: SyntaxElement) -> Option<Vec<SyntaxElement>> {
             let body = value
                 .into_node()
                 .filter(|node| matches!(node.kind(), Vector | List))?;
-            specs.extend(forms(&body));
+            candidates.extend(forms(&body));
         } else {
-            specs.push(value);
+            candidates.push(value);
         }
     }
-    Some(specs)
+    Some(candidates)
 }
 
 fn simple_library_name(part: SyntaxElement) -> Option<SyntaxToken> {

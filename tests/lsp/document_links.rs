@@ -189,6 +189,114 @@ fn document_links_keep_completed_namespaces_without_recovering_later_ones() {
 }
 
 #[test]
+fn document_links_follow_only_selected_direct_require_clauses() {
+    let fixture = Fixture::new("conditional require clauses");
+    let caller = fixture.0.join("src/caller.cljc");
+    let common = fixture.0.join("src/common.cljc");
+    let selected = fixture.0.join("src/selected.cljc");
+    let spliced = fixture.0.join("src/spliced.clj");
+    let ignored = fixture.0.join("src/ignored.clj");
+    for (path, name) in [
+        (&common, "lib.common"),
+        (&selected, "lib.selected"),
+        (&spliced, "lib.spliced"),
+        (&ignored, "lib.ignored"),
+    ] {
+        fs::write(path, format!("(ns {name})\n")).unwrap();
+    }
+    let source = concat!(
+        "(ns caller\r\n",
+        "  (:require [lib.common])\r\n",
+        "  #?(:cljs (:require [lib.selected :as from-js])\r\n",
+        "     :default (:require [lib.selected :as from-jvm]))\r\n",
+        "  #?@(:clj [(:require [lib.spliced]) (:use lib.ignored)]\r\n",
+        "      :cljs [(:require [lib.ignored])]))\r\n",
+        "'#?(:clj (:require [lib.ignored]))\r\n",
+    );
+    let responses = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        open(&caller, source),
+        query(2, &caller),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = &responses.iter().find(|msg| msg["id"] == 2).unwrap()["result"];
+    assert_eq!(
+        result,
+        &json!([
+            link(source, 1, "lib.common", &common),
+            link(source, 3, "lib.selected", &selected),
+            link(source, 4, "lib.spliced", &spliced),
+        ])
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned Malli checkout in PARENOX_MALLI_PILOT"]
+fn document_links_follow_a_whole_conditional_require_in_the_malli_pilot() {
+    let pilot = PathBuf::from(std::env::var_os("PARENOX_MALLI_PILOT").unwrap());
+    let fixture = Fixture::new("Malli conditional require clause");
+    let src = fixture.0.join("src/malli");
+    fs::create_dir_all(src.join("experimental")).unwrap();
+    for name in ["dev.clj", "experimental.cljc"] {
+        fs::copy(pilot.join("src/malli").join(name), src.join(name)).unwrap();
+    }
+    let path = pilot.join("test/malli/experimental/always_test.cljc");
+    let caller = src.join("experimental/always_test.cljc");
+    fs::copy(&path, &caller).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    let source = original.replace('\n', "\r\n").replacen(
+        "(:require [malli.dev])",
+        "(:require #_\"🧪\" [malli.dev])",
+        1,
+    );
+    let file = uri(&caller);
+    let definition = |id, character| {
+        json!({"jsonrpc":"2.0","id":id,"method":"textDocument/definition","params":{
+            "textDocument":{"uri":file},"position":{"line":4,"character":character}
+        }})
+    };
+    let responses = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        open(&caller, &source),
+        query(2, &caller),
+        definition(3, 24), // Inside the UTF-16 surrogate pair.
+        definition(4, 28),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},"contentChanges":[{"range":{
+                "start":{"line":4,"character":5},"end":{"line":4,"character":9}
+            },"text":":cljs"}]
+        }}),
+        query(5, &caller),
+        definition(6, 29), // Same physical require, but inactive in the JVM branch.
+        json!({"jsonrpc":"2.0","id":7,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+    let result = |id| &responses.iter().find(|msg| msg["id"] == id).unwrap()["result"];
+    let neighbor = link(
+        &source,
+        3,
+        "malli.experimental",
+        &src.join("experimental.cljc"),
+    );
+    let provider = uri(&src.join("dev.clj"));
+    assert_eq!(
+        result(2),
+        &json!([neighbor,{
+            "target":provider,"range":{
+                "start":{"line":4,"character":28},"end":{"line":4,"character":37}
+            }
+        }])
+    );
+    assert!(result(3).is_null());
+    assert_eq!(result(4)["uri"], provider);
+    assert_eq!(result(5), &json!([neighbor]));
+    assert!(result(6).is_null());
+    assert_eq!(fs::read_to_string(&caller).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 #[ignore = "set PARENOX_REWRITE_CLJ_SOURCE to extracted rewrite_clj/reader.cljc"]
 fn document_links_follow_jvm_spliced_requires_in_the_rewrite_clj_pilot() {
     let pilot = PathBuf::from(std::env::var_os("PARENOX_REWRITE_CLJ_SOURCE").unwrap());

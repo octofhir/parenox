@@ -121,13 +121,24 @@ impl<'a> CallImports<'a> {
         }
     }
 
-    pub(super) fn body_after(&self, spelling: &str, config: &Config) -> Option<usize> {
+    pub(super) fn static_call<'head>(&self, spelling: &'head str) -> Option<(&'a str, &'head str)> {
         if self.loaded.is_empty() {
             return None;
         }
         let (prefix, name) = spelling.split_once('/')?;
-        let namespace = self.namespace(prefix, true)?;
-        if self.rebound.contains(&(namespace, name)) {
+        Some((self.namespace(prefix, true)?, name))
+    }
+
+    pub(super) fn body_after(
+        &self,
+        spelling: &str,
+        config: &Config,
+        legacy_functions: bool,
+    ) -> Option<usize> {
+        let (namespace, name) = self.static_call(spelling)?;
+        if self.rebound.contains(&(namespace, name))
+            || !legacy_functions && config.is_function_call(namespace, name)
+        {
             return None;
         }
         config.call_body_start(namespace, name)

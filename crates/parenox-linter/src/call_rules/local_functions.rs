@@ -7,7 +7,7 @@ use parenox_frontend::reader::{Form, Kind};
 use super::{WrittenNames, strip_first};
 
 // Clojure/JVM Compiler.MAX_POSITIONAL_ARITY.
-const MAX_POSITIONAL_ARITY: usize = 20;
+pub(super) const MAX_POSITIONAL_ARITY: usize = 20;
 
 #[derive(Default)]
 pub(super) struct LocalFunctions<'a>(BTreeMap<&'a str, Definition>);
@@ -91,6 +91,10 @@ pub(super) fn stock_top_level(form: &Form, names: &WrittenNames<'_>) -> bool {
         return matches!(names.core_name(head), Some("defn" | "defn-"));
     }
     // The usual compiler diagnostic flag does not write a function Var.
+    reflection_flag(form)
+}
+
+pub(super) fn reflection_flag(form: &Form) -> bool {
     let Kind::List(items) = &form.kind else {
         return false;
     };
@@ -100,7 +104,7 @@ pub(super) fn stock_top_level(form: &Form, names: &WrittenNames<'_>) -> bool {
             && matches!(value.kind, Kind::Bool(_)))
 }
 
-fn simple_symbol(form: &Form) -> Option<&str> {
+pub(super) fn simple_symbol(form: &Form) -> Option<&str> {
     let Kind::Symbol(name) = &form.kind else {
         return None;
     };

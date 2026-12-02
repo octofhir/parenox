@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use parenox::reader::Span;
-use parenox_linter::{self, Code, Config, Finding, Language, Level};
+use parenox_linter::{self, Code, Config, Finding, JvmFunctionEvidence, Language, Level};
 use serde::Serialize;
 
 use crate::cli::{LintFailLevel, LintFormat, LintOptions, ProjectOptions};
@@ -112,12 +112,29 @@ pub(super) fn run(options: LintOptions) -> Result<u8, String> {
         Some(path) => read_config(path)?,
         None => Config::default(),
     };
+    let evidence = if options.function_sources.is_empty() {
+        None
+    } else {
+        let sources =
+            read_function_sources(&options.function_sources, stdin.map(|(label, _)| label))?;
+        let inputs = sources
+            .iter()
+            .map(|(text, lang)| (text.as_str(), *lang))
+            .collect::<Vec<_>>();
+        Some(JvmFunctionEvidence::from_sources(&inputs, &config))
+    };
     let mut stdout = io::stdout().lock();
     let mut failed = false;
     let mut report = Report::new(options.format)?;
     let mut lint_source =
         |path: ArtifactPath<'_>, source: &str, language: Language| -> Result<(), String> {
-            for finding in parenox_linter::lint_with_config(source, language, &config) {
+            let findings = match &evidence {
+                None => parenox_linter::lint_with_config(source, language, &config),
+                Some(evidence) => {
+                    parenox_linter::lint_with_function_evidence(source, language, &config, evidence)
+                }
+            };
+            for finding in findings {
                 failed |= match options.fail_level {
                     LintFailLevel::Warning => true,
                     LintFailLevel::Error => finding.level == Level::Error,
@@ -144,6 +161,32 @@ pub(super) fn run(options: LintOptions) -> Result<u8, String> {
     }
     report.write(&mut stdout)?;
     Ok(u8::from(failed))
+}
+
+fn read_function_sources(
+    paths: &[PathBuf],
+    stdin_label: Option<&Path>,
+) -> Result<Vec<(String, Language)>, String> {
+    paths
+        .iter()
+        .map(|path| {
+            if stdin_label.is_some_and(|label| stdin_buffer::same_location(label, path)) {
+                return Err(format!(
+                    "{}: stdin filename conflicts with --function-source",
+                    path.display()
+                ));
+            }
+            let Some(dialect @ (Language::Clojure | Language::Cljc)) = language(path) else {
+                return Err(format!(
+                    "{}: --function-source needs a .clj or .cljc file",
+                    path.display()
+                ));
+            };
+            let source =
+                fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok((source, dialect))
+        })
+        .collect()
 }
 
 fn source_roots(options: &LintOptions) -> Result<Cow<'_, [PathBuf]>, String> {

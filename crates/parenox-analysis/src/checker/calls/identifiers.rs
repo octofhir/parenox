@@ -54,6 +54,16 @@ fn identifier_parts(spelling: &str) -> (Option<&str>, &str) {
         })
 }
 
+pub(super) fn qualified_keyword_result(input: &Type) -> Type {
+    match input {
+        Type::Key(text) => Type::Bool(identifier_parts(text).0.is_some()),
+        Type::Union(parts) => Type::union(parts.iter().map(qualified_keyword_result)),
+        Type::Never => Type::Never,
+        ty if ty.known_intersection(&Type::Keyword) == Some(Type::Never) => Type::Bool(false),
+        _ => Type::Boolean,
+    }
+}
+
 fn keyword_literal(namespace: Option<&str>, name: &str) -> Type {
     identifier_spelling(":", namespace, name).map_or(Type::Keyword, Type::Key)
 }

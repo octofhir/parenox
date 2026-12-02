@@ -331,6 +331,8 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "last"
                 | "keys"
                 | "keyword"
+                | "qualified-keyword?"
+                | "namespace"
                 | "symbol"
                 | "gensym"
                 | "format"

@@ -1,5 +1,6 @@
 //! Built-in call rules in known JVM expression positions. No macro expansion.
 
+mod function_evidence;
 mod local_functions;
 mod macro_imports;
 mod test_imports;
@@ -11,7 +12,8 @@ use parenox_frontend::reader::{Form, Kind, Span};
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
 use crate::{Code, Config, Finding, Level, case_expressions, function_bodies, strip_first};
-use local_functions::LocalFunctions;
+pub use function_evidence::JvmFunctionEvidence;
+use local_functions::{LocalFunctions, reflection_flag};
 use macro_imports::CallImports;
 use test_imports::{TestForm, TestImports};
 
@@ -21,6 +23,7 @@ pub(super) fn check(
     forms: &[Form],
     rules: RuleLevels<'_>,
     config: &Config,
+    function_evidence: Option<&JvmFunctionEvidence>,
     findings: &mut Vec<Finding>,
 ) {
     let single_key_in = rules.level(Code::SingleKeyIn);
@@ -77,15 +80,26 @@ pub(super) fn check(
     {
         names.local_functions.clear();
     }
+    let legacy_functions = function_evidence.is_none();
+    let evidence = function_evidence.filter(|evidence| {
+        single_key_in.is_some()
+            && !evidence.is_empty()
+            && !evidence.contains_namespace(name)
+            && !names.mutates_namespaces
+            && function_evidence::static_namespace(&forms[0], clauses)
+            && body.iter().all(function_evidence::inspectable)
+    });
     let before = findings.len();
     Walk {
         names,
         tests,
         imports,
         config,
+        evidence,
+        legacy_functions,
         single_key_in,
         reduce_without_init,
-        allow_local_threading: true,
+        allow_lexical_call_proof: true,
         findings,
     }
     .visit_all(body);
@@ -412,9 +426,11 @@ struct Walk<'a, 'report> {
     tests: TestImports<'a>,
     imports: CallImports<'a>,
     config: &'report Config,
+    evidence: Option<&'report JvmFunctionEvidence>,
+    legacy_functions: bool,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
-    allow_local_threading: bool,
+    allow_lexical_call_proof: bool,
     findings: &'report mut Vec<Finding>,
 }
 
@@ -425,10 +441,10 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn visit_without_local_call_proof(&mut self, forms: &[Form]) {
-        let local = std::mem::replace(&mut self.allow_local_threading, false);
+    fn visit_without_lexical_call_proof(&mut self, forms: &[Form]) {
+        let local = std::mem::replace(&mut self.allow_lexical_call_proof, false);
         self.visit_all(forms);
-        self.allow_local_threading = local;
+        self.allow_lexical_call_proof = local;
     }
 
     fn visit(&mut self, form: &Form) {
@@ -494,7 +510,7 @@ impl Walk<'_, '_> {
             }
             (Some("->>"), [_, .., last]) => {
                 self.final_reduce_step(last);
-                if self.allow_local_threading
+                if self.allow_lexical_call_proof
                     && let [seed, step] = args
                     && let Some(explicit_args) = self
                         .names
@@ -517,11 +533,12 @@ impl Walk<'_, '_> {
             }
             (Some("let" | "loop"), _) => return self.visit_bindings(args),
             (Some("with-redefs"), [bindings, body @ ..]) => {
-                if self.imports.functions_in_scope
+                if self.legacy_functions
+                    && self.imports.functions_in_scope
                     && let Some(bindings) = bindings.vector()
                     && self.imports.external_redefs(bindings, self.config)
                 {
-                    self.visit_without_local_call_proof(body);
+                    self.visit_without_lexical_call_proof(body);
                 }
                 return;
             }
@@ -550,13 +567,17 @@ impl Walk<'_, '_> {
             | (Some("if-not"), [_, _] | [_, _, _])
             | (Some("and" | "or"), _) => {}
             _ => {
+                if self.source_function(head, args.len()) {
+                    self.visit_source_arguments(args);
+                    return;
+                }
                 if let Some(body) = self
                     .imports
-                    .body_after(spelling, self.config)
+                    .body_after(spelling, self.config, self.legacy_functions)
                     .and_then(|offset| args.get(offset..))
                 {
                     // A modeled external macro does not prove local lexical bindings.
-                    self.visit_without_local_call_proof(body);
+                    self.visit_without_lexical_call_proof(body);
                 }
                 return;
             }
@@ -581,7 +602,9 @@ impl Walk<'_, '_> {
                         operands,
                     ) {
                         (Some("nil?"), [value]) => self.visit(value),
-                        (Some("="), [_, _]) if self.imports.functions_in_scope => {
+                        (Some("="), [_, _])
+                            if self.legacy_functions && self.imports.functions_in_scope =>
+                        {
                             self.visit_all(operands);
                         }
                         _ => {}
@@ -608,11 +631,42 @@ impl Walk<'_, '_> {
         function_bodies(forms, |body| self.visit_all(body));
     }
 
+    fn source_function(&self, head: &Form, arity: usize) -> bool {
+        let Some(evidence) = self.evidence else {
+            return false;
+        };
+        if !self.allow_lexical_call_proof {
+            return false;
+        }
+        let Kind::Symbol(spelling) = &head.kind else {
+            return false;
+        };
+        // A bare -> step is recorded as a written name by the manual-model
+        // guard. Here we separately reject overt Var access and namespace
+        // effects and never enter with-redefs or modeled macro bodies.
+        let Some((namespace, name)) = self.imports.static_call(spelling) else {
+            return false;
+        };
+        self.config.is_function_call(namespace, name)
+            && evidence.arity_in(namespace, name) == Some(arity)
+    }
+
+    fn visit_source_arguments(&mut self, args: &[Form]) {
+        // Do not change any other rule through the newly proved call.
+        let reduce = self.reduce_without_init.take();
+        self.visit_all(args);
+        self.reduce_without_init = reduce;
+    }
+
     fn threaded_single_key_path(&mut self, steps: &[Form]) {
         if self.single_key_in.is_none() {
             return;
         }
         for step in steps.iter().rev() {
+            // A bare symbol step becomes a call with the single threaded argument.
+            if self.source_function(step, 1) {
+                continue;
+            }
             let Kind::List(items) = &step.without_metadata().kind else {
                 return;
             };
@@ -629,6 +683,15 @@ impl Walk<'_, '_> {
                 (Some("get-in"), [path] | [path, _]) => self.path(path, "get"),
                 (Some("assoc-in"), [path, _]) => self.path(path, "assoc"),
                 (Some("update-in"), [path, _, ..]) => self.path(path, "update"),
+                _ if matches!(step.kind, Kind::List(_))
+                    && self.source_function(head, args.len() + 1) =>
+                {
+                    // The preceding result is an argument to this exact JVM call.
+                    // Its written arguments are expressions, too. Never search
+                    // across an unknown outer step.
+                    self.visit_source_arguments(args);
+                    continue;
+                }
                 _ => {}
             }
             return;

@@ -1399,6 +1399,15 @@ impl Checker<'_> {
             {
                 self.narrow_subject(operand, env, |ty| narrow_vector_predicate(ty, truth));
             }
+            ("clojure.core/qualified-keyword?", [operand])
+                if truth
+                    && self
+                        .model
+                        .can_use_standard_core(head.symbol().unwrap(), self.globals)
+                    && let Some(local) = operand.symbol() =>
+            {
+                env.prove_qualified_keyword(local);
+            }
             ("clojure.string/blank?", [operand]) if !truth => {
                 self.narrow_subject(operand, env, Type::truthy);
             }

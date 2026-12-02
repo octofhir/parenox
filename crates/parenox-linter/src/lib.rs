@@ -9,6 +9,7 @@ mod namespace_declaration;
 
 use parenox_frontend::reader::{self, Conditionals, Form, Kind, ReadErrorKind, Span};
 
+pub use call_rules::JvmFunctionEvidence;
 pub use config::Config;
 use config::{CljcBranches, RuleLevels};
 
@@ -110,6 +111,26 @@ pub fn lint(source: &str, language: Language) -> Vec<Finding> {
 
 /// Apply configured rule levels. Reader failures always remain errors.
 pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Vec<Finding> {
+    lint_configured(source, language, config, None)
+}
+
+/// Require declaration evidence for ordinary external call models. Manual
+/// function models are not used as a fallback if evidence is missing.
+pub fn lint_with_function_evidence(
+    source: &str,
+    language: Language,
+    config: &Config,
+    evidence: &JvmFunctionEvidence,
+) -> Vec<Finding> {
+    lint_configured(source, language, config, Some(evidence))
+}
+
+fn lint_configured(
+    source: &str,
+    language: Language,
+    config: &Config,
+    evidence: Option<&JvmFunctionEvidence>,
+) -> Vec<Finding> {
     let (clj, cljs) = match language {
         Language::Clojure => (Some(Conditionals::Reject), None),
         Language::ClojureScript => (None, Some(Conditionals::Reject)),
@@ -148,10 +169,18 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
             namespace_declaration::check_duplicate_refer(forms, level, &mut lint.findings);
         }
     }
-    if let Some((forms, _)) = &clj {
+    if let Some((forms, error)) = &clj {
         lint.visit_all(forms);
         jvm_forms::check(forms, rules, &mut lint.findings);
-        call_rules::check(forms, rules, config, &mut lint.findings);
+        let unavailable = JvmFunctionEvidence::default();
+        let evidence = evidence.map(|evidence| {
+            if error.is_none() {
+                evidence
+            } else {
+                &unavailable
+            }
+        });
+        call_rules::check(forms, rules, config, evidence, &mut lint.findings);
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);

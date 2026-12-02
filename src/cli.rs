@@ -326,6 +326,9 @@ pub(crate) struct LintOptions {
     /// Read lint settings from an explicit EDN file. Lint config is never auto-loaded.
     #[arg(long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
+    /// Read an explicit JVM source file to verify configured :function-calls. Repeat as needed.
+    #[arg(long = "function-source", value_name = "FILE", requires = "config")]
+    pub(crate) function_sources: Vec<PathBuf>,
     /// Finding output format.
     #[arg(long, value_enum, default_value_t = LintFormat::Plain)]
     pub(crate) format: LintFormat,

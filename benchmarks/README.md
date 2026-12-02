@@ -83,7 +83,17 @@ two `reduce-without-init` findings: URI `uri.cljc:127:3–32` after
 The fifth match uses the earlier, unambiguous `defn-` in the same
 file to prove that the final `->>` step evaluates its arguments.
 It is the only finding added by that change; ClojureScript reports
-are unchanged. The three remaining gaps cross external calls.
+are unchanged.
+
+With source evidence enabled, the last three rewrite-clj findings
+also match: `paredit.cljc:241:35–44`, `753:36–47`, and `757:41–44`.
+Supply `node.cljc` and `zip.cljc` with `--function-source` and list their
+three callees in `:function-calls`. The linter reads their JVM `defn`
+declarations; it does not execute or expand them. On the same cohort
+this gives 20 exact matches in the JVM view (4 Parenox only, 15
+clj-kondo only), and 23 in both branches (1 and 16). Both ClojureScript
+reports and all other findings remain unchanged. Without this opt-in,
+the table above still applies.
 
 ## Shared namespace
 

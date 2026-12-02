@@ -170,7 +170,7 @@ impl Config {
         Ok(())
     }
 
-    fn is_function_call(&self, namespace: &str, name: &str) -> bool {
+    pub(super) fn is_function_call(&self, namespace: &str, name: &str) -> bool {
         self.function_calls
             .get(namespace)
             .is_some_and(|functions| functions.contains(name))
