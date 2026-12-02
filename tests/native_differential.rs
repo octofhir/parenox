@@ -626,3 +626,107 @@ fn private_main_alias_matches_pinned_jvm_without_java() {
     assert_eq!(own.stdout, jvm.stdout, "{own:?}");
     assert_eq!(own.stderr, jvm.stderr, "{own:?}");
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn compiled_loop_bindings_and_recur_match_pinned_jvm() {
+    let project = Project::pinned("compiled-loop");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-compiled-loop.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:init-a 40]\n[:init-b 0]\n[:init-n 10]\n",
+            "[:left 10]\n[:right 1]\n[:left 1]\n[:right 11]\n[:left 11]\n[:right 2]\n",
+            "[:sequential [12 2 0 40]]\n[:captures [12 11]]\n[:nested [20 10]]\n",
+            "[:staged [:vector-before [:arg-before :middle :arg-after] :second-loop [1 5]]]\n",
+            "[:zero [:ok :also-ok nil nil]]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn compiled_loop_rejects_bad_recur_before_effects_like_pinned_jvm() {
+    let project = Project::pinned("compiled-loop-errors");
+    for (body, diagnostic) in [
+        (
+            "(loop [x (do (prn :init) n)] (recur (do (prn :arg) x) 0))",
+            "Mismatched argument count to recur, expected: 1 args, got: 2",
+        ),
+        (
+            "(loop* [x (do (prn :init) n)] [(recur (do (prn :arg) x))])",
+            "Can only recur from tail position",
+        ),
+        (
+            "(loop [x (recur n spare)] x)",
+            "Can only recur from tail position",
+        ),
+    ] {
+        fs::write(
+            project.0.join(SCRIPT),
+            format!(
+                "(prn :before)\n\
+                 (defn invalid [n spare]\n\
+                   (prn :body)\n\
+                   {body})\n\
+                 (invalid 1 2)\n"
+            ),
+        )
+        .unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{body}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{body}: {own:?}");
+        assert_eq!(jvm.stdout, b":before\n", "{body}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{body}: {own:?}");
+        for output in [jvm, own] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(diagnostic), "{body}: {stderr}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn known_class_values_and_predicates_match_pinned_jvm() {
+    let project = Project::pinned("class-values");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-class-values.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:classes java.lang.Object java.lang.Object java.lang.Class java.lang.Class ",
+            "java.lang.Long java.lang.Long java.lang.Boolean java.lang.Boolean ",
+            "java.lang.String java.lang.String clojure.lang.IEditableCollection]\n",
+            "[:scalars true false true false true false false true true false]\n",
+            "[:editable true true true true false false false false]\n",
+            "[:nil true false false]\n[:shadow :local java.lang.String]\n",
+            "[:compiled [java.lang.String true true] [java.lang.String false false]]\n",
+            "[:text \"class java.lang.String\" \"interface clojure.lang.IEditableCollection\"]\n",
+            "java.lang.Long clojure.lang.IEditableCollection\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Builtin, vm::Closure};
+use super::{Builtin, java::Class, vm::Closure};
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
 
@@ -20,6 +20,7 @@ pub(super) enum Value {
         name: Arc<str>,
     },
     Symbol(Arc<str>),
+    Class(Class),
     Vector(Collection<Value>),
     List(Collection<Value>),
     Map(Collection<(Value, Value)>),
@@ -103,6 +104,10 @@ impl Value {
         }
     }
 
+    pub(super) fn class_literal(name: &str) -> Option<Self> {
+        Class::named(name).map(Self::Class)
+    }
+
     pub(super) fn vector(items: Vec<Value>) -> Option<Self> {
         Collection::sequence(items).map(Self::Vector)
     }
@@ -155,6 +160,7 @@ impl Value {
         match self {
             Self::Nil => Cow::Borrowed(""),
             Self::String(text) | Self::Symbol(text) => Cow::Borrowed(text),
+            Self::Class(class) => Cow::Owned(format!("{} {}", class.kind(), class.name())),
             _ => Cow::Owned(self.to_string()),
         }
     }
@@ -186,6 +192,7 @@ impl fmt::Display for PrintedValue<'_> {
             Value::Integer(value) => write!(f, "{value}"),
             Value::String(text) if self.readable => write_quoted(f, text),
             Value::String(text) | Value::Symbol(text) => f.write_str(text),
+            Value::Class(class) => f.write_str(class.name()),
             Value::Keyword {
                 namespace: Some(namespace),
                 name,

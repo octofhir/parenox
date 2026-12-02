@@ -173,11 +173,16 @@ fn main() -> Result<()> {
     }
     bindings.push_str("      ]\n  (prn [total (first *command-line-args*)]))\n");
     fs::write(root.join("bindings.clj"), bindings)?;
+    let integer_loop = format!(
+        "(loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total))"
+    );
     fs::write(
         root.join("loop.clj"),
-        format!(
-            "(prn :ready)\n(prn (loop [i 0 total 0]\n  (if (< i {loop_iterations}) (recur (inc i) (+ total i)) total)))\n"
-        ),
+        format!("(prn :ready)\n(prn {integer_loop})\n"),
+    )?;
+    fs::write(
+        root.join("compiled-loop.clj"),
+        format!("(let [sum (fn [] {integer_loop})]\n  (prn :ready)\n  (prn (sum)))\n"),
     )?;
     fs::write(
         root.join("closures.clj"),
@@ -238,6 +243,7 @@ fn main() -> Result<()> {
         ("hello.clj", b"[42 \"two words\" 2]\n".as_slice()),
         ("bindings.clj", checksum.as_bytes()),
         ("loop.clj", loop_checksum.as_bytes()),
+        ("compiled-loop.clj", loop_checksum.as_bytes()),
         ("closures.clj", closure_checksum.as_bytes()),
         ("multi-arity.clj", multi_arity_checksum.as_bytes()),
         ("reduce.clj", reduce_checksum.as_bytes()),

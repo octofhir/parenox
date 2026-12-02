@@ -490,7 +490,8 @@ correctness, not a before/after speedup.
 with `bb` in an empty project. Both processes read the same files:
 [a small script](own-run/hello.clj), a generated `let` with 512
 successive bindings, an integer accumulator using `loop`/`recur`, and
-two compiled accumulators: one calls a single-arity closure, the
+that same accumulator in a function compiled before `:ready`. There are
+also two compiled accumulators: one calls a single-arity closure, the
 other calls fixed and variadic branches of a multi-arity closure. The
 `reduce` script sums the same integers as the loop up to 100,000 items
 using a fixed-arity callback. It builds its input vector before

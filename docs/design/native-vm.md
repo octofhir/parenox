@@ -57,9 +57,14 @@ callee's arity. The VM uses a matching fixed clause first, then a variadic
 clause if there are at least as many arguments as it requires. A variadic
 call binds the remaining arguments in one rest slot, or binds `nil` if
 there are none. Tail `recur` evaluates all replacements, then rebinds the
-current clause's slots without dispatching again or pushing a frame.
+nearest loop or function clause's slots without dispatching again or
+pushing a frame.
 In a variadic clause, the last replacement is the new rest value, not
 another argument list to pack.
+
+Compiled `loop` and `loop*` take simple symbol bindings. Initializers
+run once, in order. A loop's `recur` preserves outer locals and earlier
+operands still needed by the enclosing expression.
 
 New captures and immutable collections can point only to existing values.
 A named function can look itself up but does not store a reference to
@@ -106,6 +111,20 @@ loses one layer. An initial value, a singleton input without an initial
 value, or a result from the zero-argument call is not unwrapped.
 Maps, sets, strings and arbitrary seqable objects are not supported here.
 
+## JVM class values
+
+The native runner recognizes `java.lang.Object`, `Class`, `Long`,
+`Boolean` and `String`, with or without the `java.lang.` prefix, and
+the qualified `clojure.lang.IEditableCollection` interface. Ordinary
+bindings take precedence over these names. Class values can be passed
+to functions, compared, and given to `instance?`.
+
+A native vector or map matches `IEditableCollection`, as its JVM
+counterpart does. A list or sequence view does not, and `nil` never
+matches any class. This test does not provide transient operations.
+The native runner does not load arbitrary classes or invoke Java
+constructors or methods. Select the JVM backend for those operations.
+
 ## Verification and limits
 
 Run the [closure fixture](../../tests/fixtures/native-closures.clj) on both
@@ -130,10 +149,9 @@ clause. Fixed arities must be distinct and cannot exceed the number of
 required parameters in the variadic clause. A nonempty rest uses the
 native immutable sequence representation, not a JVM `ArraySeq`.
 Apart from flat vector bindings in `if-let`, destructuring remains
-unsupported. Pre/post conditions, `#()`, arbitrary macro evaluation
-and `loop` inside compiled bodies remain unsupported. Errors retain
-their source position. The script evaluator retains its separate
-`loop/recur` behavior.
+unsupported. Pre/post conditions, `#()` and arbitrary macro evaluation
+remain unsupported. Errors retain their source position. Script-level
+loops still use the script evaluator.
 
 ## Local projects
 
@@ -216,10 +234,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles `find-first` and `dissoc-in` and recognizes
-the private definition of `editable?`. It stops in the body, which
-tests the Java interface `clojure.lang.IEditableCollection`:
-`medley/core.cljc:41:13: Unsupported function or macro: instance?`.
+the native runner compiles `find-first`, `dissoc-in`, and the interface
+test in `editable?`. It stops in `assoc-some-transient!`:
+`medley/core.cljc:45:19: Unsupported function or macro: assoc!`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

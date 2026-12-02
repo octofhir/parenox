@@ -2,6 +2,7 @@
 mod bindings;
 mod core;
 mod equality;
+mod java;
 mod loader;
 mod long_loop;
 mod lookup;
@@ -678,6 +679,9 @@ impl Evaluation<'_, '_, '_> {
         }
         if let Some(core) = self.core_reference(name).and_then(Builtin::named) {
             return Ok(Value::Builtin(core));
+        }
+        if let Some(class) = Value::class_literal(name) {
+            return Ok(class);
         }
         Err(self.error(span, format!("Unable to resolve symbol: {name}")))
     }

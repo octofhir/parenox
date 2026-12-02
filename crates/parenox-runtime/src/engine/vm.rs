@@ -111,6 +111,13 @@ impl Prototype {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RecurTarget {
+    arity: usize,
+    local_base: usize,
+    entry: usize,
+}
+
 #[derive(Debug)]
 struct Instruction {
     op: Op,
@@ -142,7 +149,7 @@ enum Op {
         name: Option<Arc<str>>,
         head: Span,
     },
-    Recur(usize),
+    Recur(RecurTarget),
     Return,
 }
 
@@ -154,7 +161,6 @@ enum Frame {
 struct CodeFrame {
     closure: Arc<Closure>,
     pc: usize,
-    entry: usize,
     base: usize,
     locals: Vec<Value>,
 }
@@ -179,7 +185,6 @@ impl CodeFrame {
         Ok(Self {
             closure,
             pc: method.entry,
-            entry: method.entry,
             base,
             locals,
         })
@@ -437,11 +442,14 @@ fn run_instructions<const TIMED: bool>(
                 invoke::<TIMED>(target, args, site, (depth, stack.len()), deadline, output)?
                     .schedule(&mut frames, &mut stack);
             }
-            Op::Recur(arity) => {
-                debug_assert_eq!(stack.len(), frame.base + arity);
-                frame.locals.clear();
-                frame.locals.extend(stack.drain(frame.base..));
-                frame.pc = frame.entry;
+            Op::Recur(target) => {
+                // In a loop expression, earlier operands in this frame may
+                // still be live. Only the replacement values belong to recur.
+                let start = stack.len() - target.arity;
+                debug_assert!(start >= frame.base);
+                frame.locals.truncate(target.local_base);
+                frame.locals.extend(stack.drain(start..));
+                frame.pc = target.entry;
             }
             Op::Return => {
                 debug_assert_eq!(stack.len(), frame.base + 1);

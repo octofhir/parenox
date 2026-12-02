@@ -4,7 +4,8 @@ use std::sync::Arc;
 use parenox_frontend::reader::{Form, Kind, Span};
 
 use super::{
-    Arity, Builtin, Evaluation, Function, Instruction, Method, Op, Prototype, RunError, Slot, Value,
+    Arity, Builtin, Evaluation, Function, Instruction, Method, Op, Prototype, RecurTarget,
+    RunError, Slot, Value,
 };
 use crate::engine::{
     binding_name,
@@ -93,7 +94,7 @@ impl<'a> Context<'a, '_, '_, '_> {
             locals: Vec::new(),
             local_count: 0,
             captures: Vec::new(),
-            recur_arity: 0,
+            recur_target: None,
         };
         let first = compiler.method(first, head.span, this, std::iter::empty())?;
         let mut methods = Vec::<Method>::new();
@@ -146,7 +147,7 @@ struct Compiler<'a, 'borrow, 'eval, 'session, 'log> {
     locals: Vec<(String, Slot)>,
     local_count: usize,
     captures: Vec<(Arc<str>, Slot)>,
-    recur_arity: usize,
+    recur_target: Option<RecurTarget>,
 }
 
 impl Lexical for Compiler<'_, '_, '_, '_, '_> {
@@ -241,7 +242,6 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         // Every clause has its own locals, but the closure shares captures across clauses.
         self.locals.clear();
         self.local_count = 0;
-        self.recur_arity = arity.slots();
         if let Some(name) = this {
             self.locals.push((name.to_owned(), Slot::This));
         }
@@ -252,6 +252,11 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
             self.bind(name);
         }
         let entry = self.code.len();
+        self.recur_target = Some(RecurTarget {
+            arity: arity.slots(),
+            local_base: 0,
+            entry,
+        });
         self.body(body, true, span)?;
         self.emit(Op::Return, span);
         Ok(Method { arity, entry })
@@ -331,10 +336,15 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         let op = match &form.kind {
             Kind::Symbol(symbol) => self
                 .resolve(symbol, form.span)?
+                .map(Name::load)
+                .or_else(|| {
+                    Value::class_literal(symbol)
+                        .filter(|_| eval.find_macro(symbol).is_none())
+                        .map(Op::Constant)
+                })
                 .ok_or_else(|| {
                     eval.error(form.span, format!("Unable to resolve symbol: {symbol}"))
-                })?
-                .load(),
+                })?,
             Kind::Quote(quoted) => Op::Constant(eval.quoted(quoted)?),
             Kind::List(items) => return self.list(form.span, items, tail),
             Kind::Vector(items) => {
@@ -389,14 +399,14 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     );
                 }
                 "do" => return self.body(args, tail, span),
-                "let*" => return self.bindings(args, span, tail),
+                "let*" | "loop*" => return self.bindings(args, span, tail, symbol == "loop*"),
                 "fn*" => return self.closure(args, head.span),
                 "recur" => {
-                    let arity = self.recur_arity;
-                    recur::check_arity(tail.then_some(arity), args.len())
+                    let target = self.recur_target.expect("compiled body has a recur target");
+                    recur::check_arity(tail.then_some(target.arity), args.len())
                         .map_err(|message| eval.error(head.span, message))?;
                     self.expressions(args)?;
-                    self.emit(Op::Recur(arity), span);
+                    self.emit(Op::Recur(target), span);
                     return Ok(());
                 }
                 _ => {}
@@ -424,7 +434,9 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     Some(core @ ("->" | "->>")) => {
                         return self.expand(Rewrite::Thread(core == "->"), head.span, args, tail);
                     }
-                    Some("let") => return self.bindings(args, span, tail),
+                    Some(core @ ("let" | "loop")) => {
+                        return self.bindings(args, span, tail, core == "loop");
+                    }
                     Some("if-let") => return self.if_let(args, span, tail),
                     Some(core @ ("and" | "or")) => {
                         return self.short_circuit(args, core == "and", span, tail);
@@ -487,8 +499,15 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         Ok(())
     }
 
-    fn bindings(&mut self, args: &[Form], span: Span, tail: bool) -> Result<(), RunError> {
+    fn bindings(
+        &mut self,
+        args: &[Form],
+        span: Span,
+        tail: bool,
+        looping: bool,
+    ) -> Result<(), RunError> {
         let eval = self.cx.eval;
+        let kind = if looping { "loop" } else { "let" };
         let Some((
             Form {
                 kind: Kind::Vector(bindings),
@@ -497,12 +516,13 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
             body,
         )) = args.split_first()
         else {
-            return Err(eval.error(span, "let requires a binding vector"));
+            return Err(eval.error(span, format!("{kind} requires a binding vector")));
         };
         let (pairs, []) = bindings.as_chunks::<2>() else {
-            return Err(eval.error(span, "let requires a value for each binding"));
+            return Err(eval.error(span, format!("{kind} requires a value for each binding")));
         };
         let scope = self.locals.len();
+        let local_base = self.local_count;
         for [name, value] in pairs {
             let name = binding_name(name)
                 .ok_or_else(|| eval.error(name.span, "Parenox requires simple symbol bindings"))?;
@@ -510,9 +530,18 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
             self.bind(name);
             self.emit(Op::Bind, value.span);
         }
-        self.body(body, tail, span)?;
+        let outer_target = self.recur_target;
+        if looping {
+            self.recur_target = Some(RecurTarget {
+                arity: pairs.len(),
+                local_base,
+                entry: self.code.len(),
+            });
+        }
+        self.body(body, looping || tail, span)?;
+        self.recur_target = outer_target;
         self.locals.truncate(scope);
-        self.local_count -= pairs.len();
+        self.local_count = local_base;
         if !pairs.is_empty() {
             self.emit(Op::Leave(pairs.len()), span);
         }

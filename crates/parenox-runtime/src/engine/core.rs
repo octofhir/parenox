@@ -10,6 +10,8 @@ pub(super) enum Builtin {
     Equal,
     NotEqual,
     Not,
+    IsNil,
+    IsInstance,
     Inc,
     Str,
     Keyword,
@@ -38,6 +40,8 @@ impl Builtin {
             "=" => Self::Equal,
             "not=" => Self::NotEqual,
             "not" => Self::Not,
+            "nil?" => Self::IsNil,
+            "instance?" => Self::IsInstance,
             "inc" => Self::Inc,
             "str" => Self::Str,
             "keyword" => Self::Keyword,
@@ -99,6 +103,18 @@ impl Builtin {
             Self::Not => match args {
                 [value] => Ok(Value::Bool(!value.truthy())),
                 _ => Err(arity("not", args.len())),
+            },
+            Self::IsNil => match args {
+                [value] => Ok(Value::Bool(matches!(value, Value::Nil))),
+                _ => Err(arity("nil?", args.len())),
+            },
+            Self::IsInstance => match args {
+                [Value::Class(class), value] => Ok(Value::Bool(class.accepts(value))),
+                [_, _] => Err(
+                    "Parenox instance? requires a supported Java class as its first argument"
+                        .into(),
+                ),
+                _ => Err(arity("instance?", args.len())),
             },
             Self::Inc => match args {
                 [value] => integer(value)?
