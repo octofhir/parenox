@@ -4,11 +4,11 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub(super) fn filename<'a>(
-    paths: &[String],
+    paths: &[impl AsRef<Path>],
     label: Option<&'a Path>,
     command: &str,
 ) -> Result<Option<&'a Path>, String> {
-    let stdin = paths.iter().any(|path| path == "-");
+    let stdin = paths.iter().any(|path| path.as_ref().as_os_str() == "-");
     match (stdin, label) {
         (false, None) => Ok(None),
         (false, Some(_)) => Err("--stdin-filename is only valid with '-'".into()),

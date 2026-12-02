@@ -92,7 +92,23 @@ impl Selected {
         }
         let body = &source[self.body_start..usize::from(self.node.text_range().end()) - 1];
         let (opening, closing) = to.delimiters();
-        let replacement = format!("{opening}{body}{closing}");
+        // Unlike other collection openers, # can continue a reader token.
+        // For example, :k[v] must become :k #{v}, not :k#{v}.
+        let separator = if to == Collection::Set
+            && let Some(left) = self.node.first_token()?.prev_token()
+            && matches!(
+                left.kind(),
+                SyntaxKind::Symbol
+                    | SyntaxKind::Keyword
+                    | SyntaxKind::Character
+                    | SyntaxKind::Boolean
+                    | SyntaxKind::Nil
+            ) {
+            " "
+        } else {
+            ""
+        };
+        let replacement = format!("{separator}{opening}{body}{closing}");
         if matches!(to, Collection::Map | Collection::Set) {
             if self
                 .node

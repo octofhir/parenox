@@ -320,6 +320,9 @@ pub(crate) struct LintOptions {
     /// Source files, directories or '-' for stdin; defaults to project paths.
     #[arg(value_name = "PATH")]
     pub(crate) paths: Vec<PathBuf>,
+    /// Read source roots from this deps.edn file.
+    #[arg(long, value_name = "FILE", conflicts_with = "paths")]
+    pub(crate) deps: Option<PathBuf>,
     /// Include paths from a deps.edn alias. Repeat to combine aliases in order.
     #[arg(long = "alias", value_name = "NAME", conflicts_with = "paths")]
     pub(crate) aliases: Vec<String>,

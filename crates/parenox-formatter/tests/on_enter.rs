@@ -17,3 +17,23 @@ fn enter_aligns_calls_and_data_using_surrounding_source_columns() {
         assert_eq!(source, expected, "{buffer:?}");
     }
 }
+
+#[test]
+fn enter_indents_an_intact_form_but_not_one_touched_by_a_reader_error() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("(broken {:odd})\r\n(f :x\r\n\t|z)\r\n", Some("   ")),
+        ("(f :x\r\n\t|z)\r\n(g \"unfinished", Some("   ")),
+        ("(f {:odd}\r\n\t|:y)\r\n", None),
+        ("(f :x\r\n\t|{:odd})\r\n", None),
+        ("(broken {:odd}\r\n(f :x\r\n\t|z)\r\n", None),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let source = buffer.replacen('|', "", 1);
+        assert_eq!(
+            indent_after_enter(&source, Language::Clojure, &options, cursor),
+            expected.map(|indent| (cursor - 1..cursor, indent.to_owned())),
+            "{buffer:?}",
+        );
+    }
+}

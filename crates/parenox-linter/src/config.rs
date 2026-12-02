@@ -178,7 +178,8 @@ impl RuleLevels<'_> {
             | Code::ShadowedLetBinding
             | Code::DiscardedPureDoValue
             | Code::UnusedAlias
-            | Code::DuplicateRefer => None,
+            | Code::DuplicateRefer
+            | Code::DocstringLeadingTrailingWhitespace => None,
             Code::ReaderError | Code::ReaderUnsupported => Some(Level::Error),
         }
     }

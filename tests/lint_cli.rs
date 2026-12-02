@@ -669,7 +669,7 @@ fn rejects_ambiguous_stdin_arguments_and_unsupported_dialects() {
             &["--alias", "test", "--stdin-filename", "buffer.clj", "-"][..],
             "cannot be used with",
         ),
-        (&["-"][..], "Use --stdin-filename FILE"),
+        (&["-"][..], "--stdin-filename FILE"),
         (
             &["--stdin-filename", "buffer.clj", "app.clj"][..],
             "only valid with '-'",
@@ -696,15 +696,70 @@ fn rejects_ambiguous_stdin_arguments_and_unsupported_dialects() {
 }
 
 #[test]
-fn reports_invalid_utf8_as_a_stdin_io_error() {
-    let project = TestDir::new("stdin-encoding");
-    let output = project.lint_stdin(&["--stdin-filename", "buffer.clj", "-"], b"(do)\xFF");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("buffer.clj: cannot read stdin:"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("UTF-8"), "{stderr}");
+fn lints_an_explicit_manifest_relative_to_its_own_directory() {
+    let work = TestDir::new("other project cwd");
+    fs::write(work.0.join("parenox.edn"), "not project configuration").unwrap();
+    let project = TestDir::new("other project root");
+    fs::create_dir(project.0.join("src")).unwrap();
+    fs::create_dir(project.0.join("test")).unwrap();
+    let manifest = project.0.join("deps.edn");
+    fs::write(
+        &manifest,
+        r#"{:paths ["src"] :deps {example/missing {:mvn/version "1"}}
+            :aliases {:test {:extra-paths ["test"]}}}"#,
+    )
+    .unwrap();
+    let source = project.0.join("src/app.cljc");
+    let test = project.0.join("test/app_test.clj");
+    for path in [&source, &test, &work.0.join("not_selected.clj")] {
+        fs::write(path, "(do)").unwrap();
+    }
+    let flags = ["--deps", manifest.to_str().unwrap(), "--format", "json"];
+    for (aliases, expected) in [
+        (vec![], vec![&source]),
+        (vec!["--alias", "test"], vec![&source, &test]),
+    ] {
+        let output = work.lint(&[flags.as_slice(), aliases.as_slice()].concat());
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let findings = report["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), expected.len(), "{report}");
+        for (finding, path) in findings.iter().zip(expected) {
+            assert_eq!(finding["path"], path.to_str().unwrap());
+            assert_eq!(finding["code"], "empty-do");
+        }
+    }
+    let mixed = work.lint(&[flags.as_slice(), &["not_selected.clj"]].concat());
+    assert_eq!(mixed.status.code(), Some(2), "{mixed:?}");
+    assert!(mixed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("--deps"));
+}
+
+#[test]
+fn lint_stdin_requires_utf8_and_shares_the_check_and_format_size_limit() {
+    let project = TestDir::new("stdin bounds");
+    let mut at_limit = b"(do)\n".to_vec();
+    at_limit.resize(4 * 1024 * 1024, b' ');
+    let label = "virtual.cljc";
+    let args = ["--stdin-filename", label, "-", "--format", "json"];
+    let valid = project.lint_stdin(&args, &at_limit);
+    assert_eq!(valid.status.code(), Some(1), "{valid:?}");
+    assert!(valid.stderr.is_empty(), "{valid:?}");
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("empty-do"));
+    at_limit.push(b' ');
+
+    let input = project.0.join("input.txt");
+    for (bytes, reason) in [(&b";\xff"[..], "UTF-8"), (&at_limit[..], "4 MiB")] {
+        fs::write(&input, bytes).unwrap();
+        let invalid = project
+            .command(&args)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+        assert!(invalid.stdout.is_empty(), "{invalid:?}");
+        let error = String::from_utf8_lossy(&invalid.stderr);
+        assert!(error.contains(label) && error.contains(reason), "{error}");
+    }
 }

@@ -640,6 +640,74 @@ fn enter_indents_an_unclosed_form_in_the_clojure_lsp_pilot() {
 }
 
 #[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_past_an_isolated_reader_error_in_the_clojure_lsp_pilot() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/src/clojure_lsp/source_paths.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("recover Enter in real source");
+    fs::write(
+        fixture.0.join("parenox.edn"),
+        "{:format {:indent-rules {->> :align}}}",
+    )
+    .unwrap();
+    let buffer = fixture.0.join("src/source_paths.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+
+    let before = original
+        .replace('\n', "\r\n")
+        .replacen(
+            "(defn ^:private extract-local-roots",
+            "(def broken {:key})\r\n\r\n(defn ^:private extract-local-roots",
+            1,
+        )
+        .replacen("(vec deps)\r\n         (map", "(vec deps) ;; 🦊\t(map", 1);
+    let split = before.find("\t(map").unwrap();
+    let line = before[..split].bytes().filter(|&b| b == b'\n').count();
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":before}
+        }}),
+        // The emoji at the end of the comment occupies two UTF-16 units.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":{
+                "start":{"line":line,"character":25},"end":{"line":line,"character":25}
+            },"text":"\r\n"}]
+        }}),
+        on_type(2, &file, line + 1, 1, "\n"),
+        json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let edits = response(&messages, 2);
+    assert_eq!(
+        edits,
+        &json!([{"range":{"start":{"line":line + 1,"character":0},"end":{"line":line + 1,"character":1}},"newText":"         "}])
+    );
+    let mut after = format!("{}\r\n{}", &before[..split], &before[split..]);
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    after.replace_range(
+        Lines::new(&after).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    let intact = original
+        .replace('\n', "\r\n")
+        .replacen("(vec deps)\r\n", "(vec deps) ;; 🦊\r\n", 1)
+        .replacen(
+            "(defn ^:private extract-local-roots",
+            "(def broken {:key})\r\n\r\n(defn ^:private extract-local-roots",
+            1,
+        );
+    assert_eq!(after, intact);
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 #[ignore = "measures Enter and selection on the pinned Clojure LSP checkout"]
 fn clojure_lsp_pilot_syntax_latency() {
     let project = std::env::var_os("PARENOX_LSP_PILOT")

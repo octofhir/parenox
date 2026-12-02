@@ -212,13 +212,21 @@ fn serve_flushes_responses_before_eof_and_survives_invalid_requests() {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    writeln!(input, "not json").unwrap();
+    let invalid_update = br#"{"id":["update",1],"op":"update","remove":true}"#;
     let mut line = String::new();
-    output.read_line(&mut line).unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&line).unwrap()["error"]["code"],
-        "invalid_request"
-    );
+    for (request, id) in [
+        (b"not json".as_slice(), serde_json::Value::Null),
+        (b"{\"id\": \"\xff\"}".as_slice(), serde_json::Value::Null),
+        (invalid_update.as_slice(), serde_json::json!(["update", 1])),
+    ] {
+        input.write_all(request).unwrap();
+        input.write_all(b"\n").unwrap();
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id);
+        assert_eq!(response["error"]["code"], "invalid_request");
+    }
     let request = serde_json::json!({"id": 7, "path": "demo.clj", "source": "(defn f {:t/sig '[:-> number?]} [] 1)"});
     for reused in [0, 1] {
         writeln!(input, "{request}").unwrap();

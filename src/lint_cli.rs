@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use parenox::reader::Span;
@@ -127,11 +127,7 @@ pub(super) fn run(options: LintOptions) -> Result<u8, String> {
             Ok(())
         };
     if let Some((path, language)) = stdin {
-        let mut source = String::new();
-        io::stdin()
-            .lock()
-            .read_to_string(&mut source)
-            .map_err(|error| format!("{}: cannot read stdin: {error}", path.display()))?;
+        let source = stdin_buffer::read(path)?;
         lint_source(ArtifactPath::Label(path), &source, language)?;
     } else {
         let roots = source_roots(&options)?;
@@ -154,34 +150,33 @@ fn source_roots(options: &LintOptions) -> Result<Cow<'_, [PathBuf]>, String> {
     if !options.paths.is_empty() {
         return Ok(Cow::Borrowed(&options.paths));
     }
-    let project = ProjectOptions {
-        aliases: options.aliases.clone(),
-        ..ProjectOptions::default()
-    }
-    .load()?;
     // Lint the project's own paths, not external library sources or externs.
-    Ok(Cow::Owned(
-        project.paths.into_iter().map(PathBuf::from).collect(),
-    ))
+    let paths = if let Some(manifest) = &options.deps {
+        crate::config::deps_paths(manifest, &options.aliases)?
+    } else {
+        ProjectOptions {
+            aliases: options.aliases.clone(),
+            ..ProjectOptions::default()
+        }
+        .load()?
+        .paths
+    };
+    Ok(Cow::Owned(paths.into_iter().map(PathBuf::from).collect()))
 }
 
 fn stdin_input(options: &LintOptions) -> Result<Option<(&Path, Language)>, String> {
-    let stdin = options.paths.iter().any(|path| path.as_os_str() == "-");
-    match (stdin, options.stdin_filename.as_deref()) {
-        (false, None) => Ok(None),
-        (false, Some(_)) => Err("--stdin-filename is only valid with '-'".into()),
-        (true, _) if options.paths.len() != 1 => Err("Use one '-' by itself to lint stdin".into()),
-        (true, None) => Err("Use --stdin-filename FILE when linting '-'".into()),
-        (true, Some(path)) => {
-            let language = language(path).ok_or_else(|| {
-                format!(
-                    "{}: --stdin-filename needs a .clj, .cljs or .cljc extension",
-                    path.display()
-                )
-            })?;
-            Ok(Some((path, language)))
-        }
-    }
+    let Some(path) =
+        stdin_buffer::filename(&options.paths, options.stdin_filename.as_deref(), "lint")?
+    else {
+        return Ok(None);
+    };
+    let language = language(path).ok_or_else(|| {
+        format!(
+            "{}: --stdin-filename needs a .clj, .cljs or .cljc extension",
+            path.display()
+        )
+    })?;
+    Ok(Some((path, language)))
 }
 
 pub(super) fn read_config(path: &Path) -> Result<Config, String> {

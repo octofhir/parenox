@@ -38,7 +38,6 @@ fn full_body_checks_report_format_mismatches_and_explain_unchecked_templates() {
             ("PNX9001", "warning", r#"(if has-template? "%d" nil)"#),
             ("PNX9001", "warning", "template"),
             ("PNX9001", "warning", r#""%2$s %d""#),
-            ("PNX9001", "warning", r#""%.1f""#),
             ("PNX2322", "error", r#""not local""#),
             ("PNX9001", "warning", "byte"),
             ("PNX2322", "error", r#""not a byte""#),
@@ -58,6 +57,67 @@ fn full_body_checks_report_format_mismatches_and_explain_unchecked_templates() {
             finding.code == code && finding.message.contains(&format!("({conversion})"))
         }));
     }
+}
+
+#[test]
+fn floating_fields_use_jvm_boxes_and_leave_unknown_formats_unchecked() {
+    let source = include_str!("fixtures/format_floating.clj");
+    let report = Session::default()
+        .with_unannotated_bodies(true)
+        .check("format_floating.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| {
+            finding
+                .contract
+                .as_ref()
+                .is_some_and(|origin| origin.kind == ContractKind::Builtin && origin.name == FORMAT)
+        })
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        findings,
+        [
+            ("PNX2322", "1/2"),
+            ("PNX2322", "7"),
+            ("PNX2322", "7N"),
+            ("PNX2322", "9223372036854775808"),
+            ("PNX2322", r#""7""#),
+            ("PNX2554", r#""%.1f""#),
+            ("PNX2322", "(float 7)"),
+            ("PNX9001", "(if ratio? 1/2 7.0)"),
+            ("PNX9001", "template"),
+            ("PNX9001", r#""%+8.1f""#),
+            ("PNX9001", r#""%2$.1f""#),
+            ("PNX9001", r#""%.1s""#),
+            ("PNX9001", r#""%.f""#),
+            ("PNX9001", r#""%.2147483648f""#),
+            ("PNX9001", r#""%0.1f""#),
+        ],
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 13);
+
+    let portable = Session::default().with_unannotated_bodies(true).check(
+        "format_floating.cljc",
+        r#"(ns portable)
+        (defn timed [] #?(:clj (format "%.1f" 7.0) :cljs (format "%.1f" "cljs")))"#,
+    );
+    assert_eq!(portable.stats.checked_functions, 1);
+    assert_eq!(
+        portable
+            .diagnostics
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect::<Vec<_>>(),
+        ["PNX9002"]
+    );
 }
 
 #[test]
@@ -111,9 +171,6 @@ fn an_explicit_extern_can_supply_its_own_format_contract() {
 #[test]
 #[ignore = "requires the pinned Clojure CLI/JVM"]
 fn format_templates_match_the_pinned_clojure_jvm() {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace = package.parent().unwrap().parent().unwrap();
-    let fixture = package.join("tests/fixtures/format_templates.clj");
     let oracle = r#"(do
       (assert (= "1.13.0-alpha11" (clojure-version)))
       (assert (= "007" (format-templates/sort-text)))
@@ -158,9 +215,40 @@ fn format_templates_match_the_pinned_clojure_jvm() {
       (assert (= :wrong-template
                  (try (format-templates/wrong-template)
                       (catch ClassCastException _ :wrong-template)))))"#;
+    check_jvm("format_templates.clj", oracle);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure CLI/JVM"]
+fn floating_fields_match_the_pinned_clojure_jvm() {
+    let oracle = r#"(do
+      (assert (= "1.13.0-alpha11" (clojure-version)))
+      (assert (= "12ms" (format-floating/elapsed-ms 1000000 13000000)))
+      (assert (= ["     7.0" "000007.0" "null" "value % 7.0 8"]
+                 (format-floating/valid-boxes)))
+      (doseq [f [format-floating/wrong-ratio
+                 format-floating/wrong-integer
+                 format-floating/wrong-bigint
+                 format-floating/wrong-oversized-integer
+                 format-floating/wrong-string
+                 format-floating/shadowed-cast
+                 #(format-floating/mixed-num true)]]
+        (assert (try (f) false (catch java.util.IllegalFormatConversionException _ true))))
+      (assert (try (format-floating/missing-value)
+                   false
+                   (catch java.util.MissingFormatArgumentException _ true)))
+      (assert (= "7.0" (format-floating/mixed-num false)))
+      (assert (= ["    +7.0" "7.0" "t"] (format-floating/unchecked-flags-and-indices))))"#;
+    check_jvm("format_floating.clj", oracle);
+}
+
+fn check_jvm(fixture: &str, oracle: &str) {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = package.parent().unwrap().parent().unwrap();
+    let fixture = package.join("tests/fixtures").join(fixture);
     let output = Command::new("clojure")
         .current_dir(workspace)
-        .args(["-M", "-i"])
+        .args(["-J-Duser.language=en", "-J-Duser.country=US", "-M", "-i"])
         .arg(fixture)
         .args(["-e", oracle])
         .output()

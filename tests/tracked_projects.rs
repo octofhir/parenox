@@ -665,3 +665,106 @@ fn tracks_extern_arrays_and_rejects_duplicate_paths_atomically() {
         client.result(json!({"id": 6, "files": [app, store], "externs": [labels, counts]}));
     assert_eq!(snapshot["ok"], true, "{snapshot}");
 }
+
+#[test]
+fn releasing_selected_overlays_resumes_disk_refresh_without_touching_other_edits() {
+    let root = Fixture::new("release disk overlays");
+    fs::create_dir(root.0.join("src")).unwrap();
+    fs::write(root.0.join("deps.edn"), r#"{:paths ["src"]}"#).unwrap();
+    let provider = root.0.join("src/store.clj");
+    let caller = root.0.join("src/caller.cljc");
+    let virtual_file = root.0.join("src/untitled.clj");
+    fs::write(&provider, PROVIDER).unwrap();
+    fs::write(&caller, "(ns caller)").unwrap();
+    let source_hash = |report: &Value, path: &std::path::Path| {
+        report["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == path.to_str().unwrap())
+            .map(|file| file["source_hash"].clone())
+    };
+    let mut client = Client::start();
+    let opened = client.result(json!({"op":"open_project", "root": root.0}));
+    let overlay = client.result(json!({
+        "op": "update",
+        "changes": [
+            {"path": provider, "source": "(ns store) (def edited :unsaved)"},
+            {"path": virtual_file, "source": "(ns untitled)"}
+        ],
+        "remove": [caller]
+    }));
+    let released = client.result(json!({"op":"refresh_project", "release": [provider, caller]}));
+    for path in [&provider, &caller] {
+        assert_eq!(source_hash(&released, path), source_hash(&opened, path));
+    }
+    assert_eq!(
+        source_hash(&released, &virtual_file),
+        source_hash(&overlay, &virtual_file)
+    );
+
+    fs::write(&provider, "(ns store) (def edited :from-disk)").unwrap();
+    fs::remove_file(&caller).unwrap();
+    let reloaded = client.result(json!({"op":"refresh_project"}));
+    assert_ne!(
+        source_hash(&reloaded, &provider),
+        source_hash(&opened, &provider)
+    );
+    assert!(source_hash(&reloaded, &caller).is_none());
+    assert!(source_hash(&reloaded, &virtual_file).is_some());
+
+    let no_longer_open = client.result(json!({"op":"refresh_project", "release": [virtual_file]}));
+    assert!(source_hash(&no_longer_open, &virtual_file).is_none());
+}
+
+#[test]
+fn unsuccessful_release_keeps_extern_and_source_overlays_for_later_refreshes() {
+    let root = Fixture::new("atomic overlay release");
+    let manifest = root.0.join("parenox.edn");
+    let disk_externs = root.0.join("api.edn");
+    let provider = root.0.join("store.clj");
+    let app = root.0.join("app.clj");
+    fs::write(
+        &manifest,
+        r#"{:paths ["app.clj" "store.clj"] :externs ["api.edn"]}"#,
+    )
+    .unwrap();
+    fs::write(&provider, PROVIDER).unwrap();
+    fs::write(&app, CONSUMER).unwrap();
+    fs::write(&disk_externs, EXTERNS).unwrap();
+    let mut client = Client::start();
+    let opened = client.result(json!({"op":"open_project", "root": root.0}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    let edited = client.result(json!({
+        "op":"update",
+        "changes":[{"path": app, "source": format!("; unsaved\n{CONSUMER}")}],
+        "externs":[{"path": disk_externs, "source":"{db/title [number? :-> string?]}"}]
+    }));
+    assert_eq!(edited["files"][0]["diagnostics"][0]["code"], "PNX2322");
+
+    fs::remove_file(&disk_externs).unwrap();
+    let release =
+        json!({"id":"release", "op":"refresh_project", "release": [app], "release_externs": true});
+    let failed = client.send(release.clone());
+    assert_eq!(failed["error"]["code"], "invalid_request", "{failed}");
+    fs::write(&disk_externs, EXTERNS).unwrap();
+    let retained = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(
+        retained["files"][0]["source_hash"],
+        edited["files"][0]["source_hash"]
+    );
+    assert_eq!(
+        retained["files"][0]["diagnostics"],
+        edited["files"][0]["diagnostics"]
+    );
+
+    let released = client.result(release);
+    assert_eq!(released["ok"], true, "{released}");
+    assert_eq!(
+        released["files"][0]["source_hash"],
+        opened["files"][0]["source_hash"]
+    );
+    fs::write(&disk_externs, "{db/title [number? :-> string?]}").unwrap();
+    let reloaded = client.result(json!({"op":"refresh_project"}));
+    assert_eq!(reloaded["files"][0]["diagnostics"][0]["code"], "PNX2322");
+}

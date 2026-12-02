@@ -1,6 +1,7 @@
 //! Built-in Clojure source rules. No namespace resolution or macro expansion.
 
 mod config;
+mod docstrings;
 mod jvm_forms;
 mod namespace_aliases;
 mod namespace_declaration;
@@ -45,6 +46,7 @@ pub enum Code {
     DiscardedPureDoValue,
     UnusedAlias,
     DuplicateRefer,
+    DocstringLeadingTrailingWhitespace,
     ReaderError,
     ReaderUnsupported,
 }
@@ -61,6 +63,7 @@ impl Code {
         Self::DiscardedPureDoValue,
         Self::UnusedAlias,
         Self::DuplicateRefer,
+        Self::DocstringLeadingTrailingWhitespace,
         Self::ReaderError,
         Self::ReaderUnsupported,
     ];
@@ -76,6 +79,7 @@ impl Code {
             Self::DiscardedPureDoValue => "discarded-pure-do-value",
             Self::UnusedAlias => "unused-alias",
             Self::DuplicateRefer => "duplicate-refer",
+            Self::DocstringLeadingTrailingWhitespace => "docstring-leading-trailing-whitespace",
             Self::ReaderError => "reader-error",
             Self::ReaderUnsupported => "reader-unsupported",
         }
@@ -143,6 +147,16 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);
+    }
+    if let Some(level) = rules.level(Code::DocstringLeadingTrailingWhitespace) {
+        let before = lint.findings.len();
+        for (forms, _) in branches.into_iter().flatten() {
+            docstrings::check(forms, level, &mut lint.findings);
+        }
+        if lint.findings.len() != before {
+            lint.findings
+                .sort_by_key(|finding| finding.span.start.offset);
+        }
     }
     let alias = rules.level(Code::UnusedAlias);
     let base_alias = if namespace.is_some() {

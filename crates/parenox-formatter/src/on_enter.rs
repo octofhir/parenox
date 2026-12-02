@@ -1,12 +1,12 @@
 use super::{
     FormatOptions, FormatSnapshot, Language, SequenceIndent, SyntaxKind, SyntaxNode,
-    is_top_level_comment, matching_close, reader,
+    is_top_level_comment, matching_close, reader, selection_survived_recovery,
 };
 use std::ops::Range;
 
 /// Return an edit to the current line's indentation after Enter. The cursor
-/// is a UTF-8 byte offset within that indentation. Only missing collection
-/// delimiters at EOF are tolerated; ambiguous reader input is left alone.
+/// is a UTF-8 byte offset within that indentation. Missing collection
+/// delimiters at EOF and isolated errors outside the current form are tolerated.
 pub fn indent_after_enter(
     source: &str,
     language: Language,
@@ -44,11 +44,19 @@ fn indent(
     }
 
     let syntax = source.syntax();
-    if !*source.enter_safe.get_or_init(|| {
+    // If the buffer is damaged, use the same top-level recovery boundaries
+    // as range formatting before trusting the CST around this line.
+    if !*source.enter_safe_everywhere.get_or_init(|| {
         let errors = &source.parsed().errors;
         errors.is_empty() || only_missing_closers(&syntax, errors, source.len())
     }) {
-        return None;
+        let line_end = end
+            + source[end..]
+                .find(['\r', '\n'])
+                .unwrap_or(source.len() - end);
+        if !selection_survived_recovery(&syntax, &source.parsed().errors, &(start..line_end)) {
+            return None;
+        }
     }
 
     let indent = Location {

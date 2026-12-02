@@ -1942,7 +1942,7 @@ impl<'model> Checker<'model> {
             self.may_throw();
         }
         let ty = match name {
-            CORE_FORMAT => return self.format_string(args),
+            CORE_FORMAT => return self.format_string(args, written),
             "clojure.core/reduced"
             | "clojure.core/reduced?"
             | "clojure.core/unreduced"

@@ -222,7 +222,8 @@ reader errors.
 When the editor requests formatting on Enter, Parenox uses the same
 indentation rules to adjust only the current line's leading spaces and tabs.
 It can indent an unfinished collection with missing closing delimiters at
-the end of the buffer. It leaves ambiguous input alone, including
+the end of the buffer, or an intact form separated from a reader error.
+It leaves ambiguous input alone, including
 unterminated strings and the contents of reader discards.
 Formatting and selection requests share the syntax tree for an open
 buffer until the next accepted edit. After a check, they can reuse
@@ -242,7 +243,8 @@ parenox lint --alias test --fail-level error --format json
 
 `lint` scans `.clj`, `.cljs` and `.cljc` sources. With no paths,
 it uses the project's source roots from `parenox.edn` or `deps.edn`.
-Use `--alias NAME` to select `deps.edn` paths as in `check`.
+Use `--deps FILE` to select a manifest without reading the current
+directory's project config. Use `--alias NAME` to select paths, as in `check`.
 It does not scan configured dependency sources or read extern files.
 Explicit files, directories and stdin bypass project discovery.
 
@@ -268,7 +270,8 @@ printf '%s\n' '(do)' | parenox lint --stdin-filename scratch.clj - --format json
 ```
 
 The name selects the dialect and labels findings; Parenox does not open
-that file. Stdin must be UTF-8. Use a single `-` and no other source paths.
+that file. Stdin must be UTF-8 and at most 4 MiB. Use a single `-` and no
+other source paths.
 
 `parenox lint --config lint.edn src` reads one explicit EDN file. For example,
 `{:rules {:empty-do :off :constant-if-test :warning}}` turns off `empty-do`
@@ -300,6 +303,9 @@ a prefix in the file. The rule considers both platforms of a portable
 file and does not suggest removing the dependency itself.
 `duplicate-refer` marks a repeated name in one explicit `:refer` vector;
 it does not combine names across library specifications or branches.
+`docstring-leading-trailing-whitespace` is off by default. It marks
+leading or trailing whitespace in explicit top-level docstrings, not
+indentation inside the docstring or `:doc` metadata.
 
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
@@ -1393,6 +1399,8 @@ For example,
 A misspelled member can suggest a nearby name. With only a hint, a missing
 method leaves a coverage warning because the JVM can fall back to reflection.
 A hint also does not erase the possible nil from `java.util.Map.get`.
+A resolved `java.util.regex.Matcher/quoteReplacement(String)` returns a
+non-nil string on success; the call can still throw.
 
 The checker also reads public Java fields, such as `Integer/MAX_VALUE`
 and `(.-x (Point. 1 2))` after importing `java.awt.Point`. A bare member
@@ -1412,6 +1420,12 @@ Varargs take one explicit array, not a series of trailing arguments.
 For example, use `(String/format "%s" (object-array ["value"]))`.
 Use an empty array for zero varargs. Some reference-array component
 types, argument classes and return types still leave coverage gaps.
+
+For `clojure.core/format`, a literal JVM template can include `%f` with
+width and precision, as in `(format "%.0fms" (float elapsed))`. The
+argument must be a JVM `Float`, `Double`, `BigDecimal`, or `nil`. A value
+whose JVM class cannot be proved leaves a coverage warning. Dynamic
+templates, argument indices, and unsupported flags still leave gaps.
 
 With a compiler-proven array, `alength` supplies Java `int` and a
 single-index `aget` supplies the exact primitive component type for
@@ -1836,7 +1850,9 @@ project, a buffer has no project context.
   selected collection and changes its delimiters. At an opening delimiter,
   `cycle-coll` tries the next type in the order list, map, vector, set.
   The `change-coll` command takes `[uri, line, character, type]`.
-  Parenox skips replacements with reader errors on supported branches.
+  When converting to a set, Parenox separates `#{` from a preceding
+  token that would otherwise consume `#`. It skips replacements with
+  reader errors on supported branches.
 - **Move all expressions to get/get-in** combines nested keyword lookups,
   resolved core `get` calls and `get-in` calls with vector paths. Invoke
   the action or `get-in-all` with `[uri, line, character]` at the opening
@@ -1845,8 +1861,9 @@ project, a buffer has no project context.
   path. In portable source the moved keys must be literals.
 - **Reformat Code** uses project settings for the whole unsaved document
   or the physical lines touched by a selection. Range formatting uses the
-  surrounding indentation and preserves unselected lines. Invalid syntax
-  produces no edits. Open `.edn` buffers also report reader diagnostics.
+  surrounding indentation and preserves unselected lines. Whole-file
+  formatting rejects reader errors; range formatting can leave a damaged
+  form alone. Open `.edn` buffers also report reader diagnostics.
   Incremental LSP positions are UTF-16.
 
 Watch events from the editor can refresh closed files and configuration.
@@ -2265,7 +2282,9 @@ starts both pinned servers on loopback for a namespace and session smoke test.
 ## Agent sessions
 
 `parenox serve` reads JSON Lines. Each request gets one flushed response
-with `id` and `result`, or an error. Use full file contents, not patches.
+with `id` and `result`, or an error. If a line is not valid JSON, its
+error response has `id: null` and the session continues. Use full file
+contents, not patches.
 
 ```json
 {"id":1,"path":"demo.clj","source":"(defn f {:t/sig '[:-> number?]} [] 1)"}
@@ -2283,7 +2302,12 @@ with `id` and `result`, or an error. Use full file contents, not patches.
 - `{"op":"open_project","root":"/path/to/project","aliases":["test"]}`
   loads the project from disk. Specify `classpath` instead of `aliases`
   for a resolved classpath. `refresh_project` reloads disk while
-  retaining unsaved overlays and extern overrides.
+  retaining unsaved overlays and extern overrides. After saving or
+  discarding edits, pass `"release":["/absolute/path/to/file.clj"]` to use
+  disk contents again for those paths. For disk files, use the paths
+  reported by `open_project`. For virtual files, use the paths from `update`.
+  Pass `"release_externs":true` to restore the externs configured on disk.
+  If the reload fails, the current snapshot and all overlays are kept.
 - `definition` and `hover` use a zero-based UTF-8 byte offset.
   Definition returns a source `path` and `span` or `null`. Hover returns
   a var's qualified `name`, display `signatures`, and available `contract`,

@@ -187,6 +187,103 @@ fn collection_refactorings_refuse_invalid_targets_and_filter_code_actions() {
     );
 }
 
+#[test]
+fn changing_collection_to_set_keeps_neighboring_reader_tokens() {
+    let source = concat!(
+        "(ns demo)\r\n",
+        "[\"🦊\" :x[1 2]]\r\n",
+        "[symbol[1 2]]\r\n",
+        "[\\a[1 2]]\r\n",
+        "[true[1 2]]\r\n",
+        "[nil[1 2]]\r\n",
+        "[##Inf[1 2]]\r\n",
+        "[1[1 2]]\r\n",
+        "[\"🦊\"[1 2]]\r\n",
+        "[:x [1 2]]\r\n",
+        "['[1 2]]\r\n",
+    );
+    let cases = [
+        ("\"🦊\" :x", "[1 2]", " #{1 2}"),
+        ("symbol", "[1 2]", " #{1 2}"),
+        ("\\a", "[1 2]", " #{1 2}"),
+        ("true", "[1 2]", " #{1 2}"),
+        ("nil", "[1 2]", " #{1 2}"),
+        ("##Inf", "[1 2]", " #{1 2}"),
+        ("[1", "[1 2]", "#{1 2}"),
+        ("\"🦊\"", "[1 2]", "#{1 2}"),
+        (":x ", "[1 2]", "#{1 2}"),
+        ("'", "[1 2]", "#{1 2}"),
+    ];
+    verify_set_rewrites("src/demo.cljc", source, &cases);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn changing_collection_to_set_handles_copied_clojure_lsp_source() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/test/clojure_lsp/feature/diagnostics_test.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    // Compact the first :tags entry as can happen in an unsaved edit.
+    let source = original
+        .replace('\n', "\r\n")
+        .replacen(":tags [1]", ":tags[1]", 1);
+    verify_set_rewrites(
+        "src/diagnostics_test.clj",
+        &source,
+        &[(":tags", "[1]", " #{1}")],
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+fn verify_set_rewrites(path: &str, source: &str, cases: &[(&str, &str, &str)]) {
+    use parenox_lsp::text::{Lines, Range};
+
+    let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+    let fixture = Fixture::new(name);
+    let path = fixture.0.join(path);
+    let file = uri(&path);
+    let mut requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":source}
+        }}),
+    ];
+    let mut expected = Vec::new();
+    for (index, (prefix, target, substitution)) in cases.iter().enumerate() {
+        let snippet = format!("{prefix}{target}");
+        let offset = source.find(&snippet).unwrap() + prefix.len();
+        let before = &source[..offset];
+        let line = before.bytes().filter(|&b| b == b'\n').count();
+        let start = before.rsplit('\n').next().unwrap().encode_utf16().count();
+        let end = start + target.encode_utf16().count();
+        requests.push(command(index + 2, &file, (line, start), Some("set")));
+        expected.push((
+            json!([{"range":{"start":{"line":line,"character":start},"end":{"line":line,"character":end}},"newText":substitution}]),
+            source.replacen(&snippet, &format!("{prefix}{substitution}"), 1),
+        ));
+    }
+    requests.extend([
+        json!({"jsonrpc":"2.0","id":cases.len() + 2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    let messages = transcript(&requests);
+    for (index, (expected_edit, updated)) in expected.into_iter().enumerate() {
+        let response = messages.iter().find(|msg| msg["id"] == index + 2).unwrap();
+        let edits = &response["result"]["changes"][&file];
+        assert_eq!(edits, &expected_edit, "{response}");
+        let mut changed = source.to_owned();
+        let range: Range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+        changed.replace_range(
+            Lines::new(source).byte_range(range).unwrap(),
+            edits[0]["newText"].as_str().unwrap(),
+        );
+        assert_eq!(changed, updated);
+    }
+    assert!(!path.exists());
+}
+
 fn verified_transcript(mut child: Child, root: &Path, reference: bool) -> Vec<Value> {
     let root = root.canonicalize().unwrap();
     let path = root.join("src/demo.cljc");

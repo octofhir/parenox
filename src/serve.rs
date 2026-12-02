@@ -97,6 +97,10 @@ struct QueryRequest {
 struct RefreshProjectRequest {
     #[serde(default)]
     id: Value,
+    #[serde(default)]
+    release: BTreeSet<String>,
+    #[serde(default)]
+    release_externs: bool,
 }
 
 #[derive(Deserialize)]
@@ -191,15 +195,20 @@ impl TrackedProject {
         Ok(tracked)
     }
 
-    fn refresh_disk(&mut self) -> Result<(), String> {
+    fn refresh_disk(
+        &mut self,
+        release: &BTreeSet<String>,
+        release_externs: bool,
+    ) -> Result<(), String> {
         let disk = self
             .disk
-            .as_ref()
+            .as_mut()
             .ok_or("Open a disk project before refreshing")?;
+        let retain_externs = disk.externs_overridden && !release_externs;
         let mut settings = disk.options.load_for_check_at(&disk.root)?;
         let suppressions = std::mem::take(&mut settings.suppressions);
         let classpath = settings.classpath.take().unwrap_or_default();
-        if disk.externs_overridden {
+        if retain_externs {
             settings.externs.clear();
             settings.dependency_externs.clear();
         }
@@ -208,7 +217,7 @@ impl TrackedProject {
             externs,
             dependency_externs,
         } = DiskProject::read(settings)?;
-        for path in &disk.overlays {
+        for path in disk.overlays.iter().filter(|path| !release.contains(*path)) {
             if let Some(source) = self.files.get(path) {
                 files.insert(path.clone(), source.clone());
             } else {
@@ -216,7 +225,7 @@ impl TrackedProject {
             }
         }
         let disk_externs: Vec<_> = externs.into_iter().chain(dependency_externs).collect();
-        let active_externs = if disk.externs_overridden {
+        let active_externs = if retain_externs {
             &self.externs
         } else {
             &disk_externs
@@ -240,9 +249,11 @@ impl TrackedProject {
         } else {
             self.session.set_java_classpath(classpath);
         }
-        if !disk.externs_overridden {
+        if !retain_externs {
             self.externs = disk_externs;
         }
+        disk.overlays.retain(|path| !release.contains(path));
+        disk.externs_overridden = retain_externs;
         Ok(())
     }
 
@@ -413,10 +424,12 @@ fn write_tracked(
             }
         }
         ProjectOperation::RefreshProject(request) => match tracked {
-            Some(project) => match project.refresh_disk() {
-                Ok(()) => write_check(output, request.id, project.check()),
-                Err(message) => write_error(output, request.id, message),
-            },
+            Some(project) => {
+                match project.refresh_disk(&request.release, request.release_externs) {
+                    Ok(()) => write_check(output, request.id, project.check()),
+                    Err(message) => write_error(output, request.id, message),
+                }
+            }
             None => write_error(
                 output,
                 request.id,
@@ -476,9 +489,13 @@ pub(super) fn run(check_unannotated: bool) -> Result<u8, String> {
     let mut input = io::stdin().lock();
     let stdout = io::stdout();
     let mut output = stdout.lock();
-    let mut line = String::new();
-    while input.read_line(&mut line).map_err(|e| e.to_string())? != 0 {
-        match serde_json::from_str::<Request>(&line) {
+    let mut line = Vec::new();
+    while input
+        .read_until(b'\n', &mut line)
+        .map_err(|e| e.to_string())?
+        != 0
+    {
+        match serde_json::from_slice::<Request>(&line) {
             Ok(Request::File(request)) => write_check(
                 &mut output,
                 request.id,
@@ -497,7 +514,13 @@ pub(super) fn run(check_unannotated: bool) -> Result<u8, String> {
             Ok(Request::Tracked(op)) => {
                 write_tracked(&mut output, &mut tracked, op, check_unannotated)
             }
-            Err(error) => write_error(&mut output, Value::Null, error.to_string()),
+            Err(error) => {
+                let id = serde_json::from_slice::<Value>(&line)
+                    .ok()
+                    .and_then(|mut request| request.as_object_mut()?.remove("id"))
+                    .unwrap_or(Value::Null);
+                write_error(&mut output, id, error.to_string())
+            }
         }
         .map_err(|e| e.to_string())?;
         writeln!(output).map_err(|e| e.to_string())?;

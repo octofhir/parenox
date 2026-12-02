@@ -12,7 +12,7 @@ pub struct FormatSnapshot<'a> {
     source: Cow<'a, str>,
     pub(super) language: Language,
     parse: OnceCell<reader::Parse>,
-    pub(super) enter_safe: OnceCell<bool>,
+    pub(super) enter_safe_everywhere: OnceCell<bool>,
 }
 
 impl<'a> FormatSnapshot<'a> {
@@ -21,7 +21,7 @@ impl<'a> FormatSnapshot<'a> {
             source: source.into(),
             language,
             parse: OnceCell::new(),
-            enter_safe: OnceCell::new(),
+            enter_safe_everywhere: OnceCell::new(),
         }
     }
 
@@ -33,7 +33,7 @@ impl<'a> FormatSnapshot<'a> {
         if self.language != language {
             self.language = language;
             self.parse.take();
-            self.enter_safe.take();
+            self.enter_safe_everywhere.take();
         }
     }
 

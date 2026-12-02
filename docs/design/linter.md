@@ -5,6 +5,7 @@
 `parenox lint PATH...` checks explicit `.clj`, `.cljs` and `.cljc` files
 or directories. With no paths it uses the project's source roots from
 `parenox.edn` or `deps.edn`, including paths from selected `--alias` values.
+Use `--deps FILE` to lint a project from a different working directory.
 It reads lint rules only from an explicit `--config`. It does not scan
 dependency sources or run project code.
 
@@ -16,7 +17,7 @@ meets the threshold, `0` otherwise, and `2` for usage, configuration or I/O
 errors. The threshold is `warning` by default; `--fail-level error` keeps
 warnings visible without failing the build.
 
-For editor buffers or piped input, use `parenox lint --stdin-filename src/app.clj -`. The filename labels findings and selects the dialect; it is not opened and need not exist. Use exactly one `-`, with no file or directory arguments. The filename must end in `.clj`, `.cljs`, or `.cljc`; stdin must be UTF-8. `--config` and `--format` work the same way as for files.
+For editor buffers or piped input, use `parenox lint --stdin-filename src/app.clj -`. The filename labels findings and selects the dialect; it is not opened and need not exist. Use exactly one `-`, with no file or directory arguments. The filename must end in `.clj`, `.cljs`, or `.cljc`; stdin must be UTF-8 and at most 4 MiB. `--config` and `--format` work the same way as for files.
 
 The `parenox-linter` crate uses the shared reader. It reports reader failures and skips the rest of that branch. Most rules select the `:clj` branch in `.cljc` by default. Rules that inspect expressions visit known positions and skip arguments to unknown calls rather than treating possible macro data as code. The linter doesn't expand macros or resolve names. No findings does not mean the file was type-checked or fully analyzed.
 
@@ -33,6 +34,7 @@ The `parenox-linter` crate uses the shared reader. It reports reader failures an
 | `discarded-pure-do-value` | An intermediate string, number, or keyword literal in JVM `do` | `:off` |
 | `unused-alias` | An explicit namespace alias with no written use as a prefix in the file | `:off` |
 | `duplicate-refer` | A repeated symbol in one `:require` libspec's `:refer` vector | `:off` |
+| `docstring-leading-trailing-whitespace` | Whitespace at either end of an explicit top-level docstring | `:off` |
 
 To override rule levels, run `parenox lint --config lint.edn src` and put one EDN map in `lint.edn`:
 
@@ -83,6 +85,11 @@ Parenox and [clj-kondo 2026.10.26](https://github.com/clj-kondo/clj-kondo/releas
 On the same preloaded files, 20 alternating runs per configuration through the release Rust linter API had a median of 119.6 ms with the rule off and 127.7 ms with it on, including reader work. The timing ranges overlapped. This sample contains only `.clj` files; it does not measure the extra reads on `.cljc`.
 
 In a separate copy of the same `signature_help.clj`, adding a second `fast=` to `:refer` produced one `duplicate-refer` warning in both Parenox and [clj-kondo](https://github.com/clj-kondo/clj-kondo/blob/master/doc/linters.md#duplicate-refer). Both pointed at the added token on line 7, columns 60–65 (exclusive end). Neither reported a duplicate in the unmodified file.
+
+With `docstring-leading-trailing-whitespace` enabled, both tools reported
+one warning on those files, at `lib/src/clojure_lsp/shared.clj:109:3–42`
+(exclusive end). Both were silent on the docstring after removing its
+trailing space in a temporary copy.
 
 ## What clj-kondo does
 

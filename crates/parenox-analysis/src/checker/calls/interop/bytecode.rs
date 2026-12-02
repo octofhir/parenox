@@ -746,25 +746,28 @@ fn reference_array(descriptor: &str) -> bool {
 }
 
 fn method_result_type(class: &str, method: &JavaMember, result: &str, exact_static: bool) -> Type {
-    if exact_static
-        && class == "java.security.MessageDigest"
-        && method.name == "getInstance"
-        && result == "Ljava/security/MessageDigest;"
-        && matches!(
-            method.descriptor.split_once(')').map(|(params, _)| params),
-            Some(
-                "(Ljava/lang/String;"
-                    | "(Ljava/lang/String;Ljava/lang/String;"
-                    | "(Ljava/lang/String;Ljava/security/Provider;"
-            )
-        )
-    {
-        // The Java SE factory returns a digest for every successful lookup.
-        // The regular JVM call path still accounts for throws.
-        return Type::JvmObject {
-            class: class.into(),
-            exact: false,
-        };
+    if exact_static {
+        // These contracts describe normal returns only; the call can still throw.
+        match (class, method.name.as_str(), method.descriptor.as_ref()) {
+            (
+                "java.security.MessageDigest",
+                "getInstance",
+                "(Ljava/lang/String;)Ljava/security/MessageDigest;"
+                | "(Ljava/lang/String;Ljava/lang/String;)Ljava/security/MessageDigest;"
+                | "(Ljava/lang/String;Ljava/security/Provider;)Ljava/security/MessageDigest;",
+            ) => {
+                return Type::JvmObject {
+                    class: class.into(),
+                    exact: false,
+                };
+            }
+            (
+                "java.util.regex.Matcher",
+                "quoteReplacement",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+            ) => return Type::String,
+            _ => {}
+        }
     }
     result_type(result)
 }

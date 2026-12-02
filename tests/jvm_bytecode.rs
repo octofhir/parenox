@@ -1230,6 +1230,49 @@ fn tagged_jvm_values_work_as_callbacks_and_local_functions() {
 }
 
 #[test]
+fn matcher_quote_replacement_returns_a_non_nil_string() {
+    let classes = Classpath::new("jvm-matcher-quote-replacement");
+    let descriptor = "(Ljava/lang/String;)Ljava/lang/String;";
+    classes.write(
+        "java/util/regex/Matcher",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "quoteReplacement", descriptor)],
+    );
+    classes.write(
+        "java/lang/System",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "getProperty", descriptor)],
+    );
+
+    let source = include_str!("fixtures/jvm-matcher-quote-replacement.clj");
+    let report = classes
+        .session()
+        .check("matcher_quote_replacement.clj", source);
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.severity == "error")
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [(
+            "PNX2322",
+            r#"(System/getProperty "parenox.missing-property")"#
+        )],
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 3);
+}
+
+#[test]
 fn java_results_feed_chains_without_erasing_nil_or_compiler_dispatch() {
     let classes = Classpath::new("jvm-chains");
     classes.write(
