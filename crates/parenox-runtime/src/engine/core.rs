@@ -27,6 +27,9 @@ pub(super) enum Builtin {
     IsEmpty,
     Empty,
     Into,
+    Conj,
+    Peek,
+    Pop,
     Get,
     GetIn,
     Find,
@@ -79,6 +82,9 @@ impl Builtin {
             "empty?" => Self::IsEmpty,
             "empty" => Self::Empty,
             "into" => Self::Into,
+            "conj" => Self::Conj,
+            "peek" => Self::Peek,
+            "pop" => Self::Pop,
             "get" => Self::Get,
             "get-in" => Self::GetIn,
             "find" => Self::Find,
@@ -279,9 +285,11 @@ impl Builtin {
                         values.items().len()
                     }
                     [Value::Map(entries)] => entries.items().len(),
+                    [Value::Queue(queue)] => queue.items().len(),
                     [_] => {
                         return Err(
-                            "Parenox count supports nil, strings, vectors, lists and maps".into(),
+                            "Parenox count supports nil, strings, vectors, lists, maps and queues"
+                                .into(),
                         );
                     }
                     _ => return Err(arity("count", args.len())),
@@ -299,7 +307,12 @@ impl Builtin {
                     [Value::Vector(values) | Value::List(values) | Value::MapEntry(values)] => {
                         Ok(values.items().get(index).cloned().unwrap_or(Value::Nil))
                     }
-                    [_] => Err(format!("Parenox {name} supports nil, vectors and lists")),
+                    [Value::Queue(queue)] => {
+                        Ok(queue.items().get(index).cloned().unwrap_or(Value::Nil))
+                    }
+                    [_] => Err(format!(
+                        "Parenox {name} supports nil, vectors and lists, or a queue"
+                    )),
                     _ => Err(arity(name, args.len())),
                 }
             }
@@ -315,7 +328,10 @@ impl Builtin {
                     [Value::List(items) | Value::Vector(items) | Value::MapEntry(items)] => {
                         Ok(items.nonempty_suffix(skip).map_or(Value::Nil, Value::List))
                     }
-                    [_] => Err(format!("Parenox {name} supports nil, lists and vectors")),
+                    [Value::Queue(queue)] => Ok(queue.seq(skip).unwrap_or(Value::Nil)),
+                    [_] => Err(format!(
+                        "Parenox {name} supports nil, lists and vectors, or a queue"
+                    )),
                     _ => Err(arity(name, args.len())),
                 }
             }
@@ -326,8 +342,11 @@ impl Builtin {
                         items.items().is_empty()
                     }
                     [Value::Map(items)] => items.items().is_empty(),
+                    [Value::Queue(queue)] => queue.items().is_empty(),
                     [_] => {
-                        return Err("Parenox empty? supports nil, lists, vectors and maps".into());
+                        return Err(
+                            "Parenox empty? supports nil, lists, vectors, maps and queues".into(),
+                        );
                     }
                     _ => return Err(arity("empty?", args.len())),
                 };
@@ -343,6 +362,19 @@ impl Builtin {
                 [target, source] => collection_ops::into(target, source),
                 [_, _, _] => Err("Parenox into does not support transducers".into()),
                 _ => Err(arity("into", args.len())),
+            },
+            Self::Conj => match args {
+                [] => Ok(Value::vector(Vec::new()).expect("empty vector fits")),
+                [target] => Ok(target.clone()),
+                [target, items @ ..] => collection_ops::conj(target, items),
+            },
+            Self::Peek => match args {
+                [target] => collection_ops::peek(target),
+                _ => Err(arity("peek", args.len())),
+            },
+            Self::Pop => match args {
+                [target] => collection_ops::pop(target),
+                _ => Err(arity("pop", args.len())),
             },
             Self::Get => match args {
                 [collection, key, fallback @ ..] if fallback.len() <= 1 => {

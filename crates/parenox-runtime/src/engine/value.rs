@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use parenox_frontend::reader::MAX_NESTING_DEPTH;
 
-use super::{Builtin, java::Class, lazy::LazyMapId, transients::TransientId, vm::Closure};
+use super::{
+    Builtin, java::Class, lazy::LazyMapId, queue::Queue, transients::TransientId, vm::Closure,
+};
 
 pub(super) const MAX_MAP_ENTRIES: usize = 8;
 const VECTOR_CHUNK: usize = 32;
@@ -27,6 +29,7 @@ pub(super) enum Value {
     MapEntry(Collection<Value>),
     List(Collection<Value>),
     Map(Map),
+    Queue(Arc<Queue>),
     TransientMap(TransientId),
     LazyMap(LazyMapId),
     Closure(Arc<Closure>),
@@ -85,7 +88,7 @@ impl Map {
         })
     }
 
-    fn checked_depth(entries_depth: usize, metadata: Option<&Self>) -> Option<u32> {
+    pub(super) fn checked_depth(entries_depth: usize, metadata: Option<&Self>) -> Option<u32> {
         let depth = entries_depth.max(metadata.map_or(0, |map| 1 + map.depth as usize));
         (depth <= MAX_NESTING_DEPTH).then(|| depth.try_into().expect("depth fits in u32"))
     }
@@ -133,10 +136,14 @@ impl<T> Collection<T> {
     pub(super) fn items(&self) -> &[T] {
         &self.items[self.start as usize..]
     }
+
+    pub(super) fn depth(&self) -> usize {
+        self.depth as usize
+    }
 }
 
 impl Collection<Value> {
-    fn sequence(items: Vec<Value>, chunked: bool) -> Option<Self> {
+    pub(super) fn sequence(items: Vec<Value>, chunked: bool) -> Option<Self> {
         let child_depth = items.iter().map(Value::depth).max().unwrap_or(0);
         Self::checked(items, child_depth, chunked)
     }
@@ -205,10 +212,6 @@ impl Value {
         }
     }
 
-    pub(super) fn class_literal(name: &str) -> Option<Self> {
-        Class::named(name).map(Self::Class)
-    }
-
     pub(super) fn vector(items: Vec<Value>) -> Option<Self> {
         Collection::sequence(items, true).map(Self::Vector)
     }
@@ -225,11 +228,18 @@ impl Value {
         Map::new(entries, None).map(Self::Map)
     }
 
+    pub(super) fn empty_queue() -> Self {
+        Self::Queue(Arc::new(Queue::empty()))
+    }
+
     pub(super) fn meta(&self) -> Result<Self, String> {
         match self {
             Self::Map(map) => Ok(map
                 .metadata
                 .as_deref()
+                .map_or(Self::Nil, |metadata| Self::Map(metadata.clone()))),
+            Self::Queue(queue) => Ok(queue
+                .metadata()
                 .map_or(Self::Nil, |metadata| Self::Map(metadata.clone()))),
             Self::Var { .. } => Err("Parenox does not support Var metadata".into()),
             _ => Ok(Self::Nil),
@@ -237,22 +247,32 @@ impl Value {
     }
 
     pub(super) fn with_meta(&self, metadata: &Self) -> Result<Self, String> {
-        let Self::Map(map) = self else {
-            return Err("Parenox with-meta supports maps only".into());
-        };
+        if !matches!(self, Self::Map(_) | Self::Queue(_)) {
+            return Err("Parenox with-meta supports maps and queues only".into());
+        }
         let metadata = match metadata {
             Self::Nil => None,
             Self::Map(metadata) => Some(metadata),
             _ => return Err("Parenox with-meta requires a map or nil as metadata".into()),
         };
-        let depth = Map::checked_depth(map.entries_depth as usize, metadata)
-            .ok_or_else(|| "Parenox value nesting limit exceeded".to_owned())?;
-        Ok(Self::Map(Map {
-            items: map.items.clone(),
-            metadata: metadata.cloned().map(Arc::new),
-            entries_depth: map.entries_depth,
-            depth,
-        }))
+        let nesting_limit = || "Parenox value nesting limit exceeded".to_owned();
+        match self {
+            Self::Map(map) => {
+                let depth = Map::checked_depth(map.entries_depth as usize, metadata)
+                    .ok_or_else(nesting_limit)?;
+                Ok(Self::Map(Map {
+                    items: map.items.clone(),
+                    metadata: metadata.cloned().map(Arc::new),
+                    entries_depth: map.entries_depth,
+                    depth,
+                }))
+            }
+            Self::Queue(queue) => queue
+                .with_metadata(metadata)
+                .map(|queue| Self::Queue(Arc::new(queue)))
+                .ok_or_else(nesting_limit),
+            _ => unreachable!("checked with-meta target"),
+        }
     }
 
     pub(super) fn reduced(value: Self) -> Option<Self> {
@@ -277,6 +297,7 @@ impl Value {
                 collection.depth as usize
             }
             Self::Map(collection) => collection.depth as usize,
+            Self::Queue(queue) => queue.depth(),
             Self::Closure(closure) => closure.depth,
             Self::Reduced(reduced) => reduced.depth,
             _ => 0,
@@ -295,6 +316,9 @@ impl Value {
         let mut seen = HashSet::new();
         while let Some(value) = next.take().or_else(|| pending.pop()) {
             match value {
+                Self::Queue(_) => {
+                    return Err("Parenox does not support printing PersistentQueue; use seq".into());
+                }
                 Self::LazyMap(_) => {
                     return Err("Parenox does not support printing lazy map values".into());
                 }
@@ -381,6 +405,7 @@ impl fmt::Display for PrintedValue<'_> {
                 }
                 f.write_str("}")
             }
+            Value::Queue(_) => f.write_str("#<persistent-queue>"),
             Value::TransientMap(_) => f.write_str("#<transient-map>"),
             Value::LazyMap(_) => f.write_str("#<lazy-map>"),
             Value::Var { namespace, name } => write!(f, "#'{namespace}/{name}"),

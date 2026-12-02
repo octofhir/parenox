@@ -1,4 +1,6 @@
 //! Persistent collection operations shared by the evaluator and VM.
+use std::sync::Arc;
+
 use super::update::assoc_map_entry;
 use super::value::{Map, Value};
 
@@ -8,7 +10,12 @@ pub(super) fn empty(value: &Value) -> Result<Value, String> {
         Value::List(_) => Value::list(Vec::new()),
         Value::Vector(_) => Value::vector(Vec::new()),
         Value::Map(map) => map.with_entries(Vec::new()).map(Value::Map),
-        _ => return Err("Parenox empty supports nil, lists, vectors, maps and map entries".into()),
+        Value::Queue(queue) => queue.with_items(Vec::new()).map(Arc::new).map(Value::Queue),
+        _ => {
+            return Err(
+                "Parenox empty supports nil, lists, vectors, maps, map entries and queues".into(),
+            );
+        }
     };
     result.ok_or_else(nesting_limit)
 }
@@ -20,26 +27,61 @@ pub(super) fn into(target: &Value, source: &Value) -> Result<Value, String> {
             (values.items(), &[][..])
         }
         Value::Map(map) => (&[][..], map.items()),
+        Value::Queue(queue) => (queue.items(), &[][..]),
         _ => {
             return Err(
-                "Parenox into source supports nil, lists, vectors, maps and map entries".into(),
+                "Parenox into source supports nil, lists, vectors, maps, map entries and queues"
+                    .into(),
             );
         }
     };
+    collect(target, items, entries, "into")
+}
+
+pub(super) fn conj(target: &Value, items: &[Value]) -> Result<Value, String> {
+    if items.is_empty() {
+        return Ok(target.clone());
+    }
+    collect(target, items, &[], "conj")
+}
+
+pub(super) fn peek(value: &Value) -> Result<Value, String> {
+    match value {
+        Value::Nil => Ok(Value::Nil),
+        Value::Queue(queue) => Ok(queue.items().first().cloned().unwrap_or(Value::Nil)),
+        _ => Err("Parenox peek supports queues and nil".into()),
+    }
+}
+
+pub(super) fn pop(value: &Value) -> Result<Value, String> {
+    match value {
+        Value::Nil => Ok(Value::Nil),
+        Value::Queue(queue) if queue.items().is_empty() => Ok(value.clone()),
+        Value::Queue(queue) => Ok(Value::Queue(Arc::new(queue.popped()))),
+        _ => Err("Parenox pop supports queues and nil".into()),
+    }
+}
+
+fn collect(
+    target: &Value,
+    items: &[Value],
+    entries: &[(Value, Value)],
+    operation: &str,
+) -> Result<Value, String> {
     let target_items = match target {
-        Value::Map(map) => return into_map(map, items, entries),
+        Value::Map(map) => return into_map(map, items, entries, operation),
         Value::Nil => &[],
         Value::List(values) | Value::Vector(values) | Value::MapEntry(values) => values.items(),
+        Value::Queue(queue) => queue.items(),
         _ => {
-            return Err(
-                "Parenox into target supports nil, lists, vectors, maps and map entries".into(),
-            );
+            return Err(format!(
+                "Parenox {operation} target supports nil, lists, vectors, maps, map entries and queues"
+            ));
         }
     };
     if items.is_empty() && entries.is_empty() {
         return Ok(target.clone());
     }
-
     let mut result = Vec::with_capacity(target_items.len() + items.len() + entries.len());
     let prepend = matches!(target, Value::Nil | Value::List(_));
     if !prepend {
@@ -54,18 +96,29 @@ pub(super) fn into(target: &Value, source: &Value) -> Result<Value, String> {
         result.reverse();
         result.extend_from_slice(target_items);
         Value::list(result).ok_or_else(nesting_limit)
+    } else if let Value::Queue(queue) = target {
+        queue
+            .with_items(result)
+            .map(Arc::new)
+            .map(Value::Queue)
+            .ok_or_else(nesting_limit)
     } else {
         Value::vector(result).ok_or_else(nesting_limit)
     }
 }
 
-fn into_map(map: &Map, items: &[Value], entries: &[(Value, Value)]) -> Result<Value, String> {
+fn into_map(
+    map: &Map,
+    items: &[Value],
+    entries: &[(Value, Value)],
+    operation: &str,
+) -> Result<Value, String> {
     if items.is_empty() && entries.is_empty() {
         return Ok(Value::Map(map.clone()));
     }
     let mut result = map.items().to_vec();
     for item in items {
-        add_map_item(&mut result, item)?;
+        add_map_item(&mut result, item, operation)?;
     }
     for (key, value) in entries {
         assoc_map_entry(&mut result, key, value)?;
@@ -75,7 +128,11 @@ fn into_map(map: &Map, items: &[Value], entries: &[(Value, Value)]) -> Result<Va
         .ok_or_else(nesting_limit)
 }
 
-fn add_map_item(result: &mut Vec<(Value, Value)>, item: &Value) -> Result<(), String> {
+fn add_map_item(
+    result: &mut Vec<(Value, Value)>,
+    item: &Value,
+    operation: &str,
+) -> Result<(), String> {
     match item {
         Value::Nil => {}
         Value::Vector(pair) | Value::MapEntry(pair) => {
@@ -89,10 +146,17 @@ fn add_map_item(result: &mut Vec<(Value, Value)>, item: &Value) -> Result<(), St
                 assoc_map_entry(result, key, value)?;
             }
         }
-        Value::List(values) => {
-            for value in values.items() {
+        Value::List(_) | Value::Queue(_) => {
+            let values = match item {
+                Value::List(values) => values.items(),
+                Value::Queue(queue) => queue.items(),
+                _ => unreachable!("checked sequential map input"),
+            };
+            for value in values {
                 let Value::MapEntry(pair) = value else {
-                    return Err("Parenox into map requires map entries in a nested list".into());
+                    return Err(format!(
+                        "Parenox {operation} map requires map entries in a nested sequence"
+                    ));
                 };
                 let [key, value] = pair.items() else {
                     unreachable!("map entries are pairs");
@@ -100,7 +164,11 @@ fn add_map_item(result: &mut Vec<(Value, Value)>, item: &Value) -> Result<(), St
                 assoc_map_entry(result, key, value)?;
             }
         }
-        _ => return Err("Parenox into map requires map entries, pair vectors, maps or nil".into()),
+        _ => {
+            return Err(format!(
+                "Parenox {operation} map requires map entries, pair vectors, maps or nil"
+            ));
+        }
     }
     Ok(())
 }

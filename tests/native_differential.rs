@@ -491,7 +491,7 @@ fn rejects_sequence_and_binding_shapes_outside_the_native_subset() {
         (
             "(prn (empty? \"\"))",
             "",
-            "Parenox empty? supports nil, lists, vectors and maps",
+            "Parenox empty? supports nil, lists, vectors, maps and queues",
         ),
     ] {
         fs::write(project.0.join(SCRIPT), fixture).unwrap();
@@ -1135,5 +1135,61 @@ fn apply_variadic_short_lazy_tail_reports_arity_like_pinned_jvm() {
     for output in [jvm, own] {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("Wrong number of args (1)"), "{stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn persistent_queue_operations_match_pinned_jvm() {
+    let project = Project::pinned("persistent-queue");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-queue.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:empty false :truthy true 0 nil nil nil 0 nil nil]\n",
+            "[:class true true true false true true]\n",
+            ":put-nil\n:put-first\n",
+            "[:fifo [(nil :first :middle) 3 nil :first (:first :middle :last) nil]]\n",
+            "[:reads nil :a (:a :b) (:b) 2]\n",
+            "[:into (:new nil) [nil :a :b] (:b :a nil :existing) (:old nil :a :b)]\n",
+            "[:equality true true false true]\n",
+            "[:meta {:keep true} {:keep true} {:keep true} {:keep true} {:keep true} nil]\n",
+            "[:empty-keeps-class true nil]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+fn recognizing_the_queue_field_does_not_enable_other_java_fields() {
+    let project = Project::new("unsupported-java-fields");
+    // JVM Clojure can resolve the Long field. The native runner supports
+    // only the explicit PersistentQueue/EMPTY literal, not Java reflection.
+    for (form, symbol) in [
+        ("(prn java.lang.Long/MAX_VALUE)", "java.lang.Long/MAX_VALUE"),
+        ("((fn [] (prn Long/MAX_VALUE)))", "Long/MAX_VALUE"),
+        (
+            "(prn clojure.lang.PersistentQueue/NOT_A_FIELD)",
+            "clojure.lang.PersistentQueue/NOT_A_FIELD",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), form).unwrap();
+        let own = project.run("parenox", &[]);
+        assert_eq!(own.status.code(), Some(1), "{form}: {own:?}");
+        assert!(own.stdout.is_empty(), "{form}: {own:?}");
+        let stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(stderr.contains("Unable to resolve symbol:"), "{stderr}");
+        assert!(stderr.contains(symbol), "{stderr}");
     }
 }

@@ -10,6 +10,7 @@ use super::{
 use crate::engine::{
     binding_name,
     bindings::{BindingForm, IfLet, Pattern, Shape},
+    java,
     macros::Rewrite,
     map_pairs, recur, symbol_location,
 };
@@ -339,7 +340,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 .filter(|name| !matches!(name, Name::Builtin(Builtin::MapEntry)))
                 .map(Name::load)
                 .or_else(|| {
-                    Value::class_literal(symbol)
+                    java::literal(symbol)
                         .filter(|_| eval.find_macro(symbol).is_none())
                         .map(Op::Constant)
                 })

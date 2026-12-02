@@ -14,11 +14,10 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, St
             (Value::LazyMap(_), _) | (_, Value::LazyMap(_)) => {
                 return Err("Parenox does not support comparing lazy map values".into());
             }
-            (
-                Value::List(left) | Value::Vector(left) | Value::MapEntry(left),
-                Value::List(right) | Value::Vector(right) | Value::MapEntry(right),
-            ) => {
-                let (left, right) = (left.items(), right.items());
+            (left, right)
+                if let Some(left) = sequential(left)
+                    && let Some(right) = sequential(right) =>
+            {
                 if left.len() != right.len() {
                     return Ok(false);
                 }
@@ -49,6 +48,14 @@ pub(super) fn equivalent(mut left: &Value, mut right: &Value) -> Result<bool, St
             return Ok(true);
         };
         (left, right) = (next_left, next_right);
+    }
+}
+
+fn sequential(value: &Value) -> Option<&[Value]> {
+    match value {
+        Value::List(items) | Value::Vector(items) | Value::MapEntry(items) => Some(items.items()),
+        Value::Queue(queue) => Some(queue.items()),
+        _ => None,
     }
 }
 

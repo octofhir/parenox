@@ -199,6 +199,27 @@ represented by this runtime.
 updates, `empty` and `into` preserve it, and `with-meta` with `nil`
 clears it. Metadata does not change equality or ordinary printing.
 
+## Persistent queues
+
+`clojure.lang.PersistentQueue/EMPTY` is a truthy empty queue. `conj`
+adds items at the back, `peek` reads the front, and `pop` removes it
+without changing earlier versions. An empty queue has no front item;
+popping it returns an empty queue. Native `peek` and `pop` accept queues
+and `nil`.
+
+`into` takes a queue as a source or destination. When adding a batch
+to a queue, it keeps the source's iteration order, including `nil`
+and map entries. Queues support `empty`, `empty?`, `count`, `first`,
+`second`, `seq`, `next` and `nnext`. A nonempty `seq` is an unchunked
+list view, not a queue. Queue equality uses its ordered values and
+ignores metadata. A queue preserves map metadata across `conj`,
+`pop`, `empty` and `into`; the sequence does not inherit it.
+
+The native implementation shares an immutable array with its sequence
+views. Popping or taking a tail advances an offset; appending copies
+the visible items once per batch. For output, print `(seq queue)`.
+Printing the queue object itself is unsupported.
+
 ## Transient maps
 
 `transient` creates an editable map from a native persistent map without
@@ -224,18 +245,21 @@ supported.
 
 The native runner recognizes `java.lang.Object`, `Class`, `Long`,
 `Boolean` and `String`, with or without the `java.lang.` prefix, and
-the qualified `clojure.lang.IEditableCollection` and
-`clojure.lang.MapEntry`. Ordinary bindings take precedence over these
-names. Class values can be passed to functions, compared, and given
-to `instance?`.
+the qualified `clojure.lang.IEditableCollection`,
+`clojure.lang.MapEntry` and `clojure.lang.PersistentQueue`.
+Ordinary bindings take precedence over these names. Class values
+can be passed to functions, compared, and given to `instance?`.
 
 A native vector or map matches `IEditableCollection`, as its JVM
 counterpart does. A list or sequence view does not, and `nil` never
 matches any class. Only maps support transient operations in this subset.
 `(clojure.lang.MapEntry. key value)` constructs a native entry, not
-an arbitrary JVM object. The native runner does not load other classes
-or invoke arbitrary Java constructors or methods. Select the JVM
-backend for those operations.
+an arbitrary JVM object. A native queue matches `PersistentQueue`
+but not `IEditableCollection`; its sequence matches neither.
+`PersistentQueue/EMPTY` is an exact adapter for the qualified field,
+not general JVM field access. The native runner does not load other
+classes or invoke arbitrary Java constructors or methods. Select the
+JVM backend for those operations.
 
 ## Verification and limits
 

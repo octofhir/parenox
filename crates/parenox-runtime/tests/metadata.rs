@@ -44,7 +44,10 @@ fn persistent_updates_and_a_transient_round_trip_keep_map_metadata() {
 #[test]
 fn wrong_metadata_types_and_targets_report_source_locations() {
     for (source, expected) in [
-        ("(with-meta [] {})", "Parenox with-meta supports maps only"),
+        (
+            "(with-meta [] {})",
+            "Parenox with-meta supports maps and queues only",
+        ),
         (
             "(with-meta {} :bad)",
             "Parenox with-meta requires a map or nil as metadata",

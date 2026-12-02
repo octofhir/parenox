@@ -10,6 +10,7 @@ mod loader;
 mod long_loop;
 mod lookup;
 mod macros;
+mod queue;
 mod recur;
 mod threading;
 mod transients;
@@ -698,8 +699,8 @@ impl Evaluation<'_, '_, '_> {
         {
             return Ok(Value::Builtin(core));
         }
-        if let Some(class) = Value::class_literal(name) {
-            return Ok(class);
+        if let Some(literal) = java::literal(name) {
+            return Ok(literal);
         }
         Err(self.error(span, format!("Unable to resolve symbol: {name}")))
     }
