@@ -1043,7 +1043,11 @@ fn function_boundaries_fail_explicitly() {
             "does not support function pre/post",
             "",
         ),
-        ("(fn [[x]] x)", "requires simple symbol parameters", ""),
+        (
+            "(fn* [[x :as xs]] x)",
+            "requires simple symbol parameters",
+            "",
+        ),
         (
             "(fn [] (java.time.LocalDate/now))",
             "Unsupported function or macro: java.time.LocalDate/now",

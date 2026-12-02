@@ -138,10 +138,10 @@ PARENOX_MEDLEY_MAVEN_CACHE=/path/to/cache \
 ```
 
 JVM Clojure `1.13.0-alpha11` prints `2` from `find-first` and exits 0.
-Native Parenox resolves the same Maven coordinate and compiles the
-set literal in `distinct-by`. It stops at the function parameter
-pattern `[[x :as xs] seen]` with
-`medley/core.cljc:383:24: Parenox requires simple symbol parameters`
+Native Parenox resolves the same Maven coordinate and compiles
+`distinct-by`, including its vector parameter pattern. It stops at the
+transducer call in `dedupe-by` with
+`medley/core.cljc:410:5: Unsupported function or macro: sequence`
 and exits 1 with empty stdout. This is a namespace loading probe,
 not a successful native run of Medley.
 

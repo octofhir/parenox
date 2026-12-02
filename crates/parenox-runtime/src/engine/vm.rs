@@ -19,7 +19,7 @@ use super::{
     check_map_key, concat::Concat, finish_map, sets::Set,
 };
 
-pub(super) use compiler::{bind_letfn, compile};
+pub(super) use compiler::{bind_letfn, compile, compile_raw};
 use lazy::{Access, Completion, Demand, DemandStep};
 use letfn::{Group, GroupPrototype};
 use reduce::{Reduction, Step};

@@ -115,13 +115,24 @@ surrounding tail position for `recur`. `when-let` uses the same test and
 binding rules, runs its body in order only when the initializer is
 truthy, and returns `nil` for no body or a falsey initializer.
 
-`let`, `if-let` and `when-let` accept a simple symbol or a flat vector such as
-`[head & tail]`. Ordinary `let` evaluates each initializer in order,
-with earlier names in scope. Unpacking accepts lists, vectors, map
-entries and `nil`; missing positions are `nil` and a nonempty rest is
-a list. Nested patterns, map patterns and `:as` remain unsupported.
-The low-level `let*`, function parameters and loop bindings still
-require simple symbols.
+`let`, `if-let` and `when-let` accept a simple symbol or a flat vector
+such as `[head & tail :as original]`. Ordinary `let` evaluates each
+initializer in order, with earlier names in scope. `:as` binds the
+original value, not the tail or a converted sequence. Unpacking
+accepts lists, vectors, map entries and `nil`; missing positions are
+`nil` and a nonempty rest is a list. A pattern with only `:as` does
+not inspect the value. Nested and map patterns remain unsupported.
+The low-level `let*` and loop bindings still require simple symbols.
+
+`fn`, `defn`, `defn-` and `letfn` also accept these flat vector patterns
+in required or rest parameters. Each pattern is one argument for
+arity selection. Plain parameters bind first, then patterns unpack in
+parameter order, so a name bound by a pattern can shadow a plain
+parameter. `recur` replaces the original argument slots and unpacks
+the new values again. A closure created before `recur` retains its
+previous bindings. `fn*` still requires symbols. Reading elements
+from lazy inputs, strings or other seqable values is not supported
+by vector patterns in this slice.
 
 `seq`, `next` and `nnext` accept lists, vectors, queues, maps, map entries
 and `nil`. They return a nonempty list after skipping zero, one or two items, or
@@ -441,15 +452,14 @@ passed functions, recursive calls, late Var reads, and evaluation order.
 The error tests cover arity, non-tail `recur`, original source locations,
 unsupported Java calls and bounded recursion and capture depth.
 
-Each clause can have up to 20 required simple symbol parameters and an
-optional `& rest` parameter. A function can have at most one variadic
+Each clause can have up to 20 required parameters and an optional
+`& rest` parameter. A function can have at most one variadic
 clause. Fixed arities must be distinct and cannot exceed the number of
 required parameters in the variadic clause. A nonempty rest uses the
 native immutable sequence representation, not a JVM `ArraySeq`.
-Apart from flat vector bindings in `let` and `if-let`, destructuring remains
-unsupported. Pre/post conditions and arbitrary macro evaluation remain
-unsupported. Errors retain their source position. Script-level
-loops still use the script evaluator.
+Destructuring beyond these flat vector forms, pre/post conditions, and
+arbitrary macro evaluation remain unsupported. Errors retain their
+source position. Script-level loops still use the script evaluator.
 
 ## Local projects
 

@@ -128,11 +128,12 @@ pub(super) enum Pattern<'a> {
     Vector {
         fixed: &'a [Form],
         rest: Option<&'a str>,
+        alias: Option<&'a str>,
     },
 }
 
 impl<'a> Pattern<'a> {
-    fn parse(pattern: &'a Form, context: &str) -> Result<Self, SyntaxError> {
+    pub(super) fn parse(pattern: &'a Form, context: &str) -> Result<Self, SyntaxError> {
         if let Some(name) = binding_name(pattern) {
             return Ok(Self::Symbol(name));
         }
@@ -148,6 +149,19 @@ impl<'a> Pattern<'a> {
                 format!("Parenox {context} vector binding requires simple symbol names"),
             )
         };
+        let alias_marker = items.iter().position(|form| form.keyword() == Some(":as"));
+        let (items, alias) = if let Some(index) = alias_marker {
+            let [alias] = &items[index + 1..] else {
+                return Err((
+                    items[index].span,
+                    format!("Parenox {context} vector binding requires one final name after :as"),
+                ));
+            };
+            let name = binding_name(alias).ok_or_else(|| invalid(alias))?;
+            (&items[..index], Some(name))
+        } else {
+            (items.as_slice(), None)
+        };
         let rest_marker = items.iter().position(|form| form.symbol() == Some("&"));
         let (fixed, rest) = if let Some(index) = rest_marker {
             let [rest] = &items[index + 1..] else {
@@ -159,18 +173,18 @@ impl<'a> Pattern<'a> {
             let name = binding_name(rest).ok_or_else(|| invalid(rest))?;
             (&items[..index], Some(name))
         } else {
-            (items.as_slice(), None)
+            (items, None)
         };
         if let Some(form) = fixed.iter().find(|form| binding_name(form).is_none()) {
             return Err(invalid(form));
         }
-        Ok(Self::Vector { fixed, rest })
+        Ok(Self::Vector { fixed, rest, alias })
     }
 
     pub(super) fn names(&self) -> impl Iterator<Item = &'a str> {
-        let (name, fixed, rest) = match *self {
-            Self::Symbol(name) => (Some(name), &[][..], None),
-            Self::Vector { fixed, rest } => (None, fixed, rest),
+        let (name, fixed, rest, alias) = match *self {
+            Self::Symbol(name) => (Some(name), &[][..], None, None),
+            Self::Vector { fixed, rest, alias } => (None, fixed, rest, alias),
         };
         name.into_iter()
             .chain(
@@ -179,14 +193,16 @@ impl<'a> Pattern<'a> {
                     .map(|form| binding_name(form).expect("validated binding name")),
             )
             .chain(rest)
+            .chain(alias)
     }
 
     pub(super) fn shape(&self) -> Shape {
         match self {
             Self::Symbol(_) => Shape::Symbol,
-            Self::Vector { fixed, rest } => Shape::Vector {
+            Self::Vector { fixed, rest, alias } => Shape::Vector {
                 fixed: fixed.len(),
                 rest: rest.is_some(),
+                alias: alias.is_some(),
             },
         }
     }
@@ -195,17 +211,24 @@ impl<'a> Pattern<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Shape {
     Symbol,
-    Vector { fixed: usize, rest: bool },
+    Vector {
+        fixed: usize,
+        rest: bool,
+        alias: bool,
+    },
 }
 
 impl Shape {
     pub(super) fn unpack(self, value: Value, mut bind: impl FnMut(Value)) -> Result<(), String> {
-        let Self::Vector { fixed, rest } = self else {
+        let Self::Vector { fixed, rest, alias } = self else {
             bind(value);
             return Ok(());
         };
         if fixed == 0 && !rest {
-            // An empty pattern does not access the initializer at all.
+            // Neither [] nor [:as name] needs to inspect the initializer.
+            if alias {
+                bind(value);
+            }
             return Ok(());
         }
         let sequence = match &value {
@@ -227,6 +250,9 @@ impl Shape {
                     .and_then(|items| items.nonempty_suffix(fixed))
                     .map_or(Value::Nil, Value::List),
             );
+        }
+        if alias {
+            bind(value);
         }
         Ok(())
     }

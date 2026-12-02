@@ -2050,3 +2050,122 @@ fn duplicate_set_values_fail_only_after_all_element_effects() {
         assert!(own_error.contains("Duplicate key:"), "{form}: {own_error}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn vector_as_preserves_original_values_and_recur_matches_pinned_jvm() {
+    let project = Project::pinned("vector-as");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-vector-as.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            "[:shapes [nil nil (:added)] [1 (1 2) (:added 1 2)] [1 [1 2] [1 2 :added]]]\n",
+            "[:entry [:k nil true]]\n",
+            "[:recur [[1 [1 2]] [2 [2 :initial]] (:initial :discarded)]]\n",
+            "[:letfn [a (a b) [a (a b)]]]\n",
+            "[:modes [:fixed 1 [1 2]] [:variadic 1 (1 2) :mark nil nil nil] ",
+            "[:variadic 1 (1 2) :mark :first (:second :third) (:first :second :third)]]\n",
+            "[:rest-recur [:initial (:initial)] [7 [7 9]]]\n",
+            "[:shadow [1 2] [2 [1 2]] [1 [1 2]] [3 [1 2] [3 4]]]\n",
+            "[:let 1 (2 3) [1 2 3] 42]\n",
+            ":init\n[:when-let nil []]\n:false-init\n[:if-let :outer]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn vector_as_errors_match_pinned_jvm_arity_and_effect_boundaries() {
+    let project = Project::pinned("vector-as-errors");
+    for (form, effects, jvm_error, native_error) in [
+        (
+            "((fn [[x :as xs]] x) (prn :left) (prn :right))",
+            ":before\n:left\n:right\n",
+            "Wrong number of args (2)",
+            "Wrong number of args (2)",
+        ),
+        (
+            "((fn [[x :as xs]] (recur x xs)) (prn :unreached))",
+            ":before\n",
+            "Mismatched argument count to recur, expected: 1 args, got: 2",
+            "Mismatched argument count to recur, expected: 1 args, got: 2",
+        ),
+        (
+            "((fn* [[x :as xs]] x) (prn :unreached))",
+            ":before\n",
+            "fn params must be Symbols",
+            "simple symbol parameters",
+        ),
+        (
+            "((fn [[x :as xs & r]] x) (prn :unreached))",
+            ":before\n",
+            "Syntax error macroexpanding",
+            "vector binding",
+        ),
+        (
+            "((fn [[x :as]] x) (prn :unreached))",
+            ":before\n",
+            "Syntax error macroexpanding",
+            "vector binding",
+        ),
+        (
+            "(letfn [(pick [[x :as [xs]]] x)] (prn :unreached))",
+            ":before\n",
+            "Syntax error macroexpanding",
+            "vector binding",
+        ),
+        (
+            "((fn [[x :as xs]] (prn :unreached)) (do (prn :argument) 42))",
+            ":before\n:argument\n",
+            "nth not supported on this type: Long",
+            "Parenox vector binding supports",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        let jvm_stderr = String::from_utf8_lossy(&jvm.stderr);
+        let own_stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(jvm_stderr.contains(jvm_error), "{form}: {jvm_stderr}");
+        assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
+    }
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn vector_as_rejects_jvm_only_string_destructuring() {
+    let project = Project::pinned("vector-as-string");
+    fs::write(
+        project.0.join(SCRIPT),
+        r#"(prn ((fn [[x :as xs]] [x xs]) (do (prn :input) "abc")))"#,
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    let own = project.run("parenox", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(jvm.stdout, b":input\n[\\a \"abc\"]\n");
+    assert_eq!(own.status.code(), Some(1), "{own:?}");
+    assert_eq!(own.stdout, b":input\n");
+    let own_stderr = String::from_utf8_lossy(&own.stderr);
+    assert!(
+        own_stderr.contains("Parenox vector binding supports"),
+        "{own_stderr}"
+    );
+}

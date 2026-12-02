@@ -17,6 +17,12 @@ use crate::engine::{
 
 const MAX_ARITY: usize = 20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parameters {
+    Symbols,
+    Destructure,
+}
+
 trait Lexical {
     fn lookup(&mut self, name: &str) -> Option<Slot>;
 }
@@ -38,12 +44,31 @@ pub(in crate::engine) fn compile<'a>(
     forms: &[Form],
     var: Option<&'a str>,
 ) -> Result<Value, RunError> {
+    compile_with(eval, span, forms, var, Parameters::Destructure)
+}
+
+pub(in crate::engine) fn compile_raw<'a>(
+    eval: &Evaluation<'a, '_, '_>,
+    span: Span,
+    forms: &[Form],
+    var: Option<&'a str>,
+) -> Result<Value, RunError> {
+    compile_with(eval, span, forms, var, Parameters::Symbols)
+}
+
+fn compile_with<'a>(
+    eval: &Evaluation<'a, '_, '_>,
+    span: Span,
+    forms: &[Form],
+    var: Option<&'a str>,
+    parameters: Parameters,
+) -> Result<Value, RunError> {
     let cx = Context {
         eval,
         path: eval.path.into(),
         var,
     };
-    cx.function(&mut Outer(&eval.locals), span, forms, var)?
+    cx.function(&mut Outer(&eval.locals), span, forms, var, parameters)?
         .instantiate(|slot| match slot {
             Slot::Local(index) => eval.locals[index].1.clone(),
             _ => unreachable!("outer evaluator only exposes local slots"),
@@ -101,7 +126,13 @@ impl<'a> Context<'a, '_, '_, '_> {
         let mut prototypes = Vec::with_capacity(members.len());
         for member in members {
             self.eval.deadline.check()?;
-            prototypes.push(self.function(&mut group, member.span, member.forms, None)?);
+            prototypes.push(self.function(
+                &mut group,
+                member.span,
+                member.forms,
+                None,
+                Parameters::Destructure,
+            )?);
         }
         Ok(GroupPrototype(prototypes))
     }
@@ -112,6 +143,7 @@ impl<'a> Context<'a, '_, '_, '_> {
         span: Span,
         forms: &[Form],
         var: Option<&str>,
+        parameters: Parameters,
     ) -> Result<Prototype, RunError> {
         let (this, forms) = match forms {
             [name, remaining @ ..] if name.symbol().is_some() => {
@@ -144,7 +176,7 @@ impl<'a> Context<'a, '_, '_, '_> {
             captures: Vec::new(),
             recur_target: None,
         };
-        let first = compiler.method(first, head.span, this, std::iter::empty())?;
+        let first = compiler.method(first, head.span, this, std::iter::empty(), parameters)?;
         let mut methods = Vec::<Method>::new();
         for overload in overloads {
             let Kind::List(clause) = &overload.kind else {
@@ -153,7 +185,7 @@ impl<'a> Context<'a, '_, '_, '_> {
                     .error(overload.span, "fn requires an arity clause"));
             };
             let previous = std::iter::once(first).chain(methods.iter().copied());
-            methods.push(compiler.method(clause, overload.span, this, previous)?);
+            methods.push(compiler.method(clause, overload.span, this, previous, parameters)?);
         }
         Ok(Prototype {
             captures: compiler
@@ -240,6 +272,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         span: Span,
         this: Option<&str>,
         previous: impl Iterator<Item = Method>,
+        parameters: Parameters,
     ) -> Result<Method, RunError> {
         let eval = self.cx.eval;
         let Some((params, body)) = forms.split_first() else {
@@ -289,17 +322,32 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
 
         // Every clause has its own locals, but the closure shares captures across clauses.
         self.locals.clear();
-        self.local_count = 0;
+        self.local_count = arity.slots();
         if let Some(name) = this {
             self.locals.push((name.to_owned(), Slot::This));
         }
-        for param in required.iter().chain(rest) {
-            let name = binding_name(param).ok_or_else(|| {
-                eval.error(param.span, "Parenox requires simple symbol parameters")
-            })?;
-            self.bind(name);
+        let mut patterns = Vec::new();
+        for (index, param) in required.iter().chain(rest).enumerate() {
+            let slot = Slot::Local(index);
+            if let Some(name) = binding_name(param) {
+                self.locals.push((name.to_owned(), slot));
+            } else if parameters == Parameters::Destructure && matches!(param.kind, Kind::Vector(_))
+            {
+                let pattern = Pattern::parse(param, "fn parameter")
+                    .map_err(|(span, error)| eval.error(span, error))?;
+                patterns.push((slot, pattern, param.span));
+            } else {
+                return Err(eval.error(param.span, "Parenox requires simple symbol parameters"));
+            }
         }
+        // Raw arguments occupy the first slots on call and recur. Public fn
+        // introduces destructured bindings after all simple parameter names,
+        // just as its implicit let does on the JVM.
         let entry = self.code.len();
+        for (slot, pattern, span) in patterns {
+            self.emit(Op::Load(slot), span);
+            self.bind_pattern(pattern, span);
+        }
         self.recur_target = Some(RecurTarget {
             arity: arity.slots(),
             local_base: 0,
@@ -454,7 +502,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                 "do" => return self.body(args, tail, span),
                 "let*" => return self.bindings(args, span, tail, BindingForm::RawLet),
                 "loop*" => return self.bindings(args, span, tail, BindingForm::Loop),
-                "fn*" => return self.closure(args, head.span),
+                "fn*" => return self.closure(args, head.span, Parameters::Symbols),
                 "recur" => {
                     let target = self.recur_target.expect("compiled body has a recur target");
                     recur::check_arity(tail.then_some(target.arity), args.len())
@@ -489,7 +537,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     name = Some(symbol.as_str().into());
                 }
                 None => match eval.core_reference(symbol) {
-                    Some("fn") => return self.closure(args, head.span),
+                    Some("fn") => return self.closure(args, head.span, Parameters::Destructure),
                     Some(core @ ("->" | "->>")) => {
                         return self.expand(Rewrite::Thread(core == "->"), head.span, args, tail);
                     }
@@ -504,7 +552,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                     }
                     Some("lazy-seq") => {
                         self.emit(Op::Constant(Value::Builtin(Builtin::LazySeq)), head.span);
-                        self.closure(&deferred_body(args, span), span)?;
+                        self.closure(&deferred_body(args, span), span, Parameters::Symbols)?;
                         self.emit(
                             Op::Call {
                                 count: 1,
@@ -570,8 +618,13 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         self.expression(&form, tail)
     }
 
-    fn closure(&mut self, forms: &[Form], span: Span) -> Result<(), RunError> {
-        let prototype = self.cx.function(self, span, forms, None)?;
+    fn closure(
+        &mut self,
+        forms: &[Form],
+        span: Span,
+        parameters: Parameters,
+    ) -> Result<(), RunError> {
+        let prototype = self.cx.function(self, span, forms, None, parameters)?;
         self.emit(Op::Closure(prototype), span);
         Ok(())
     }

@@ -803,7 +803,7 @@ impl Evaluation<'_, '_, '_> {
             "loop*" => {
                 return self.binding_form(form.span, args, None, bindings::BindingForm::Loop);
             }
-            "fn*" => return vm::compile(self, head.span, args, None).map(Outcome::Value),
+            "fn*" => return vm::compile_raw(self, head.span, args, None).map(Outcome::Value),
             "recur" => {
                 recur::check_arity(recur_arity, args.len())
                     .map_err(|error| self.error(head.span, error))?;
@@ -1138,11 +1138,14 @@ impl Evaluation<'_, '_, '_> {
             .ok_or_else(|| self.error(name.span, "def requires a simple symbol"))?;
         let value = if let Kind::List(items) = &value.kind
             && let Some((head, args)) = items.split_first()
-            && head
-                .symbol()
-                .is_some_and(|symbol| symbol == "fn*" || self.core_name(symbol) == Some("fn"))
+            && let Some(symbol) = head.symbol()
+            && (symbol == "fn*" || self.core_name(symbol) == Some("fn"))
         {
-            vm::compile(self, head.span, args, Some(name))?
+            if symbol == "fn*" {
+                vm::compile_raw(self, head.span, args, Some(name))?
+            } else {
+                vm::compile(self, head.span, args, Some(name))?
+            }
         } else {
             self.form(value, false)?
         };

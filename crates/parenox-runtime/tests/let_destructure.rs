@@ -69,8 +69,8 @@ fn malformed_patterns_fail_before_any_initializer_effects() {
             "let vector binding requires simple symbol names",
         ),
         (
-            "(fn [] (let [[x :as xs] (do (prn :init) [1])] xs))",
-            "let vector binding requires simple symbol names",
+            "(fn [] (let [[x :as xs extra] (do (prn :init) [1])] xs))",
+            "let vector binding requires one final name after :as",
         ),
         (
             "(let [[x & tail extra] (do (prn :init) [1])] x)",

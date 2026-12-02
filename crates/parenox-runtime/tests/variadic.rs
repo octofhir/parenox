@@ -62,7 +62,7 @@ fn rejects_malformed_parameters_and_recur_at_compile_time() {
             "(fn [x & args more] args)",
             "exactly one rest parameter after &",
         ),
-        ("(fn [& [x]] x)", "requires simple symbol parameters"),
+        ("(fn* [& [x]] x)", "requires simple symbol parameters"),
         (
             "(fn [x & library/rest] x)",
             "requires simple symbol parameters",
