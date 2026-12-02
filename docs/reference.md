@@ -329,6 +329,25 @@ Both rules check the input, results and default of a recognized JVM
 `case`, not its literal dispatch labels. In a recognized JVM `when-let`,
 they check the test expression and body, not the binding pattern.
 
+To let those two rules check the body of a project macro, opt in with a
+data-only contract in the same lint file:
+
+```edn
+{:rules {:reduce-without-init :warning}
+ :macro-body-after {example.wrappers/with-logging 1}}
+```
+
+The key is the fully qualified macro symbol. The non-negative decimal count
+skips that many arguments. The rest are expressions in the caller's
+scope, with no names added by the macro. Use a contract only when that
+assumption holds. This does not enable rules by itself. The caller must
+use the full name or a static `:as` alias from an explicit `:require`
+of the target namespace in a plain `ns` without metadata or an attribute
+map. Bare names, `:refer`, `:as-alias`, and ambiguous or changed mappings
+are not modeled. Only the JVM dialect
+uses the contract. Built-in `clojure.core` and `clojure.test` forms are not
+configurable. Parenox does not load or expand the macro.
+
 By default (`--fail-level warning`), lint exits with 1 on a warning or an
 error. With `--fail-level error`, only errors make lint exit with 1.
 Warnings still appear in plain text, JSON and SARIF, for both files and

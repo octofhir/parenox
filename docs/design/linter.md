@@ -64,6 +64,17 @@ declaration shape also keeps the global levels. This is a conservative
 test for applying overrides, not a namespace validator. It does not
 report errors for those clauses or change how ordinary rules inspect them.
 
+`:macro-body-after` is an optional map from fully qualified symbols to
+non-negative decimal argument counts. It lets `single-key-in` and
+`reduce-without-init` visit a suffix of a JVM macro call already in a
+known expression position. It assumes that the suffix is evaluated in
+the caller's scope and declares no new bindings. The rule walk skips the
+prefix; it neither runs nor inspects the macro definition and does not
+turn on rules by itself. Only a full name or a static `:as` alias from
+an explicit `:require` in a plain `ns` can match the symbol. Namespace
+metadata and attribute maps can run code, so such headers do not enable
+models. This is not a clj-kondo configuration or a hook.
+
 `:cljc-branches` accepts `:clj` (the default), `:cljs`, or `:both`. It doesn't affect `.clj` or `.cljs` files. In `:both` mode, Parenox checks the two reader branches separately and reports findings in source order. Findings with the same code, level, span and message appear once. An error in one branch does not hide findings in the other. JVM-only rules still run only on the JVM branch. `unused-alias` checks both branches once regardless of this setting.
 
 `unused-binding` starts with JVM `let*`, a [compiler special form](https://github.com/clojure/clojure/blob/master/src/jvm/clojure/lang/Compiler.java), rather than `let`, a macro whose resolution can change. It tracks names in initializers and nested scopes in known expression positions, such as a `def` initializer, `do`, `if`, or a collection literal. It ignores names beginning with `_`. It leaves a binding group alone if any expression could hide a reference, for example an unknown call, a tagged literal, an auto-namespaced map, metadata, or a syntax quote. It does not check destructuring, function parameters, or ClojureScript. Enable it with `{:rules {:unused-binding :warning}}`.

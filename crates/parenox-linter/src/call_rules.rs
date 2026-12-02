@@ -1,5 +1,6 @@
 //! Built-in call rules in known JVM expression positions. No macro expansion.
 
+mod macro_imports;
 mod test_imports;
 
 use std::collections::BTreeSet;
@@ -8,12 +9,18 @@ use parenox_frontend::reader::{Form, Kind, Span};
 
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
-use crate::{Code, Finding, Level, case_expressions, function_bodies, strip_first};
+use crate::{Code, Config, Finding, Level, case_expressions, function_bodies, strip_first};
+use macro_imports::MacroImports;
 use test_imports::{TestForm, TestImports};
 
 const CORE: &str = "clojure.core/";
 
-pub(super) fn check(forms: &[Form], rules: RuleLevels<'_>, findings: &mut Vec<Finding>) {
+pub(super) fn check(
+    forms: &[Form],
+    rules: RuleLevels<'_>,
+    config: &Config,
+    findings: &mut Vec<Finding>,
+) {
     let single_key_in = rules.level(Code::SingleKeyIn);
     let reduce_without_init = rules.level(Code::ReduceWithoutInit);
     if single_key_in.is_none() && reduce_without_init.is_none() {
@@ -35,6 +42,12 @@ pub(super) fn check(forms: &[Form], rules: RuleLevels<'_>, findings: &mut Vec<Fi
     // Refers are written in the ns form, so only body bindings can shadow
     // an otherwise unambiguous test import here.
     let tests = TestImports::from_clauses(clauses, names.bare_is_visible, &names.possibly_bound);
+    let macros = if !config.macro_bodies.is_empty() && !names.mutates_namespaces {
+        MacroImports::from_clauses(&forms[0], clauses, &names.possibly_bound, config)
+            .unwrap_or_default()
+    } else {
+        MacroImports::default()
+    };
     if !names.collect(&forms[0]) {
         return;
     }
@@ -42,6 +55,8 @@ pub(super) fn check(forms: &[Form], rules: RuleLevels<'_>, findings: &mut Vec<Fi
     Walk {
         names,
         tests,
+        macros,
+        config,
         single_key_in,
         reduce_without_init,
         findings,
@@ -78,6 +93,7 @@ fn unknown_core_imports(clause: &Form) -> bool {
 #[derive(Default)]
 struct WrittenNames<'a> {
     bare_is_visible: bool,
+    mutates_namespaces: bool,
     possibly_bound: BTreeSet<&'a str>,
 }
 
@@ -134,20 +150,11 @@ impl<'a> WrittenNames<'a> {
             return true;
         };
         if let Some(head) = head.symbol() {
-            if matches!(
-                head.rsplit('/').next().unwrap_or(head),
-                "alias"
-                    | "require"
-                    | "use"
-                    | "refer"
-                    | "refer-clojure"
-                    | "ns-unmap"
-                    | "ns-unalias"
-                    | "intern"
-                    | "with-redefs-fn"
-                    | "alter-var-root"
-            ) {
-                return false;
+            match head.rsplit('/').next().unwrap_or(head) {
+                "alias" | "require" | "use" | "refer" | "refer-clojure" | "ns-unmap"
+                | "ns-unalias" | "intern" | "with-redefs-fn" | "alter-var-root" => return false,
+                "create-ns" | "remove-ns" => self.mutates_namespaces = true,
+                _ => {}
             }
         } else if !self.collect(head) {
             return false;
@@ -171,6 +178,8 @@ impl<'a> WrittenNames<'a> {
 struct Walk<'a, 'report> {
     names: WrittenNames<'a>,
     tests: TestImports<'a>,
+    macros: MacroImports<'a>,
+    config: &'report Config,
     single_key_in: Option<Level>,
     reduce_without_init: Option<Level>,
     findings: &'report mut Vec<Finding>,
@@ -268,7 +277,16 @@ impl Walk<'_, '_> {
             | (Some("when" | "when-not"), [_, ..])
             | (Some("if-not"), [_, _] | [_, _, _])
             | (Some("and" | "or"), _) => {}
-            _ => return,
+            _ => {
+                if let Some(body) = self
+                    .macros
+                    .body_after(spelling, self.config)
+                    .and_then(|offset| args.get(offset..))
+                {
+                    self.visit_all(body);
+                }
+                return;
+            }
         }
         self.visit_all(args);
     }

@@ -8,12 +8,11 @@ Both reported exactly two warnings with matching paths, rule IDs, levels
 and start/end positions. Run `just pilot-lint-smoke /path/to/clj-kondo`
 against the pinned checkout to reproduce the comparison of findings.
 
-The same smoke also compares the opt-in `reduce-without-init` rule
-separately. The four Parenox findings match clj-kondo exactly, including
-`config.clj:153:9–57` in a standard JVM `when-let`. The fifth clj-kondo
-finding is inside the project's `shared/logging-task` macro, which
-Parenox leaves opaque. The timings below still cover only the two rules
-above.
+The same smoke compares the opt-in `reduce-without-init` rule separately.
+Parenox matches four findings without a macro model and all five with
+`:macro-body-after {clojure-lsp.shared/logging-task 1}`. The fifth match
+is `classpath.clj:52:10–22`. The linter does not execute the pilot or
+load the macro. The timings below still cover only the two rules above.
 
 On macOS arm64, native release Parenox `2f44f04` took 40.32 ms p50 and
 42.71 ms p95; native clj-kondo `2026.10.26` took 939.74 and 978.06 ms.

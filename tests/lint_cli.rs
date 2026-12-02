@@ -282,12 +282,61 @@ fn portable_lint_shows_configured_findings_from_both_platforms() {
 }
 
 #[test]
+fn only_lints_configured_macro_suffixes_when_the_model_is_explicit() {
+    let project = TestDir::new("macro lint model");
+    let source = "(ns sample (:require [example.wrapper :as w]))\n\
+                  (w/run (reduce prefix xs) (reduce suffix xs))\n";
+    fs::write(project.0.join("sample.clj"), source).unwrap();
+    fs::write(
+        project.0.join("control.edn"),
+        "{:rules {:reduce-without-init :warning}}",
+    )
+    .unwrap();
+    fs::write(
+        project.0.join("model.edn"),
+        "{:rules {:reduce-without-init :warning}
+          :macro-body-after {example.wrapper/run 1}}",
+    )
+    .unwrap();
+
+    for (config, expected) in [
+        ("control.edn", &[][..]),
+        ("model.edn", &["(reduce suffix xs)"][..]),
+    ] {
+        let output = project.lint(&[
+            "sample.clj",
+            "--config",
+            config,
+            "--format",
+            "json",
+            "--fail-level",
+            "error",
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let matches: Vec<_> = json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding["code"], "reduce-without-init");
+                assert_eq!(finding["level"], "warning");
+                let start = finding["span"]["start"]["offset"].as_u64().unwrap() as usize;
+                let end = finding["span"]["end"]["offset"].as_u64().unwrap() as usize;
+                &source[start..end]
+            })
+            .collect();
+        assert_eq!(matches, expected, "{config}");
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
 fn clj_kondo_pilot_shared_lint_rules_match() {
-    let (ours, theirs) = pilot_lint_reports(
+    let ([ours], theirs) = pilot_lint_reports(
         "shared lint pilot",
-        "{:rules {:empty-do :off :identical-if-literals :off
-                  :unused-alias :warning :docstring-leading-trailing-whitespace :warning}}",
+        ["{:rules {:empty-do :off :identical-if-literals :off
+                   :unused-alias :warning :docstring-leading-trailing-whitespace :warning}}"],
         "{:output {:format :json}
           :linters ^:replace {:unused-alias {:level :warning}
                               :docstring-leading-trailing-whitespace {:level :warning}}}",
@@ -322,9 +371,13 @@ fn clj_kondo_pilot_shared_lint_rules_match() {
 #[test]
 #[ignore = "requires the pinned Clojure LSP checkout and an external clj-kondo executable"]
 fn clj_kondo_pilot_reduce_without_init_matches_known_expression_positions() {
-    let (ours, theirs) = pilot_lint_reports(
+    let ([unmodeled, modeled], theirs) = pilot_lint_reports(
         "reduce lint pilot",
-        "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}}",
+        [
+            "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}}",
+            "{:rules {:empty-do :off :identical-if-literals :off :reduce-without-init :warning}
+              :macro-body-after {clojure-lsp.shared/logging-task 1}}",
+        ],
         "{:output {:format :json}
           :linters ^:replace {:reduce-without-init {:level :warning}}}",
     );
@@ -345,16 +398,20 @@ fn clj_kondo_pilot_reduce_without_init_matches_known_expression_positions() {
         finding("lib/src/clojure_lsp/feature/completion_lib.clj", 153, 8, 22),
         finding("lib/src/clojure_lsp/kondo.clj", 580, 12, 40),
     ];
-    assert_eq!(parenox_pilot_findings(&ours), matching);
+    assert_eq!(parenox_pilot_findings(&unmodeled), matching);
     let mut reference = matching.to_vec();
-    // This call is inside the project's logging-task macro. Do not assume
-    // that an external macro evaluates its arguments.
+    // This call is inside logging-task. Only the explicit model opens its body.
     reference.push(finding("lib/src/clojure_lsp/classpath.clj", 52, 10, 22));
     reference.sort_unstable();
+    assert_eq!(parenox_pilot_findings(&modeled), reference);
     assert_eq!(kondo_pilot_findings(&theirs), reference);
 }
 
-fn pilot_lint_reports(name: &str, parenox_config: &str, kondo_rules: &str) -> (Value, Value) {
+fn pilot_lint_reports<const N: usize>(
+    name: &str,
+    configs: [&str; N],
+    kondo_rules: &str,
+) -> ([Value; N], Value) {
     let project = TestDir::new(name);
     let pilot = PathBuf::from(std::env::var_os("PARENOX_LINT_PILOT").expect("PARENOX_LINT_PILOT"));
     let kondo = PathBuf::from(std::env::var_os("PARENOX_CLJ_KONDO").expect("PARENOX_CLJ_KONDO"))
@@ -363,7 +420,6 @@ fn pilot_lint_reports(name: &str, parenox_config: &str, kondo_rules: &str) -> (V
     let config = project.0.join("lint.edn");
     let kondo_config = project.0.join("kondo");
     fs::create_dir(&kondo_config).unwrap();
-    fs::write(&config, parenox_config).unwrap();
 
     let revision = Command::new("git")
         .current_dir(&pilot)
@@ -390,21 +446,25 @@ fn pilot_lint_reports(name: &str, parenox_config: &str, kondo_rules: &str) -> (V
         .collect::<Vec<_>>();
     assert_eq!(files.len(), 127);
 
-    let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
-        .current_dir(&pilot)
-        .args([
-            "lint",
-            "--format",
-            "json",
-            "--fail-level",
-            "error",
-            "--config",
-        ])
-        .arg(&config)
-        .args(&files)
-        .output()
-        .unwrap();
-    assert_eq!(ours.status.code(), Some(0), "{ours:?}");
+    let ours = configs.map(|parenox_config| {
+        fs::write(&config, parenox_config).unwrap();
+        let ours = Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(&pilot)
+            .args([
+                "lint",
+                "--format",
+                "json",
+                "--fail-level",
+                "error",
+                "--config",
+            ])
+            .arg(&config)
+            .args(&files)
+            .output()
+            .unwrap();
+        assert_eq!(ours.status.code(), Some(0), "{ours:?}");
+        serde_json::from_slice(&ours.stdout).unwrap()
+    });
     let theirs = Command::new(kondo)
         .current_dir(&pilot)
         .args(["--repro", "--config-dir"])
@@ -414,7 +474,6 @@ fn pilot_lint_reports(name: &str, parenox_config: &str, kondo_rules: &str) -> (V
         .output()
         .unwrap();
     assert_eq!(theirs.status.code(), Some(2), "{theirs:?}");
-    let ours: Value = serde_json::from_slice(&ours.stdout).unwrap();
     let theirs: Value = serde_json::from_slice(&theirs.stdout).unwrap();
     assert_eq!(theirs["summary"]["files"], files.len());
     (ours, theirs)

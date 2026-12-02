@@ -776,7 +776,8 @@ fn method_result_type(class: &str, method: &JavaMember, result: &str, exact_stat
                 "java.util.regex.Matcher",
                 "quoteReplacement",
                 "(Ljava/lang/String;)Ljava/lang/String;",
-            ) => return Type::String,
+            )
+            | ("java.lang.System", "lineSeparator", "()Ljava/lang/String;") => return Type::String,
             _ => {}
         }
     }

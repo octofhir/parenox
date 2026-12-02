@@ -50,13 +50,14 @@ pilot-contract-smoke coercer:
 pilot-format-smoke project="playground/clojure-lsp":
     PARENOX_FORMAT_PILOT={{quote(project)}} cargo test --locked --release --test formatter pilot_formatting_is_lossless_and_idempotent -- --ignored --nocapture
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp range_formatting_aligns_an_unquoted_call_in_the_clojure_lsp_pilot -- --ignored
+    PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot -- --ignored
 
 # Verify project search and references on the local pilot, including unopened source and test files.
 pilot-navigation-smoke project="playground/clojure-lsp":
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp clojure_lsp_pilot_navigation -- --ignored --nocapture
     PARENOX_LSP_PILOT={{quote(project)}} cargo test --locked --release --test lsp expanding_selection_at_an_atom_end_in_the_clojure_lsp_pilot -- --ignored
 
-# Compare exact shared warnings and the known reduce coverage gap with clj-kondo.
+# Compare exact shared warnings and reduce with and without a macro model.
 pilot-lint-smoke kondo project="playground/clojure-lsp":
     PARENOX_CLJ_KONDO={{quote(kondo)}} PARENOX_LINT_PILOT={{quote(project)}} cargo test --locked --test lint_cli clj_kondo_pilot_ -- --ignored
 

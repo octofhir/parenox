@@ -37,3 +37,26 @@ fn enter_indents_an_intact_form_but_not_one_touched_by_a_reader_error() {
         );
     }
 }
+
+#[test]
+fn enter_recovers_missing_delimiters_inside_quotes_but_not_missing_operands() {
+    let options = FormatOptions::default();
+    for (buffer, expected) in [
+        ("(list '(when 1\r\n\t|", Some(8)),
+        ("`(do\r\n\t|", Some(2)),
+        ("`(do ~(map inc\r\n\t|", Some(11)),
+        ("`(do ~@(map inc\r\n\t|", Some(12)),
+        ("'\r\n\t|", None),
+        ("`(do ~\r\n\t|", None),
+        ("`(do ]\r\n\t|", None),
+        ("`(do {:odd}\r\n\t|", None),
+    ] {
+        let cursor = buffer.find('|').unwrap();
+        let source = buffer.replacen('|', "", 1);
+        assert_eq!(
+            indent_after_enter(&source, Language::Clojure, &options, cursor),
+            expected.map(|spaces| (cursor - 1..cursor, " ".repeat(spaces))),
+            "{buffer:?}"
+        );
+    }
+}

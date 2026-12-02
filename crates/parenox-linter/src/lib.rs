@@ -151,7 +151,7 @@ pub fn lint_with_config(source: &str, language: Language, config: &Config) -> Ve
     if let Some((forms, _)) = &clj {
         lint.visit_all(forms);
         jvm_forms::check(forms, rules, &mut lint.findings);
-        call_rules::check(forms, rules, &mut lint.findings);
+        call_rules::check(forms, rules, config, &mut lint.findings);
     }
     if let Some((forms, _)) = &cljs {
         lint.visit_all(forms);

@@ -59,6 +59,55 @@ fn rejects_unsupported_values_and_ambiguous_configs() {
             "Expected a rule level",
         ),
         ("{:rules {:empty-do :off :empty-do :error}}", "Duplicate"),
+        (
+            "{:macro-body-after []}",
+            "Expected a map of macro body offsets",
+        ),
+        (
+            "{:macro-body-after {logger 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {:fixture/logger 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {\"fixture/logger\" 1}}",
+            "Expected a qualified macro symbol",
+        ),
+        (
+            "{:macro-body-after {fixture/logger -1}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 010}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1.0}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1/2}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger \"1\"}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 18446744073709551616N}}",
+            "Expected a nonnegative decimal macro body offset",
+        ),
+        (
+            "{:macro-body-after {fixture/logger 1 fixture/logger 2}}",
+            "Duplicate",
+        ),
+        ("{:macro-body-after {} :macro-body-after {}}", "Duplicate"),
+        (
+            "{:macro-body-after {clojure.core/quote 0}}",
+            "Cannot configure a built-in macro namespace",
+        ),
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");

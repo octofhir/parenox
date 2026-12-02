@@ -99,6 +99,9 @@ fn only_missing_closers(syntax: &SyntaxNode, errors: &[reader::ReadError], eof: 
                 let Some(node) = element.as_node() else {
                     return false;
                 };
+                if unclosed_quote(node, eof).is_some() {
+                    continue;
+                }
                 let Some(expected) = node
                     .first_child_or_token()
                     .and_then(|e| matching_close(e.kind()))
@@ -118,6 +121,27 @@ fn only_missing_closers(syntax: &SyntaxNode, errors: &[reader::ReadError], eof: 
         }
     }
     origin
+}
+
+// An unfinished quote is captured as Error, but the prefix token still
+// identifies its layout context. Accept only quotes with an operand whose
+// recovery also reaches EOF; only_missing_closers checks that operand.
+fn unclosed_quote(node: &SyntaxNode, eof: usize) -> Option<(SyntaxKind, SyntaxNode)> {
+    use SyntaxKind::*;
+
+    if node.kind() != Error || usize::from(node.text_range().end()) != eof {
+        return None;
+    }
+    let kind = match node.first_child_or_token()?.kind() {
+        QuoteMark => Quote,
+        SyntaxQuoteMark => SyntaxQuote,
+        UnquoteMark => Unquote,
+        UnquoteSplicingMark => UnquoteSplicing,
+        _ => return None,
+    };
+    let operand = node.last_child_or_token()?.into_node()?;
+    (operand.kind() == Error && usize::from(operand.text_range().end()) == eof)
+        .then_some((kind, operand))
 }
 
 struct Location<'a> {
@@ -142,6 +166,11 @@ impl Location<'_> {
         let context = context.in_prefix(node.kind());
         let opener = node.first_child_or_token().map(|e| e.kind());
         if node.kind() != Root && opener.and_then(matching_close).is_none() {
+            if let Some((kind, operand)) = unclosed_quote(node, self.source.len())
+                && usize::from(operand.text_range().start()) < self.start
+            {
+                return self.inside(&operand, context.in_prefix(kind));
+            }
             // Whitespace that belongs to a reader prefix is not a gap between
             // collection forms. Only visit a nested form already in progress.
             let child = node.children().find(|child| {

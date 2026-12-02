@@ -641,6 +641,60 @@ fn enter_indents_an_unclosed_form_in_the_clojure_lsp_pilot() {
 
 #[test]
 #[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
+fn enter_indents_an_unclosed_syntax_quote_in_the_clojure_lsp_pilot() {
+    let project = std::env::var_os("PARENOX_LSP_PILOT")
+        .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);
+    let path = project.join("lib/src/clojure_lsp/parser.clj");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixture = Fixture::new("Enter inside an unfinished macro template");
+    let buffer = fixture.0.join("src/parser.clj");
+    fs::write(&buffer, &original).unwrap();
+    let file = uri(&buffer);
+
+    // Simulate typing zspy up to the start of its syntax quote. The comment
+    // puts a supplementary character immediately before the Enter position.
+    let start = original.find("  `(do\n").unwrap();
+    let prefix = format!("{}  `(do ; 🧪", original[..start].replace('\n', "\r\n"));
+    let before = format!("{prefix}\t");
+    let line = before.lines().count() - 1;
+    let messages = transcript(&[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":file,"version":1,"languageId":"clojure","text":before}
+        }}),
+        on_type(2, &file, line, 10, "\n"), // Between the emoji's UTF-16 surrogates.
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":file,"version":2},
+            "contentChanges":[{"range":{
+                "start":{"line":line,"character":11},"end":{"line":line,"character":11}
+            },"text":"\r\n"}]
+        }}),
+        on_type(3, &file, line + 1, 1, "\n"),
+        json!({"jsonrpc":"2.0","id":4,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ]);
+
+    assert_eq!(response(&messages, 2), &json!([]));
+    let edits = response(&messages, 3);
+    assert_eq!(
+        edits,
+        &json!([{"range":{
+        "start":{"line":line + 1,"character":0},"end":{"line":line + 1,"character":1}
+    },"newText":"    "}])
+    );
+    let mut after = format!("{prefix}\r\n\t");
+    let range = serde_json::from_value(edits[0]["range"].clone()).unwrap();
+    after.replace_range(
+        Lines::new(&after).byte_range(range).unwrap(),
+        edits[0]["newText"].as_str().unwrap(),
+    );
+    assert_eq!(after, format!("{prefix}\r\n    "));
+    assert_eq!(fs::read_to_string(&buffer).unwrap(), original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires the pinned Clojure LSP checkout from just pilot-fetch"]
 fn enter_indents_past_an_isolated_reader_error_in_the_clojure_lsp_pilot() {
     let project = std::env::var_os("PARENOX_LSP_PILOT")
         .map_or_else(|| PathBuf::from("playground/clojure-lsp"), PathBuf::from);

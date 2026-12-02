@@ -1378,6 +1378,63 @@ fn charset_name_is_non_nil_but_display_name_and_receivers_can_be_nil() {
 }
 
 #[test]
+fn system_line_separator_is_a_non_nil_string_without_folding_host_data() {
+    let classes = Classpath::new("jvm-system-line-separator");
+    classes.write(
+        "java/lang/System",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0009, "lineSeparator", "()Ljava/lang/String;"),
+            (
+                0x0009,
+                "getProperty",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+            ),
+        ],
+    );
+    classes.write(
+        "fixtures/System",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "lineSeparator", "()Ljava/lang/String;")],
+    );
+    let source = r#"(ns separator)
+(set! *warn-on-reflection* true)
+(def line-separator "The system's line separator." (System/lineSeparator))
+(defn from-root [] (subs line-separator 0))
+(defn from-call [] (subs (java.lang.System/lineSeparator) 0))
+(defn nullable-property [] (subs (System/getProperty "missing") 0))
+(defn reject-text-as-number [] (+ 1 line-separator))"#;
+    let report = classes.session().check("separator.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        [r#"(System/getProperty "missing")"#, "line-separator"],
+        "{report:#?}"
+    );
+    assert!(
+        findings(source, &report, "PNX9001").is_empty(),
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.checked_functions, 4);
+
+    let other = r#"(ns other)
+(def separator (fixtures.System/lineSeparator))
+(defn nullable [] (subs (fixtures.System/lineSeparator) 0))"#;
+    let report = classes.session().check("other.clj", other);
+    assert_eq!(
+        findings(other, &report, "PNX9001"),
+        ["(fixtures.System/lineSeparator)"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(other, &report, "PNX2322"),
+        ["(fixtures.System/lineSeparator)"],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn regexes_accept_jdk_text_buffers_without_treating_nil_or_numbers_as_text() {
     let classes = Classpath::new("jvm-regex-text");
     for class in ["java/lang/StringBuilder", "java/lang/StringBuffer"] {

@@ -281,7 +281,7 @@ pub(crate) struct LspOptions {
     /// Publish built-in lint findings for open Clojure buffers.
     #[arg(long)]
     pub(crate) lint: bool,
-    /// Enable lint diagnostics with rule levels from this explicit EDN file.
+    /// Enable lint diagnostics with settings from this explicit EDN file.
     #[arg(long, value_name = "FILE")]
     pub(crate) lint_config: Option<PathBuf>,
 }
@@ -323,7 +323,7 @@ pub(crate) struct LintOptions {
     /// Use this filename for stdin diagnostics and dialect selection; do not open it.
     #[arg(long, value_name = "FILE")]
     pub(crate) stdin_filename: Option<PathBuf>,
-    /// Read rule levels from an explicit EDN file. Rule config is never auto-loaded.
+    /// Read lint settings from an explicit EDN file. Lint config is never auto-loaded.
     #[arg(long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
     /// Finding output format.

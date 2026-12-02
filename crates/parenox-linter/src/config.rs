@@ -18,6 +18,7 @@ pub(super) enum CljcBranches {
 pub struct Config {
     levels: Vec<RuleLevel>,
     namespace_levels: BTreeMap<String, Vec<RuleLevel>>,
+    pub(super) macro_bodies: BTreeMap<String, BTreeMap<String, usize>>,
     pub(super) cljc_branches: CljcBranches,
 }
 
@@ -30,7 +31,7 @@ pub(super) struct RuleLevels<'a> {
 }
 
 impl Config {
-    /// Read one EDN map of built-in rule overrides. No code or tag handlers run.
+    /// Read one EDN map of lint settings. No code or tag handlers run.
     pub fn from_edn(source: &str) -> Result<Self, ReadError> {
         let forms = read_edn(source)?;
         let [root] = forms.as_slice() else {
@@ -60,6 +61,9 @@ impl Config {
                 Kind::Keyword(name) if name == ":namespace-rules" => {
                     config.read_namespace_rules(value)?;
                 }
+                Kind::Keyword(name) if name == ":macro-body-after" => {
+                    config.read_macro_bodies(source, value)?;
+                }
                 Kind::Keyword(name) if name == ":cljc-branches" => {
                     config.cljc_branches = match &value.kind {
                         Kind::Keyword(name) if name == ":clj" => CljcBranches::Clj,
@@ -76,12 +80,61 @@ impl Config {
                 _ => {
                     return Err(ReadError::invalid(
                         key.span,
-                        "Unknown lint configuration key; expected :rules, :namespace-rules or :cljc-branches",
+                        "Unknown lint configuration key; expected :rules, :namespace-rules, :macro-body-after or :cljc-branches",
                     ));
                 }
             }
         }
         Ok(config)
+    }
+
+    fn read_macro_bodies(&mut self, source: &str, macros: &Form) -> Result<(), ReadError> {
+        let Kind::Map(entries) = &macros.kind else {
+            return Err(ReadError::invalid(
+                macros.span,
+                "Expected a map of macro body offsets",
+            ));
+        };
+        for [key, value] in entries.as_chunks::<2>().0 {
+            let qualified = if let Kind::Symbol(symbol) = &key.kind {
+                symbol.split_once('/').filter(|(namespace, name)| {
+                    !namespace.is_empty()
+                        && !name.is_empty()
+                        && (*name == "/" || !name.contains('/'))
+                })
+            } else {
+                None
+            };
+            let Some((namespace, name)) = qualified else {
+                return Err(ReadError::invalid(
+                    key.span,
+                    "Expected a qualified macro symbol",
+                ));
+            };
+            if matches!(namespace, "clojure.core" | "clojure.test") {
+                return Err(ReadError::invalid(
+                    key.span,
+                    "Cannot configure a built-in macro namespace",
+                ));
+            }
+            let text = &source[value.span.start.offset..value.span.end.offset];
+            let offset = (matches!(&value.kind, Kind::Number)
+                && (text == "0" || !text.starts_with('0'))
+                && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse().ok())
+            .flatten()
+            .ok_or_else(|| {
+                ReadError::invalid(
+                    value.span,
+                    "Expected a nonnegative decimal macro body offset",
+                )
+            })?;
+            self.macro_bodies
+                .entry(namespace.into())
+                .or_default()
+                .insert(name.into(), offset);
+        }
+        Ok(())
     }
 
     fn read_namespace_rules(&mut self, namespaces: &Form) -> Result<(), ReadError> {

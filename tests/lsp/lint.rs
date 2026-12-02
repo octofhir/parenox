@@ -144,6 +144,53 @@ fn uses_explicit_rule_levels_for_cljs_without_a_type_session() {
 }
 
 #[test]
+fn lint_models_apply_to_unsaved_buffers_only_with_an_explicit_contract() {
+    let fixture = Fixture::new("lint macro bodies");
+    let path = fixture.0.join("src/lint_demo.clj");
+    let file = uri(&path);
+    let original = "(ns lint-demo)\r\n";
+    fs::write(&path, original).unwrap();
+    let row = "(w/run \"🦊\" (reduce + xs))";
+    let source = format!("(ns lint-demo (:require [example.wrapper :as w]))\r\n{row}\r\n");
+    let start = row[..row.find("(reduce").unwrap()].encode_utf16().count();
+    let end = start + "(reduce + xs)".len();
+    let config = fixture.0.join("rules.edn");
+    for (model, expected) in [
+        ("", json!([])),
+        (
+            ":macro-body-after {example.wrapper/run 1}",
+            json!([{
+                "source":"parenox-lint",
+                "code":"reduce-without-init",
+                "severity":2,
+                "range":{"start":{"line":1,"character":start},"end":{"line":1,"character":end}},
+                "message":"Reduce called without an explicit initial value",
+            }]),
+        ),
+    ] {
+        fs::write(
+            &config,
+            format!("{{:rules {{:reduce-without-init :warning}} {model}}}"),
+        )
+        .unwrap();
+        let messages = messages(
+            &fixture,
+            &["--lint-config", config.to_str().unwrap()],
+            vec![open(&file, 1, &source)],
+        );
+        let published = notifications(&messages, &file);
+        let lint: Vec<_> = published.last().unwrap()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|finding| finding["source"] == "parenox-lint")
+            .collect();
+        assert_eq!(json!(lint), expected, "{model}");
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}
+
+#[test]
 fn reader_findings_are_not_duplicated_when_the_checker_publishes_them() {
     let fixture = Fixture::new("lint reader");
     let invalid = uri(&fixture.0.join("src/invalid.cljc"));
