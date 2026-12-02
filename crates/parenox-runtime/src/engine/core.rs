@@ -11,6 +11,7 @@ pub(super) enum Builtin {
     Equal,
     NotEqual,
     Not,
+    Identity,
     Complement,
     IsNil,
     IsInstance,
@@ -76,6 +77,7 @@ impl Builtin {
             "=" => Self::Equal,
             "not=" => Self::NotEqual,
             "not" => Self::Not,
+            "identity" => Self::Identity,
             "complement" => Self::Complement,
             "nil?" => Self::IsNil,
             "instance?" => Self::IsInstance,
@@ -262,6 +264,10 @@ impl Builtin {
             Self::Not => match args {
                 [value] => Ok(Value::Bool(!value.truthy())),
                 _ => Err(arity("not", args.len())),
+            },
+            Self::Identity => match args {
+                [value] => Ok(value.clone()),
+                _ => Err(arity("identity", args.len())),
             },
             Self::IsNil => match args {
                 [value] => Ok(Value::Bool(matches!(value, Value::Nil))),

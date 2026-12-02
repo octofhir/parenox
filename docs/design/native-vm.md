@@ -249,6 +249,10 @@ calls the predicate left to right and stops at the first false or
 `nil` result. An empty input returns true without calling the predicate.
 A map passes actual entries, not vectors, to the predicate.
 
+`identity` is a first-class function of one argument. It returns
+that value unchanged, including an unforced lazy sequence.
+Arguments are evaluated before arity is checked.
+
 `complement` captures the predicate value. The returned function calls
 it with the original arguments, then negates its Clojure truthiness.
 Wrapping does not call the predicate. It must be a supported callable

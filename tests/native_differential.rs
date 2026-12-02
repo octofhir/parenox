@@ -1631,3 +1631,74 @@ fn last_and_butlast_report_errors_after_argument_effects() {
         assert!(own_stderr.contains(native_error), "{form}: {own_stderr}");
     }
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn identity_preserves_values_and_lazy_demand_on_pinned_jvm() {
+    let project = Project::pinned("identity");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-identity.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":one-argument\n[:plain nil false 0]\n",
+            "[:values true {:source :original} :k nil true]\n",
+            "[:functions true true 41 42]\n",
+            ":map-created\n[:mapped nil]\n[:map-first nil nil nil]\n",
+            "[:mapped :value]\n[:map-last :value :value]\n",
+            ":lazy-created\n:thunk\n[:lazy-first :head :head]\n",
+            "[:lazy-last :tail :tail]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn identity_wrong_arities_follow_argument_effects_on_pinned_jvm() {
+    let project = Project::pinned("identity-errors");
+    for (form, arity, effects) in [
+        ("(identity)", 0, ":before\n"),
+        (
+            "(identity (do (prn :left) nil) (do (prn :right) false))",
+            2,
+            ":before\n:left\n:right\n",
+        ),
+        (
+            "((fn [] (clojure.core/identity (prn :left) (prn :right))))",
+            2,
+            ":before\n:left\n:right\n",
+        ),
+        (
+            "((fn [op] (op (prn :left) (prn :right))) identity)",
+            2,
+            ":before\n:left\n:right\n",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), format!("(prn :before)\n{form}\n")).unwrap();
+        let jvm = project.run("jvm", &[]);
+        let own = project.run("parenox", &[]);
+        assert_eq!(jvm.status.code(), Some(1), "{form}: {jvm:?}");
+        assert_eq!(own.status, jvm.status, "{form}: {own:?}");
+        assert_eq!(jvm.stdout, effects.as_bytes(), "{form}: {jvm:?}");
+        assert_eq!(own.stdout, jvm.stdout, "{form}: {own:?}");
+        for stderr in [&jvm.stderr, &own.stderr] {
+            let error = String::from_utf8_lossy(stderr);
+            assert!(
+                error.contains(&format!("Wrong number of args ({arity})"))
+                    && error.contains("identity"),
+                "{form}: {error}"
+            );
+        }
+    }
+}
