@@ -1,0 +1,147 @@
+//! Binding forms shared by the script evaluator and the VM.
+use parenox_frontend::reader::{Form, Kind, Span};
+
+use super::{Value, binding_name};
+
+type SyntaxError = (Span, String);
+
+pub(super) struct IfLet<'a> {
+    pub(super) init: &'a Form,
+    pub(super) then: &'a Form,
+    pub(super) otherwise: Option<&'a Form>,
+    pub(super) pattern_span: Span,
+    pub(super) pattern: Pattern<'a>,
+}
+
+impl<'a> IfLet<'a> {
+    pub(super) fn parse(args: &'a [Form], span: Span) -> Result<Self, SyntaxError> {
+        let [binding, then, otherwise @ ..] = args else {
+            return Err((
+                span,
+                "if-let requires a binding vector and then branch".into(),
+            ));
+        };
+        if otherwise.len() > 1 {
+            return Err((
+                otherwise[1].span,
+                "if-let allows only one else branch".into(),
+            ));
+        }
+        let Some([pattern, init]) = binding.vector() else {
+            return Err((binding.span, "if-let requires [binding initializer]".into()));
+        };
+        Ok(Self {
+            init,
+            then,
+            otherwise: otherwise.first(),
+            pattern_span: pattern.span,
+            pattern: Pattern::parse(pattern)?,
+        })
+    }
+}
+
+pub(super) enum Pattern<'a> {
+    Symbol(&'a str),
+    Vector {
+        fixed: &'a [Form],
+        rest: Option<&'a str>,
+    },
+}
+
+impl<'a> Pattern<'a> {
+    fn parse(pattern: &'a Form) -> Result<Self, SyntaxError> {
+        if let Some(name) = binding_name(pattern) {
+            return Ok(Self::Symbol(name));
+        }
+        let Kind::Vector(items) = &pattern.kind else {
+            return Err((
+                pattern.span,
+                "Parenox if-let requires a simple symbol or flat vector binding".into(),
+            ));
+        };
+        let invalid = |form: &Form| {
+            (
+                form.span,
+                "Parenox if-let vector binding requires simple symbol names".into(),
+            )
+        };
+        let rest_marker = items.iter().position(|form| form.symbol() == Some("&"));
+        let (fixed, rest) = if let Some(index) = rest_marker {
+            let [rest] = &items[index + 1..] else {
+                return Err((
+                    items[index].span,
+                    "Parenox if-let vector binding requires one final name after &".into(),
+                ));
+            };
+            let name = binding_name(rest).ok_or_else(|| invalid(rest))?;
+            (&items[..index], Some(name))
+        } else {
+            (items.as_slice(), None)
+        };
+        if let Some(form) = fixed.iter().find(|form| binding_name(form).is_none()) {
+            return Err(invalid(form));
+        }
+        Ok(Self::Vector { fixed, rest })
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &'a str> {
+        let (name, fixed, rest) = match *self {
+            Self::Symbol(name) => (Some(name), &[][..], None),
+            Self::Vector { fixed, rest } => (None, fixed, rest),
+        };
+        name.into_iter()
+            .chain(
+                fixed
+                    .iter()
+                    .map(|form| binding_name(form).expect("validated binding name")),
+            )
+            .chain(rest)
+    }
+
+    pub(super) fn shape(&self) -> Shape {
+        match self {
+            Self::Symbol(_) => Shape::Symbol,
+            Self::Vector { fixed, rest } => Shape::Vector {
+                fixed: fixed.len(),
+                rest: rest.is_some(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Shape {
+    Symbol,
+    Vector { fixed: usize, rest: bool },
+}
+
+impl Shape {
+    pub(super) fn unpack(self, value: Value, mut bind: impl FnMut(Value)) -> Result<(), String> {
+        let Self::Vector { fixed, rest } = self else {
+            bind(value);
+            return Ok(());
+        };
+        if fixed == 0 && !rest {
+            // An empty pattern does not access the initializer at all.
+            return Ok(());
+        }
+        let items = match &value {
+            Value::Nil => &[],
+            Value::List(items) | Value::Vector(items) => items.items(),
+            _ => return Err("Parenox vector binding supports nil, lists and vectors".into()),
+        };
+        for index in 0..fixed {
+            bind(items.get(index).cloned().unwrap_or(Value::Nil));
+        }
+        if rest {
+            let value = match items.get(fixed..) {
+                None | Some([]) => Value::Nil,
+                Some(tail) => {
+                    Value::list(tail.to_vec()).expect("subsequence fits the value depth limit")
+                }
+            };
+            bind(value);
+        }
+        Ok(())
+    }
+}

@@ -6,7 +6,12 @@ use parenox_frontend::reader::{Form, Kind, Span};
 use super::{
     Arity, Builtin, Evaluation, Function, Instruction, Method, Op, Prototype, RunError, Slot, Value,
 };
-use crate::engine::{binding_name, macros::Rewrite, map_pairs, recur, symbol_location};
+use crate::engine::{
+    binding_name,
+    bindings::{IfLet, Shape},
+    macros::Rewrite,
+    map_pairs, recur, symbol_location,
+};
 
 const MAX_ARITY: usize = 20;
 
@@ -418,6 +423,7 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
                         return self.expand(Rewrite::Thread(core == "->"), head.span, args, tail);
                     }
                     Some("let") => return self.bindings(args, span, tail),
+                    Some("if-let") => return self.if_let(args, span, tail),
                     Some(core @ ("and" | "or")) => {
                         return self.short_circuit(args, core == "and", span, tail);
                     }
@@ -508,6 +514,55 @@ impl<'a> Compiler<'a, '_, '_, '_, '_> {
         if !pairs.is_empty() {
             self.emit(Op::Leave(pairs.len()), span);
         }
+        Ok(())
+    }
+
+    fn if_let(&mut self, args: &[Form], span: Span, tail: bool) -> Result<(), RunError> {
+        let IfLet {
+            init,
+            then,
+            otherwise,
+            pattern_span,
+            pattern,
+        } = IfLet::parse(args, span)
+            .map_err(|(span, message)| self.cx.eval.error(span, message))?;
+
+        self.expression(init, false)?;
+        self.emit(Op::Dup, init.span);
+        let skip = self.emit(
+            Op::JumpIf {
+                test: false,
+                target: 0,
+            },
+            init.span,
+        );
+        let scope = self.locals.len();
+        let local_count = self.local_count;
+        for name in pattern.names() {
+            self.bind(name);
+        }
+        let count = self.local_count - local_count;
+        let bind = match pattern.shape() {
+            Shape::Symbol => Op::Bind,
+            shape @ Shape::Vector { .. } => Op::Unpack(shape),
+        };
+        self.emit(bind, pattern_span);
+        self.expression(then, tail)?;
+        self.locals.truncate(scope);
+        self.local_count = local_count;
+        if count != 0 {
+            self.emit(Op::Leave(count), pattern_span);
+        }
+
+        let done = self.emit(Op::Jump(0), span);
+        self.patch_jump(skip);
+        self.emit(Op::Pop, init.span);
+        if let Some(otherwise) = otherwise {
+            self.expression(otherwise, tail)?;
+        } else {
+            self.emit(Op::Constant(Value::Nil), span);
+        }
+        self.patch_jump(done);
         Ok(())
     }
 

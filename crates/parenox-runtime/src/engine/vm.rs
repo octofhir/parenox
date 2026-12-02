@@ -9,8 +9,8 @@ use std::sync::Arc;
 use parenox_frontend::reader::{MAX_NESTING_DEPTH, Span};
 
 use super::{
-    Builtin, Deadline, Engine, Evaluation, Phase, RunError, ScriptBindings, Value, check_map_key,
-    finish_map,
+    Builtin, Deadline, Engine, Evaluation, Phase, RunError, ScriptBindings, Value, bindings::Shape,
+    check_map_key, finish_map,
 };
 
 pub(super) use compiler::compile;
@@ -123,6 +123,7 @@ enum Op {
     Load(Slot),
     Global(Arc<str>, Arc<str>),
     Bind,
+    Unpack(Shape),
     Leave(usize),
     Pop,
     Dup,
@@ -385,6 +386,9 @@ fn run_instructions<const TIMED: bool>(
                 stack.push(value.clone());
             }
             Op::Bind => frame.locals.push(pop(&mut stack)),
+            Op::Unpack(shape) => shape
+                .unpack(pop(&mut stack), |value| frame.locals.push(value))
+                .map_err(error)?,
             Op::Leave(count) => frame.locals.truncate(frame.locals.len() - count),
             Op::Pop => {
                 pop(&mut stack);

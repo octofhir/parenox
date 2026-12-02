@@ -1,4 +1,5 @@
 //! The Parenox evaluator for the portable Clojure forms it implements.
+mod bindings;
 mod core;
 mod equality;
 mod loader;
@@ -732,6 +733,7 @@ impl Evaluation<'_, '_, '_> {
         match core {
             "let" => self.binding_form(form.span, args, recur_arity, false),
             "loop" => self.binding_form(form.span, args, None, true),
+            "if-let" => self.if_let(form.span, args, recur_arity),
             "fn" => vm::compile(self, head.span, args, None).map(Outcome::Value),
             "defn" if top_level => self.define_function(head.span, args).map(Outcome::Value),
             "defmacro" if top_level => self.define_macro(head.span, args).map(Outcome::Value),
@@ -869,6 +871,38 @@ impl Evaluation<'_, '_, '_> {
         self.evaluate(last, top_level, recur_arity)
     }
 
+    fn if_let(
+        &mut self,
+        span: Span,
+        args: &[Form],
+        recur_arity: Option<usize>,
+    ) -> Result<Outcome, RunError> {
+        let branch =
+            bindings::IfLet::parse(args, span).map_err(|(span, error)| self.error(span, error))?;
+        let value = self.form(branch.init, false)?;
+        if !value.truthy() {
+            return branch
+                .otherwise
+                .map_or(Ok(Outcome::Value(Value::Nil)), |otherwise| {
+                    self.evaluate(otherwise, false, recur_arity)
+                });
+        }
+
+        let scope = self.locals.len();
+        let mut names = branch.pattern.names();
+        let result = branch
+            .pattern
+            .shape()
+            .unpack(value, |value| {
+                let name = names.next().expect("one name per bound value");
+                self.locals.push((name.to_owned(), value));
+            })
+            .map_err(|error| self.error(branch.pattern_span, error))
+            .and_then(|()| self.evaluate(branch.then, false, recur_arity));
+        self.locals.truncate(scope);
+        result
+    }
+
     fn binding_form(
         &mut self,
         span: Span,
@@ -896,7 +930,7 @@ impl Evaluation<'_, '_, '_> {
                 pairs,
                 body,
                 |name| self.resolve(name).is_some(),
-                |name| self.core_excluded(name),
+                |name| self.core_excluded(name) || self.find_macro(name).is_some(),
             )
             .map_err(|(span, error)| self.error(span, error))?;
         }

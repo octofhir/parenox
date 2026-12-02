@@ -150,6 +150,7 @@ fn main() -> Result<()> {
     let loop_total = i64::try_from(total)?;
     let closure_total = i64::try_from(total + 3 * loop_iterations)?;
     let multi_arity_total = i64::try_from(3 * total + 14 * loop_iterations)?;
+    let if_let_total = i64::try_from(total + 2 * loop_iterations)?;
     let parenox = options.binary.canonicalize()?;
     let babashka = options.babashka.canonicalize()?;
     let version = Command::new(&babashka).arg("--version").output()?;
@@ -205,6 +206,18 @@ fn main() -> Result<()> {
 "#
         ),
     )?;
+    fs::write(
+        root.join("if-let.clj"),
+        format!(
+            r#"(let [sum (fn [n total]
+            (if-let [[value & tail] (if (< 0 n) [n :item] nil)]
+              (recur (- value 1) (+ total value (count tail)))
+              total))]
+  (prn :ready)
+  (prn (sum {loop_iterations} 0)))
+"#
+        ),
+    )?;
     let reduce_items = options.loop_iterations.min(MAX_REDUCE_ITEMS);
     let mut reduce = String::from("(let [inputs [");
     for i in 0..reduce_items {
@@ -219,6 +232,7 @@ fn main() -> Result<()> {
     let loop_checksum = format!("{loop_total}\n");
     let closure_checksum = format!("{closure_total}\n");
     let multi_arity_checksum = format!("{multi_arity_total}\n");
+    let if_let_checksum = format!("{if_let_total}\n");
     let mut results = Vec::new();
     for (script, expected) in [
         ("hello.clj", b"[42 \"two words\" 2]\n".as_slice()),
@@ -227,6 +241,7 @@ fn main() -> Result<()> {
         ("closures.clj", closure_checksum.as_bytes()),
         ("multi-arity.clj", multi_arity_checksum.as_bytes()),
         ("reduce.clj", reduce_checksum.as_bytes()),
+        ("if-let.clj", if_let_checksum.as_bytes()),
     ] {
         launch(
             &parenox,

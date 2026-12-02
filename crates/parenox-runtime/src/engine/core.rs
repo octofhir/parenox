@@ -15,6 +15,8 @@ pub(super) enum Builtin {
     Keyword,
     Count,
     First,
+    Seq,
+    IsEmpty,
     Get,
     GetIn,
     Contains,
@@ -41,6 +43,8 @@ impl Builtin {
             "keyword" => Self::Keyword,
             "count" => Self::Count,
             "first" => Self::First,
+            "seq" => Self::Seq,
+            "empty?" => Self::IsEmpty,
             "get" => Self::Get,
             "get-in" => Self::GetIn,
             "contains?" => Self::Contains,
@@ -144,6 +148,30 @@ impl Builtin {
                 [_] => Err("Parenox first supports nil, vectors and lists".into()),
                 _ => Err(arity("first", args.len())),
             },
+            Self::Seq => match args {
+                [Value::Nil] => Ok(Value::Nil),
+                [Value::List(items) | Value::Vector(items)] => {
+                    if items.items().is_empty() {
+                        Ok(Value::Nil)
+                    } else {
+                        Ok(Value::List(items.clone()))
+                    }
+                }
+                [_] => Err("Parenox seq supports nil, lists and vectors".into()),
+                _ => Err(arity("seq", args.len())),
+            },
+            Self::IsEmpty => {
+                let empty = match args {
+                    [Value::Nil] => true,
+                    [Value::List(items) | Value::Vector(items)] => items.items().is_empty(),
+                    [Value::Map(items)] => items.items().is_empty(),
+                    [_] => {
+                        return Err("Parenox empty? supports nil, lists, vectors and maps".into());
+                    }
+                    _ => return Err(arity("empty?", args.len())),
+                };
+                Ok(Value::Bool(empty))
+            }
             Self::Get => match args {
                 [collection, key, fallback @ ..] if fallback.len() <= 1 => {
                     Ok(lookup::get(collection, key)?

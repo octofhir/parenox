@@ -1,7 +1,7 @@
 //! Lexical tail-position checks for loops in the built-in evaluator.
 use parenox_frontend::reader::{Form, Kind, Span};
 
-use super::{binding_name, core::Builtin, symbol_location};
+use super::{binding_name, bindings::IfLet, core::Builtin, symbol_location};
 
 type Checked = Result<(), (Span, String)>;
 
@@ -125,6 +125,25 @@ fn form(expr: &Form, tail: Option<usize>, scope: Scope<'_>) -> Checked {
             match core {
                 Some("fn") => return Ok(()),
                 Some("and" | "or") => return body(args, tail, scope),
+                Some("if-let") => {
+                    let branch = IfLet::parse(args, expr.span)?;
+                    form(branch.init, None, scope)?;
+                    form(
+                        branch.then,
+                        tail,
+                        Scope {
+                            is_bound: &|name| {
+                                branch.pattern.names().any(|local| local == name)
+                                    || (scope.is_bound)(name)
+                            },
+                            ..scope
+                        },
+                    )?;
+                    if let Some(otherwise) = branch.otherwise {
+                        form(otherwise, tail, scope)?;
+                    }
+                    return Ok(());
+                }
                 Some("when" | "when-not") => {
                     if let Some((test, forms)) = args.split_first() {
                         form(test, None, scope)?;

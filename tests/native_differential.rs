@@ -418,3 +418,79 @@ fn reduce_rejects_unsupported_collection_without_calling_the_reducer() {
         "{stderr}"
     );
 }
+
+#[test]
+#[ignore = "requires Clojure CLI and cached Clojure 1.13.0-alpha11 (optional PARENOX_DIFFERENTIAL_MAVEN_CACHE)"]
+fn if_let_patterns_and_sequence_predicates_match_pinned_jvm() {
+    let project = Project::pinned("if-let");
+    fs::write(
+        project.0.join(SCRIPT),
+        include_str!("fixtures/native-if-let.clj"),
+    )
+    .unwrap();
+    let jvm = project.run("jvm", &[]);
+    assert_eq!(jvm.status.code(), Some(0), "{jvm:?}");
+    assert!(jvm.stderr.is_empty(), "{jvm:?}");
+    assert_eq!(
+        jvm.stdout,
+        concat!(
+            ":init\n[:then nil]\n[:then nil]\n",
+            "[:else :outer]\n[:else :outer]\n[:else :outer]\nnil\n",
+            "[:unpack [1 2 (3 4)] [1 nil nil] [nil nil nil] [1 2 nil] [1 2]]\n",
+            "[:seq nil nil nil (nil) (1 2) (false)]\n",
+            "[:empty true true true true false false]\n",
+            ":compiled-init\n:compiled-init\n[:captures [1 nil (3 4)] :outside]\n",
+            "[:tail 16 4501510]\n[[:shadow :local] [:shadow :local] (1)]\n",
+        )
+        .as_bytes()
+    );
+    let own = project.run("parenox", &[]);
+    assert_eq!(own.status, jvm.status, "{own:?}");
+    assert_eq!(own.stdout, jvm.stdout, "{own:?}");
+    assert_eq!(own.stderr, jvm.stderr, "{own:?}");
+}
+
+#[test]
+fn rejects_sequence_and_binding_shapes_outside_the_native_subset() {
+    let project = Project::new("unsupported-if-let");
+    for (fixture, stdout, diagnostic) in [
+        (
+            "(if-let [[[x]] (do (prn :init) [[1]])] x :none)",
+            "",
+            "Parenox if-let vector binding requires simple symbol names",
+        ),
+        (
+            "(fn [xs] (if-let [[[x]] xs] x :none))",
+            "",
+            "Parenox if-let vector binding requires simple symbol names",
+        ),
+        (
+            "(if-let [[x] (do (prn :init) \"ab\")] (prn :then x) (prn :else))",
+            ":init\n",
+            "Parenox vector binding supports nil, lists and vectors",
+        ),
+        (
+            "((fn [xs] (if-let [[x] xs] (prn :then x) (prn :else))) true)",
+            "",
+            "Parenox vector binding supports nil, lists and vectors",
+        ),
+        (
+            "(prn (seq {:a 1}))",
+            "",
+            "Parenox seq supports nil, lists and vectors",
+        ),
+        (
+            "(prn (empty? \"\"))",
+            "",
+            "Parenox empty? supports nil, lists, vectors and maps",
+        ),
+    ] {
+        fs::write(project.0.join(SCRIPT), fixture).unwrap();
+        let own = project.run("parenox", &[]);
+        assert_eq!(own.status.code(), Some(1), "{fixture}: {own:?}");
+        assert_eq!(own.stdout, stdout.as_bytes(), "{fixture}: {own:?}");
+        let stderr = String::from_utf8_lossy(&own.stderr);
+        assert!(stderr.contains("generated.clj:"), "{fixture}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{fixture}: {stderr}");
+    }
+}

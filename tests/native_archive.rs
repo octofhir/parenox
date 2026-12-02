@@ -157,7 +157,7 @@ fn published_cached_medley_maven() {
     let error = String::from_utf8_lossy(&own.stderr);
     assert!(
         error.contains(
-            "medley-1.9.0.jar!/medley/core.cljc:27:5: Unsupported function or macro: if-let"
+            "medley-1.9.0.jar!/medley/core.cljc:40:2: Unsupported function or macro: defn-"
         ),
         "{error}"
     );

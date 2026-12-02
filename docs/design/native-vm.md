@@ -69,6 +69,21 @@ a call argument, then prove it is reclaimed after the last root is gone.
 Also test allocation while the caller has live locals, captured values
 and staged arguments. No such cycles exist in this slice.
 
+## Conditional bindings
+
+`if-let` evaluates its initializer once and tests its truthiness before
+binding anything. An empty vector is truthy, but `(seq [])` is `nil`.
+Bindings are visible only in the then branch. Both branches keep the
+surrounding tail position for `recur`.
+
+The binding may be a simple symbol or a flat vector such as `[head & tail]`.
+Unpacking accepts lists and vectors, fills missing positions with `nil`,
+and binds a nonempty rest as a list, or `nil` for no remaining items.
+Nested patterns, map patterns and `:as` remain unsupported.
+
+`seq` accepts lists, vectors and `nil`; it returns a nonempty list or
+`nil`. `empty?` accepts those inputs and maps.
+
 ## Reduction
 
 The native `reduce` accepts lists, vectors and `nil`. Without an initial
@@ -107,7 +122,8 @@ optional `& rest` parameter. A function can have at most one variadic
 clause. Fixed arities must be distinct and cannot exceed the number of
 required parameters in the variadic clause. A nonempty rest uses the
 native immutable sequence representation, not a JVM `ArraySeq`.
-Destructuring, pre/post conditions, `#()`, arbitrary macro evaluation
+Apart from flat vector bindings in `if-let`, destructuring remains
+unsupported. Pre/post conditions, `#()`, arbitrary macro evaluation
 and `loop` inside compiled bodies remain unsupported. Errors retain
 their source position. The script evaluator retains its separate
 `loop/recur` behavior.
@@ -193,9 +209,9 @@ position. Inside the namespace, `*file*` stays the resource name
 `namespace/file.clj`.
 
 With the unmodified [Medley 1.9.0 JAR](https://clojars.org/dev.weavejester/medley/versions/1.9.0),
-the native runner compiles `find-first`, including its reduction calls.
-It stops while compiling `dissoc-in` at
-`medley/core.cljc:27:5: Unsupported function or macro: if-let`.
+the native runner compiles `find-first` and `dissoc-in`, including the
+flat vector binding in `if-let`. It stops at the definition of `editable?`:
+`medley/core.cljc:40:2: Unsupported function or macro: defn-`.
 It exits 1 without printing anything. Clojure/JVM `1.13.0-alpha11`
 loads the same archive and prints `2` from
 `(prn (medley/find-first even? [1 2 3]))` with the `medley.core` alias.

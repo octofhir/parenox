@@ -494,7 +494,8 @@ two compiled accumulators: one calls a single-arity closure, the
 other calls fixed and variadic branches of a multi-arity closure. The
 `reduce` script sums the same integers as the loop up to 100,000 items
 using a fixed-arity callback. It builds its input vector before
-`:ready`; its startup includes that setup. Both
+`:ready`; its startup includes that setup. The `if-let` script checks a
+flat vector binding with rest on each tail-recursive call. Both
 runtimes receive the same arguments in a temporary project with no
 executables on `PATH`. Every timed launch must have identical stdout,
 empty stderr and exit 0. The order alternates; the filesystem cache is
