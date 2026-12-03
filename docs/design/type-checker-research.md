@@ -1348,6 +1348,12 @@ Both pinned projects retained the same findings and coverage. Over 40
 alternating release runs, median analyzer time moved from 153.47 to
 153.96 ms on Clojure LSP and from 64.16 to 63.86 ms on Malli.
 
+Recursively checking the source keeps the transducer's callback
+preparation and execution in separate stack frames. In an unoptimized
+x86-64 Linux build, the composition-specific frames held during source
+recursion shrank from 7,456 to 1,176 bytes per level. The 120-level
+regression test checks on a 2 MiB thread.
+
 ### Ordering bounded integers
 
 The four core ordering operators compare closed bounds when both operands

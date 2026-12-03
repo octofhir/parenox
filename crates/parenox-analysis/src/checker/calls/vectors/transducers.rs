@@ -63,20 +63,22 @@ impl<'model> Checker<'model> {
             })
             .collect::<Option<Vec<_>>>()?;
         let start = self.diagnostics.len();
-        let result = self.run_composed_transducers(&stages, map, source, span, env);
+        let (prepared, reachable) = self.prepare_composed_stages(&stages, env);
+        // A nested source can recurse through this path. Keep the stage
+        // evaluation temporaries out of its stack frames.
+        let input = self.infer_path(source, env, reachable, false);
+        let result = self.run_composed_transducers(prepared, map, source, input, span, env);
         self.explain_projected_arguments(start, std::slice::from_ref(source));
         self.dedup_diagnostics(start);
         Some(result)
     }
 
-    fn run_composed_transducers<'form>(
+    #[inline(never)]
+    fn prepare_composed_stages<'form>(
         &mut self,
         stages: &[(VectorOperation<'form>, &'form Form)],
-        map: bool,
-        source: &Form,
-        span: Span,
         env: &Env,
-    ) -> Value {
+    ) -> (Vec<Stage<'form, 'model>>, bool) {
         let mut reachable = self.path_reachable;
         let mut prepared = Vec::with_capacity(stages.len());
         for &(operation, callback) in stages {
@@ -91,7 +93,19 @@ impl<'model> Checker<'model> {
                 checked: false,
             });
         }
-        let input = self.infer_path(source, env, reachable, false);
+        (prepared, reachable)
+    }
+
+    #[inline(never)]
+    fn run_composed_transducers(
+        &mut self,
+        mut prepared: Vec<Stage<'_, 'model>>,
+        map: bool,
+        source: &Form,
+        input: Value,
+        span: Span,
+        env: &Env,
+    ) -> Value {
         if input.stops_evaluation() {
             self.compile_unvisited_stages(&prepared, span, env);
             return input;
