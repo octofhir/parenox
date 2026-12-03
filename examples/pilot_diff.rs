@@ -30,6 +30,9 @@ struct Options {
     /// Fresh processes to measure per build and project after one warm-up pair.
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     iterations: u32,
+    /// Check unannotated function bodies with both builds.
+    #[arg(long)]
+    check_unannotated: bool,
 }
 
 #[derive(Deserialize)]
@@ -241,21 +244,23 @@ impl Samples {
     }
 }
 
-fn run_check(binary: &Path, root: &Path) -> Result<(Snapshot, u128, u64)> {
+fn run_check(binary: &Path, root: &Path, check_unannotated: bool) -> Result<(Snapshot, u128, u64)> {
     let start = Instant::now();
-    let output = Command::new(binary)
-        .current_dir(root)
-        .args([
-            "check",
-            "--deps",
-            "deps.edn",
-            "--alias",
-            "test",
-            "--allow-incomplete",
-            "--format",
-            "json",
-        ])
-        .output()?;
+    let mut command = Command::new(binary);
+    command.current_dir(root).args([
+        "check",
+        "--deps",
+        "deps.edn",
+        "--alias",
+        "test",
+        "--allow-incomplete",
+        "--format",
+        "json",
+    ]);
+    if check_unannotated {
+        command.arg("--check-unannotated");
+    }
+    let output = command.output()?;
     let wall_us = start.elapsed().as_micros();
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(format!(
@@ -331,17 +336,18 @@ fn compare_project(
     root: &Path,
     revision: &str,
     binaries: [&Path; 2],
-    iterations: u32,
+    options: &Options,
 ) -> Result<Value> {
     let root = root.canonicalize()?;
     check_pinned(&root, revision)?;
-    let (before, _, _) = run_check(binaries[0], &root)?;
-    let (after, _, _) = run_check(binaries[1], &root)?;
+    let (before, _, _) = run_check(binaries[0], &root, options.check_unannotated)?;
+    let (after, _, _) = run_check(binaries[1], &root, options.check_unannotated)?;
     let mut samples = [Samples::default(), Samples::default()];
-    for iteration in 0..iterations {
+    for iteration in 0..options.iterations {
         let first = (iteration % 2) as usize;
         for index in [first, 1 - first] {
-            let (snapshot, wall_us, analysis_us) = run_check(binaries[index], &root)?;
+            let (snapshot, wall_us, analysis_us) =
+                run_check(binaries[index], &root, options.check_unannotated)?;
             if &snapshot != [&before, &after][index] {
                 return Err(format!(
                     "{} returned inconsistent results across runs in {}",
@@ -368,17 +374,13 @@ fn main() -> Result<()> {
     let before = options.before.canonicalize()?;
     let after = options.after.canonicalize()?;
     let binaries = [before.as_path(), after.as_path()];
-    let clojure_lsp = compare_project(
-        &options.clojure_lsp,
-        CLOJURE_LSP,
-        binaries,
-        options.iterations,
-    )?;
-    let malli = compare_project(&options.malli, MALLI, binaries, options.iterations)?;
+    let clojure_lsp = compare_project(&options.clojure_lsp, CLOJURE_LSP, binaries, &options)?;
+    let malli = compare_project(&options.malli, MALLI, binaries, &options)?;
     let result = json!({
         "before": before,
         "after": after,
         "iterations": options.iterations,
+        "check_unannotated": options.check_unannotated,
         "projects": {"clojure-lsp": clojure_lsp, "malli": malli},
     });
     println!("{}", serde_json::to_string_pretty(&result)?);

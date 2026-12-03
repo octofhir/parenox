@@ -46,6 +46,10 @@ pilot-check format="pretty": build
 pilot-diff before after malli iterations="10": pilot-fetch
     @cargo run --locked --release --example pilot_diff -- {{quote(before)}} {{quote(after)}} --malli {{quote(malli)}} --iterations {{quote(iterations)}}
 
+# Compare the same builds with unannotated function bodies checked.
+pilot-diff-full before after malli iterations="10": pilot-fetch
+    @cargo run --locked --release --example pilot_diff -- {{quote(before)}} {{quote(after)}} --malli {{quote(malli)}} --iterations {{quote(iterations)}} --check-unannotated
+
 # Check generated contracts from the pinned lsp4clj source in an isolated consumer.
 pilot-contract-smoke coercer:
     PARENOX_LSP4CLJ_COERCER={{quote(coercer)}} cargo test --locked --release --test spec_contract_proposals pinned_lsp4clj_proposals -- --ignored --nocapture

@@ -26,6 +26,11 @@ analyzer's `stats.elapsed_us`. Runs alternate which build goes first and
 discard an initial warm-up pair. Use the same machine and toolchain for both
 builds. The pilots exercise partial analysis of existing Clojure projects.
 
+Use `just pilot-diff-full` with the same arguments to pass
+`--check-unannotated` to both builds. The JSON field `check_unannotated`
+records the selected mode. Compare timings within one mode and check the
+function counts to confirm both runs exercised the intended bodies.
+
 ## Completion ranking
 
 `just completion-eval /path/to/malli` evaluates eight tasks from
