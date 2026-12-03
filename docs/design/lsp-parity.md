@@ -51,6 +51,19 @@ previous default, 0.69 ms on the current default and 1.02 ms with full
 body checks. The corresponding p95 values were 0.74, 0.73 and 1.08 ms.
 With full checks, each keyword edit reported the type mismatch.
 
+### Pull diagnostics
+
+Clients that advertise document diagnostics can request the latest
+findings for an open buffer with `textDocument/diagnostic`. A stable
+result ID gives them an unchanged response when the findings still
+match. An edit that changes another open buffer's diagnostics requests
+a refresh when the client supports it. Clients using push diagnostics
+receive `textDocument/publishDiagnostics` notifications.
+
+On a source buffer with 200 findings, five alternating pairs of 1,000
+stdio requests produced median responses of 37,683 bytes and 384 µs
+for full reports. Unchanged reports used 91 bytes and 8 µs.
+
 ## Completing an empty require
 
 Inside a top-level `ns`, completion can insert a project namespace

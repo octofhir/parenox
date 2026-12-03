@@ -1770,6 +1770,9 @@ project, a buffer has no project context.
   client supports related information. Source links follow unsaved edits.
   Extern links use the analysed EDN file on disk and are hidden while an open
   editor for that extern contains unsaved changes.
+- Clients that advertise document diagnostics can pull findings for open
+  buffers with `textDocument/diagnostic`. Passing a current result ID
+  returns an unchanged report. Push clients receive diagnostic notifications.
 - **Hover** shows the var's docstring and argument lists from project source
   or a local dependency JAR. For `defmulti`, a literal `fn` dispatcher
   supplies argument lists unless the author specifies `:arglists`. Checked

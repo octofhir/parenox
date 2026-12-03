@@ -74,6 +74,8 @@ mod namespace_definition;
 mod prefix_types;
 #[path = "lsp/protocol_implementations.rs"]
 mod protocol_implementations;
+#[path = "lsp/pull_diagnostics.rs"]
+mod pull_diagnostics;
 #[path = "lsp/require_completion.rs"]
 mod require_completion;
 #[path = "lsp/thread_first.rs"]

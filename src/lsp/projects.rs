@@ -36,6 +36,7 @@ pub(super) struct ClientFeatures {
     pub folding: FoldingOptions,
     pub test_tree: bool,
     pub related_information: bool,
+    pub pull_diagnostics: bool,
 }
 
 impl Projects {
@@ -105,6 +106,14 @@ impl Projects {
 
     pub fn initialized(&mut self, output: &mut impl Write) -> io::Result<()> {
         self.primary.initialized(output)
+    }
+
+    pub fn take_diagnostic_refresh(&mut self) -> bool {
+        let mut needed = self.primary.take_diagnostic_refresh();
+        for workspace in self.nested.values_mut() {
+            needed |= workspace.take_diagnostic_refresh();
+        }
+        needed
     }
 
     pub fn project_tree(

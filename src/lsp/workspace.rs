@@ -22,7 +22,7 @@ use parenox::{
     syntax::SyntaxNode,
 };
 use parenox_linter::{Config as LintConfig, Finding};
-use parenox_lsp::diagnostics::{self, RelatedInformation};
+use parenox_lsp::diagnostics::{self, DiagnosticSnapshot, RelatedInformation};
 use parenox_lsp::structural::{self, FoldingOptions};
 use parenox_lsp::{
     document_links, hover, inlay_hints, lenses, project_tree, refactor, rename, semantic,
@@ -61,6 +61,8 @@ pub(super) struct Workspace {
     extern_buffers: Option<ExternBuffers>,
     lint: Option<Rc<LintConfig>>,
     check_unannotated: bool,
+    pull_diagnostics: bool,
+    diagnostic_refresh: bool,
     session: Session,
     session_ready: bool,
     load_issue: Option<ProjectLoadIssue>,
@@ -81,7 +83,7 @@ struct Document {
 struct Editor {
     uri: String,
     version: i64,
-    published: Option<Vec<Value>>,
+    diagnostics: Option<DiagnosticSnapshot>,
     lint_findings: OnceCell<Vec<Finding>>,
     test_tree: Option<Value>,
 }
@@ -127,6 +129,13 @@ struct DocumentUri {
 #[serde(rename_all = "camelCase")]
 pub(super) struct DocumentParams {
     text_document: DocumentUri,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DiagnosticParams {
+    text_document: DocumentUri,
+    previous_result_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +242,8 @@ impl Workspace {
             extern_buffers,
             lint,
             check_unannotated,
+            pull_diagnostics: client.pull_diagnostics,
+            diagnostic_refresh: false,
             session: Session::default().with_unannotated_bodies(check_unannotated),
             session_ready: false,
             load_issue: None,
@@ -416,7 +427,7 @@ impl Workspace {
                 editor: Some(Editor {
                     uri,
                     version,
-                    published: None,
+                    diagnostics: None,
                     lint_findings: OnceCell::new(),
                     test_tree: None,
                 }),
@@ -465,7 +476,9 @@ impl Workspace {
             editor.lint_findings.take();
         }
         editor.version = version;
-        editor.published = None;
+        if !self.pull_diagnostics {
+            editor.diagnostics = None;
+        }
         self.check_document(&path, track_contract_changes, output)
     }
 
@@ -613,6 +626,7 @@ impl Workspace {
                         path,
                         self.extern_buffers.as_ref(),
                         self.lint.as_deref(),
+                        self.pull_diagnostics,
                         output,
                     )?;
                 }
@@ -662,12 +676,33 @@ impl Workspace {
             self.documents.remove(&path);
             self.session.forget_file(&path);
         }
-        publish(output, json!({"uri":editor.uri, "diagnostics":[]}))?;
+        if !self.pull_diagnostics {
+            publish(output, json!({"uri":editor.uri, "diagnostics":[]}))?;
+        }
         if standalone || !is_clojure_source(Path::new(&path)) {
             Ok(false)
         } else {
             self.check_with_contract_changes(track_contract_changes, Some(&path), output)
         }
+    }
+
+    pub fn diagnostic_report(&self, params: DiagnosticParams) -> Option<Value> {
+        if !self.pull_diagnostics {
+            return None;
+        }
+        let snapshot = self
+            .document_key(&params.text_document.uri)
+            .and_then(|path| self.documents.get(&path))
+            .and_then(|document| document.editor.as_ref())
+            .and_then(|editor| editor.diagnostics.as_ref());
+        Some(match snapshot {
+            Some(snapshot) => snapshot.report(params.previous_result_id.as_deref()),
+            None => json!({"kind":"full","items":[]}),
+        })
+    }
+
+    pub fn take_diagnostic_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.diagnostic_refresh)
     }
 
     pub fn definition(&self, params: TextQuery) -> Option<Value> {
@@ -1132,17 +1167,17 @@ impl Workspace {
             && let Some(session) = self.session_for(&path)
         {
             if quick_fix
-                && let Some(published) = document
+                && let Some(snapshot) = document
                     .editor
                     .as_ref()
-                    .and_then(|editor| editor.published.as_deref())
+                    .and_then(|editor| editor.diagnostics.as_ref())
             {
                 actions.extend(diagnostics::quick_fix_actions(
                     session,
                     &path,
                     &editable,
                     selection,
-                    published,
+                    &snapshot.items,
                     &params.context.diagnostics,
                     self.versioned_edits,
                 ));
@@ -1252,15 +1287,27 @@ impl Workspace {
         let mut contracts_changed = false;
         if is_edn(Path::new(path)) {
             let diagnostic = validate_edn(&document.source).err().map(Diagnostic::from);
-            document.publish(path, diagnostic.as_slice(), None, output)?;
+            document.publish(
+                path,
+                diagnostic.as_slice(),
+                None,
+                self.pull_diagnostics,
+                output,
+            )?;
             return Ok(false);
         } else if !is_clojure_source(Path::new(path)) {
             if lint.is_some() && lint_cli::language(Path::new(path)).is_some() {
-                document.publish(path, &[], lint, output)?;
+                document.publish(path, &[], lint, self.pull_diagnostics, output)?;
             }
             return Ok(false);
         } else if document.standalone.is_some() {
-            document.check_standalone(path, self.extern_buffers.as_ref(), lint, output)?;
+            document.check_standalone(
+                path,
+                self.extern_buffers.as_ref(),
+                lint,
+                self.pull_diagnostics,
+                output,
+            )?;
         } else {
             contracts_changed =
                 self.check_with_contract_changes(track_contract_changes, Some(path), output)?;
@@ -1354,10 +1401,14 @@ impl Workspace {
                         })
                     },
                 );
-                self.documents
+                let changed = self
+                    .documents
                     .get_mut(&file.path)
                     .unwrap()
-                    .publish_rendered(rendered, output)?;
+                    .update_rendered(rendered, self.pull_diagnostics, output)?;
+                if self.pull_diagnostics && changed && edited_path != Some(file.path.as_str()) {
+                    self.diagnostic_refresh = true;
+                }
             }
         }
         Ok(contracts_changed)
@@ -1446,6 +1497,7 @@ impl Document {
         path: &str,
         buffers: Option<&ExternBuffers>,
         lint: Option<&LintConfig>,
+        pull: bool,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let Some(session) = self.standalone.as_deref_mut() else {
@@ -1468,7 +1520,7 @@ impl Document {
         let rendered = self.render_diagnostics(path, &report.diagnostics, lint, |finding| {
             locations.related(finding, |path| self.uri(path))
         });
-        self.publish_rendered(rendered, output)
+        self.update_rendered(rendered, pull, output).map(|_| ())
     }
 
     fn publish(
@@ -1476,10 +1528,11 @@ impl Document {
         path: &str,
         diagnostics: &[Diagnostic],
         lint: Option<&LintConfig>,
+        pull: bool,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let rendered = self.render_diagnostics(path, diagnostics, lint, |_| Vec::new());
-        self.publish_rendered(rendered, output)
+        self.update_rendered(rendered, pull, output).map(|_| ())
     }
 
     fn render_diagnostics(
@@ -1524,22 +1577,28 @@ impl Document {
         rendered
     }
 
-    fn publish_rendered(
+    fn update_rendered(
         &mut self,
         rendered: Vec<Value>,
+        pull: bool,
         output: &mut impl Write,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let Some(editor) = &mut self.editor else {
-            return Ok(());
+            return Ok(false);
         };
-        if editor.published.as_ref() != Some(&rendered) {
+        let prior = editor.diagnostics.as_ref();
+        if prior.is_some_and(|snapshot| snapshot.items == rendered) {
+            return Ok(false);
+        }
+        let changed = prior.is_some();
+        if !pull {
             publish(
                 output,
                 json!({"uri":editor.uri,"version":editor.version,"diagnostics":rendered}),
             )?;
-            editor.published = Some(rendered);
         }
-        Ok(())
+        editor.diagnostics = Some(DiagnosticSnapshot::new(rendered, pull));
+        Ok(changed)
     }
 }
 

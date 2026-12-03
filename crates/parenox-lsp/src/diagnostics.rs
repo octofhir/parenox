@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range as ByteRange;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parenox_analysis::{Diagnostic, Session};
 use serde::Serialize;
@@ -11,6 +12,27 @@ use crate::rename::Document;
 use crate::text::{Lines, Range};
 
 pub const QUICK_FIX_KIND: &str = "quickfix";
+
+pub struct DiagnosticSnapshot {
+    pub items: Vec<Value>,
+    result_id: Option<String>,
+}
+
+impl DiagnosticSnapshot {
+    pub fn new(items: Vec<Value>, pull: bool) -> Self {
+        static NEXT_RESULT_ID: AtomicU64 = AtomicU64::new(1);
+        let result_id = pull.then(|| NEXT_RESULT_ID.fetch_add(1, Ordering::Relaxed).to_string());
+        Self { items, result_id }
+    }
+
+    pub fn report(&self, previous: Option<&str>) -> Value {
+        match self.result_id.as_deref() {
+            Some(id) if previous == Some(id) => json!({"kind":"unchanged","resultId":id}),
+            Some(id) => json!({"kind":"full","resultId":id,"items":self.items}),
+            None => json!({"kind":"full","items":self.items}),
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub struct RelatedInformation {

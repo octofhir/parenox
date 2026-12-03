@@ -40,7 +40,8 @@ struct ServerState {
     workspace: Option<Projects>,
     shutdown: bool,
     edits: ApplyEdits,
-    inlay_refresh: InlayRefresh,
+    inlay_refresh: ClientRefresh,
+    diagnostic_refresh: ClientRefresh,
 }
 
 #[derive(Default)]
@@ -50,7 +51,7 @@ struct ApplyEdits {
 }
 
 #[derive(Default)]
-struct InlayRefresh {
+struct ClientRefresh {
     enabled: bool,
     initialized: bool,
     pending: Option<String>,
@@ -58,12 +59,28 @@ struct InlayRefresh {
     next: u64,
 }
 
-impl InlayRefresh {
+#[derive(Clone, Copy)]
+struct RefreshRequest {
+    method: &'static str,
+    id_prefix: &'static str,
+}
+
+const INLAY_REFRESH: RefreshRequest = RefreshRequest {
+    method: "workspace/inlayHint/refresh",
+    id_prefix: "parenox/inlay-hint-refresh",
+};
+
+const DIAGNOSTIC_REFRESH: RefreshRequest = RefreshRequest {
+    method: "workspace/diagnostic/refresh",
+    id_prefix: "parenox/diagnostic-refresh",
+};
+
+impl ClientRefresh {
     fn active(&self) -> bool {
         self.enabled && self.initialized
     }
 
-    fn request(&mut self, output: &mut impl Write) -> io::Result<()> {
+    fn request(&mut self, request: RefreshRequest, output: &mut impl Write) -> io::Result<()> {
         if !self.active() {
             return Ok(());
         }
@@ -72,21 +89,26 @@ impl InlayRefresh {
             return Ok(());
         }
         self.next += 1;
-        let id = format!("parenox/inlay-hint-refresh/{}", self.next);
+        let id = format!("{}/{}", request.id_prefix, self.next);
         write_message(
             output,
             &json!({
-                "jsonrpc":"2.0", "id":id, "method":"workspace/inlayHint/refresh"
+                "jsonrpc":"2.0", "id":id, "method":request.method
             }),
         )?;
         self.pending = Some(id);
         Ok(())
     }
 
-    fn acknowledge(&mut self, shutdown: bool, output: &mut impl Write) -> io::Result<()> {
+    fn acknowledge(
+        &mut self,
+        request: RefreshRequest,
+        shutdown: bool,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         self.pending = None;
         if std::mem::take(&mut self.deferred) && !shutdown {
-            self.request(output)?;
+            self.request(request, output)?;
         }
         Ok(())
     }
@@ -184,11 +206,15 @@ pub(super) fn run(options: LspOptions) -> Result<u8, String> {
                     .map_err(|err| err.to_string())?;
                 }
             } else if let Some(id) = message.id.as_ref().and_then(Value::as_str)
-                && state.inlay_refresh.pending.as_deref() == Some(id)
+                && let Some((refresh, request)) = [
+                    (&mut state.inlay_refresh, INLAY_REFRESH),
+                    (&mut state.diagnostic_refresh, DIAGNOSTIC_REFRESH),
+                ]
+                .into_iter()
+                .find(|(refresh, _)| refresh.pending.as_deref() == Some(id))
             {
-                state
-                    .inlay_refresh
-                    .acknowledge(state.shutdown, &mut output)
+                refresh
+                    .acknowledge(request, state.shutdown, &mut output)
                     .map_err(|err| err.to_string())?;
             } else if let Some((request, edit)) = message
                 .id
@@ -238,6 +264,7 @@ pub(super) fn run(options: LspOptions) -> Result<u8, String> {
                 &mut output,
                 workspace,
                 &mut state.inlay_refresh,
+                &mut state.diagnostic_refresh,
                 &method,
                 message.params,
             )
@@ -245,6 +272,16 @@ pub(super) fn run(options: LspOptions) -> Result<u8, String> {
             Ok(())
         };
         response.map_err(|err| err.to_string())?;
+        if !state.shutdown
+            && state.diagnostic_refresh.active()
+            && let Some(projects) = state.workspace.as_mut()
+            && projects.take_diagnostic_refresh()
+        {
+            state
+                .diagnostic_refresh
+                .request(DIAGNOSTIC_REFRESH, &mut output)
+                .map_err(|err| err.to_string())?;
+        }
     }
     Ok(0)
 }
@@ -262,6 +299,7 @@ fn request(
         shutdown,
         edits,
         inlay_refresh,
+        diagnostic_refresh,
     } = state;
     if *shutdown {
         return send_error(output, id, -32600, "Server is shut down");
@@ -293,9 +331,24 @@ fn request(
             .pointer("/workspace/workspaceEdit/documentChanges")
             .and_then(Value::as_bool)
             == Some(true);
+        let pull_diagnostics = init
+            .capabilities
+            .pointer("/textDocument/diagnostic")
+            .is_some_and(Value::is_object);
+        diagnostic_refresh.enabled = pull_diagnostics
+            && init
+                .capabilities
+                .pointer("/workspace/diagnostics/refreshSupport")
+                .and_then(Value::as_bool)
+                == Some(true);
+        let related_information_key = if pull_diagnostics {
+            "/textDocument/diagnostic/relatedInformation"
+        } else {
+            "/textDocument/publishDiagnostics/relatedInformation"
+        };
         let related_information = init
             .capabilities
-            .pointer("/textDocument/publishDiagnostics/relatedInformation")
+            .pointer(related_information_key)
             .and_then(Value::as_bool)
             == Some(true);
         let apply_edit = init
@@ -349,6 +402,7 @@ fn request(
                 folding,
                 test_tree,
                 related_information,
+                pull_diagnostics,
             },
             options.lint.clone(),
         ));
@@ -359,10 +413,7 @@ fn request(
             .into_iter()
             .chain(refactor::Command::ALL.map(refactor::Command::name))
             .collect::<Vec<_>>();
-        return result(
-            output,
-            id,
-            json!({"capabilities": {
+        let mut initialized = json!({"capabilities": {
             "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},
             "definitionProvider":true, "declarationProvider":true, "implementationProvider":true,
             "hoverProvider":true, "inlayHintProvider":true, "documentFormattingProvider":true,
@@ -381,8 +432,14 @@ fn request(
             "executeCommandProvider":{"commands":commands},
             "workspace":{"fileOperations":{"willRename":rename_files,"didRename":rename_files}},
             "experimental":{"testTree":true,"projectTree":true,"serverInfo":true,"cursorInfo":true,"clojuredocs":true}
-        }, "serverInfo":{"name":"parenox", "version":env!("CARGO_PKG_VERSION")}}),
-        );
+        }, "serverInfo":{"name":"parenox", "version":env!("CARGO_PKG_VERSION")}});
+        if pull_diagnostics {
+            initialized["capabilities"]["diagnosticProvider"] = json!({
+                "interFileDependencies": true,
+                "workspaceDiagnostics": false
+            });
+        }
+        return result(output, id, initialized);
     }
     let Some(projects) = workspace else {
         return send_error(output, id, -32002, "Server not initialized");
@@ -535,6 +592,13 @@ fn request(
         },
         "textDocument/implementation" => match serde_json::from_value(params) {
             Ok(params) => json!(workspace.implementations(params).unwrap_or_default()),
+            Err(error) => return send_error(output, id, -32602, &error.to_string()),
+        },
+        "textDocument/diagnostic" => match serde_json::from_value(params) {
+            Ok(params) => match workspace.diagnostic_report(params) {
+                Some(report) => report,
+                None => return send_error(output, id, -32601, "Method not available"),
+            },
             Err(error) => return send_error(output, id, -32602, &error.to_string()),
         },
         "textDocument/references" => match serde_json::from_value(params) {
@@ -699,7 +763,8 @@ fn command_position(arguments: &[Value]) -> Option<(&str, text::Position)> {
 fn notification(
     output: &mut impl Write,
     projects: &mut Projects,
-    inlay_refresh: &mut InlayRefresh,
+    inlay_refresh: &mut ClientRefresh,
+    diagnostic_refresh: &mut ClientRefresh,
     method: &str,
     params: Value,
 ) -> io::Result<()> {
@@ -707,6 +772,7 @@ fn notification(
         "initialized" => {
             projects.initialized(output)?;
             inlay_refresh.initialized = true;
+            diagnostic_refresh.initialized = true;
         }
         "textDocument/didOpen" => {
             let uri = document_uri(&params).map(str::to_owned);
@@ -719,7 +785,7 @@ fn notification(
                 )?;
                 projects.update_extern_buffer(uri.as_deref(), output)?;
                 if changed {
-                    inlay_refresh.request(output)?;
+                    inlay_refresh.request(INLAY_REFRESH, output)?;
                 }
             }
         }
@@ -733,7 +799,7 @@ fn notification(
                 )?;
                 projects.update_extern_buffer(uri.as_deref(), output)?;
                 if changed {
-                    inlay_refresh.request(output)?;
+                    inlay_refresh.request(INLAY_REFRESH, output)?;
                 }
             }
         }
@@ -748,7 +814,7 @@ fn notification(
                 projects.update_extern_buffer(uri.as_deref(), output)?;
                 projects.track_close(uri.as_deref());
                 if changed {
-                    inlay_refresh.request(output)?;
+                    inlay_refresh.request(INLAY_REFRESH, output)?;
                 }
             }
         }
@@ -756,21 +822,21 @@ fn notification(
             if let Ok(params) = serde_json::from_value(params)
                 && projects.save(params, inlay_refresh.active(), output)?
             {
-                inlay_refresh.request(output)?;
+                inlay_refresh.request(INLAY_REFRESH, output)?;
             }
         }
         "workspace/didChangeWatchedFiles" => {
             if let Ok(params) = serde_json::from_value(params)
                 && projects.changed_files(params, inlay_refresh.active(), output)?
             {
-                inlay_refresh.request(output)?;
+                inlay_refresh.request(INLAY_REFRESH, output)?;
             }
         }
         "workspace/didRenameFiles" => {
             if let Ok(query) = serde_json::from_value::<RenameFiles>(params)
                 && projects.did_rename_files(&query.files, inlay_refresh.active(), output)?
             {
-                inlay_refresh.request(output)?;
+                inlay_refresh.request(INLAY_REFRESH, output)?;
             }
         }
         "clojure/serverInfo/log" => {

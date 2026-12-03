@@ -130,7 +130,9 @@ impl Workspace {
             let Some(editor) = &mut document.editor else {
                 continue;
             };
-            publish(output, json!({"uri":editor.uri,"diagnostics":[]}))?;
+            if !self.pull_diagnostics {
+                publish(output, json!({"uri":editor.uri,"diagnostics":[]}))?;
+            }
             let new = self.logical_source_path(&new);
             if new_is_indexed
                 && new.is_file()
@@ -141,7 +143,7 @@ impl Workspace {
                     .is_none_or(|new| new.editor.is_none())
             {
                 editor.uri.clone_from(&file.new_uri);
-                editor.published = None;
+                editor.diagnostics = None;
                 if Path::new(&old_key).extension() != new.extension() {
                     editor.lint_findings.take();
                 }
