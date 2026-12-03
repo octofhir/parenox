@@ -194,6 +194,11 @@ bench-export shape="shared" levels="15" iterations="10":
 test:
     cargo test --locked --workspace
 
+# Run Rust tests in parallel with Nextest, then run the doctests.
+test-parallel:
+    cargo nextest run --locked --workspace
+    cargo test --locked --workspace --doc
+
 # Check lints without warnings.
 lint:
     cargo clippy --locked --workspace --all-targets -- -D warnings

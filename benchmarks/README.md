@@ -1,5 +1,14 @@
 # Parenox benchmarks
 
+## Rust test runner
+
+`just test-parallel` runs the workspace tests with Cargo Nextest and runs
+Rust doctests with Cargo. On macOS arm64 with warm build artifacts, both
+`just test` and `just test-parallel` passed 2,358 tests and skipped 166.
+Across three alternating runs per command with Nextest 0.9.105, median wall
+time was 20.02 s and 15.79 s, respectively. Summed user and system CPU time
+rose from 19.41 s to 45.35 s.
+
 ## Checker comparison on real projects
 
 Build both Parenox revisions with `cargo build --locked --release --bin parenox`
