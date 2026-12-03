@@ -308,8 +308,14 @@ impl Checker<'_> {
                     .split_once(')')
                     .is_some_and(|(_, suffix)| suffix == result))
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
-            ..Value::new(if instance {
-                instance_result_type(class, method, result, site.compiler_class || exact_class)
+            ..Value::new(if let Some((receiver, _)) = receiver {
+                instance_result_type(
+                    class,
+                    method,
+                    result,
+                    site.compiler_class || exact_class,
+                    &receiver.known,
+                )
             } else {
                 method_result_type(static_class, method, result)
             })
@@ -667,7 +673,7 @@ impl Checker<'_> {
         !cannot_call
     }
 
-    fn java_reference_argument(&self, ty: &Type, descriptor: &str) -> Compatibility {
+    pub(super) fn java_reference_argument(&self, ty: &Type, descriptor: &str) -> Compatibility {
         let actual = match ty {
             Type::Nil => return Compatibility::Proven,
             Type::Union(parts) => {
@@ -794,6 +800,11 @@ fn method_result_type(static_class: Option<&str>, method: &JavaMember, result: &
                     exact: false,
                 };
             }
+            (
+                "java.util.Collections",
+                "enumeration",
+                "(Ljava/util/Collection;)Ljava/util/Enumeration;",
+            ) => return result_type(result).without_nil(),
             ("java.lang.System", "lineSeparator", "()Ljava/lang/String;") => return Type::String,
             _ => {}
         }
@@ -806,8 +817,8 @@ fn instance_result_type(
     method: &JavaMember,
     result: &str,
     direct_dispatch: bool,
+    receiver: &Type,
 ) -> Type {
-    // Exact signatures on final JDK receivers describe normal returns.
     match (class, method.name.as_str(), method.descriptor.as_ref()) {
         ("java.net.URI", "toString", "()Ljava/lang/String;") => Type::String,
         ("java.nio.charset.Charset", "name", "()Ljava/lang/String;") if direct_dispatch => {
@@ -824,6 +835,18 @@ fn instance_result_type(
             "toInstant",
             "()Ljava/time/Instant;",
         ) => constructed_type("java.time.Instant"),
+        // A type hint does not rule out an override of entries().
+        (
+            "java.util.jar.JarFile" | "java.util.zip.ZipFile",
+            "entries",
+            "()Ljava/util/Enumeration;",
+        ) if matches!(
+            super::single_nonnil(receiver),
+            Type::JvmObject { class: actual, exact: true } if actual.as_ref() == class
+        ) =>
+        {
+            result_type(result).without_nil()
+        }
         _ => result_type(result),
     }
 }

@@ -1228,3 +1228,27 @@ pinned Malli and Clojure LSP retained the same diagnostics and coverage.
 Across 20 alternating checks per build and project, median analyzer
 time moved from 152.96 to 153.51 ms on Clojure LSP and from 64.97 to
 65.68 ms on Malli.
+
+## Java cursor adapters
+
+`iterator-seq` and `enumeration-seq` check for a non-nil implementation
+of the corresponding Java interface. They return nil for an exhausted
+cursor and a lazy sequence with unknown element types otherwise. The
+first availability check runs immediately. Reading an element can run
+cursor code later and can return nil as an element.
+
+`Collections.enumeration` and `entries()` on an exact JDK `JarFile`
+or `ZipFile` return non-nil enumerations on normal completion.
+An overridable `entries()` can return nil. The
+[JVM fixture](../../tests/fixtures/jvm-sequence-adapters.clj) checks both
+calls and exercises delayed reads and a real override returning nil.
+
+On Clojure LSP `1e93ac5`, full body checks now report the nullable
+`entries()` result at one call site in `feature/java_interop.clj:39`
+across four checked paths. The 949 warnings and coverage of 1,486
+functions are unchanged. Malli `91d3c1b` keeps its diagnostics and
+coverage of 1,124 functions.
+
+Over 40 alternating release runs per build and project, median analyzer
+time moved from 154.15 to 154.04 ms on Clojure LSP and from 63.62 to
+63.50 ms on Malli.

@@ -60,7 +60,7 @@ use arrays::{array_constructor, primitive_array_setter};
 use combinators::CombinedCallable;
 use forms::CoreForm;
 use inline::{CallbackReturn, Fnil, InlineFunction, Partial, PreparedChoice};
-use interop::QualifiedJvmMember;
+use interop::{QualifiedJvmMember, SequenceAdapter};
 use parsing::Parser;
 use references::RESET_ATOM;
 
@@ -1597,7 +1597,8 @@ impl<'model> Checker<'model> {
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
-                && !is_string_parser(resolved))
+                && !is_string_parser(resolved)
+                && SequenceAdapter::for_name(resolved).is_none())
                 || self.model.can_use_standard_core(spelling, self.globals))
     }
 
@@ -1844,6 +1845,9 @@ impl<'model> Checker<'model> {
         }
         if let Some(parser) = Parser::for_name(name) {
             return self.parse_string(name, parser, &args[0]);
+        }
+        if let Some(adapter) = SequenceAdapter::for_name(name) {
+            return self.sequence_adapter(name, adapter, &args[0]);
         }
         if let Some(part) = IdentifierPart::for_name(name) {
             if self.globals.project_namespaces.contains("clojure.core") {
@@ -2593,7 +2597,8 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.string/replace"
             | "clojure.string/split"
             | "clojure.string/join"
-    ) || predicate_type(name).is_some()
+    ) || SequenceAdapter::for_name(name).is_some()
+        || predicate_type(name).is_some()
         || arithmetic::integer_comparison(name).is_some()
         || is_string_search(name)
         || is_string_parser(name)

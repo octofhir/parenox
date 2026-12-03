@@ -320,6 +320,8 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "print-dup"
                 | "ns-unmap"
                 | "into"
+                | "iterator-seq"
+                | "enumeration-seq"
                 | "keep"
                 | "reduce-kv"
                 | "conj"

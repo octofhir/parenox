@@ -452,6 +452,8 @@ fn retained_body_coverage(diagnostic: &Diagnostic) -> bool {
                             | "clojure.core/symbol"
                             | "clojure.core/key"
                             | "clojure.core/val"
+                            | "clojure.core/iterator-seq"
+                            | "clojure.core/enumeration-seq"
                             | "clojure.core/reduce-kv"
                             | "clojure.core/reset!"
                             | "clojure.core/conj"

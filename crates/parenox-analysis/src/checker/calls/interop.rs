@@ -2,8 +2,10 @@
 mod bytecode;
 mod compound;
 mod overload;
+mod sequence_adapters;
 
 pub(super) use bytecode::result_type as descriptor_runtime_type;
+pub(super) use sequence_adapters::SequenceAdapter;
 
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
