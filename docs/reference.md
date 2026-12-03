@@ -1753,6 +1753,10 @@ project, a buffer has no project context.
 - `.clj` and `.cljc`: diagnostics, completion, definition, hover, find usages,
   highlights, document outline, and workspace symbols. Closed files contribute
   declarations and usages. Opaque macro expansions are not indexed.
+- Start `parenox lsp --check-unannotated` to check recognized function and
+  method bodies without signatures in open buffers. Parameters without
+  contracts remain unknown. Unsaved changes to a provider can update
+  diagnostics in its open consumers.
 - Open `.cljs` buffers get lexical semantic tokens from their syntax
   tree, including keywords and reader discards, without JVM resolution.
 - **Lint diagnostics** are opt-in. Start `parenox lsp --lint` for the

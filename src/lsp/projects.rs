@@ -22,6 +22,7 @@ pub(super) struct Projects {
     nested: BTreeMap<PathBuf, Workspace>,
     owners: BTreeMap<PathBuf, PathBuf>,
     client: ClientFeatures,
+    check_unannotated: bool,
     extern_buffers: Option<ExternBuffers>,
     lint: Option<Rc<LintConfig>>,
 }
@@ -42,6 +43,7 @@ impl Projects {
         root: PathBuf,
         options: &ProjectOptions,
         watch: bool,
+        check_unannotated: bool,
         client: ClientFeatures,
         lint: Option<Rc<LintConfig>>,
     ) -> Self {
@@ -52,8 +54,8 @@ impl Projects {
                 root.clone(),
                 options,
                 watch,
-                client.versioned_edits,
-                client.test_tree,
+                check_unannotated,
+                &client,
                 extern_buffers.clone(),
                 lint.clone(),
             ),
@@ -61,6 +63,7 @@ impl Projects {
             nested: BTreeMap::new(),
             owners: BTreeMap::new(),
             client,
+            check_unannotated,
             extern_buffers,
             lint,
         }
@@ -211,7 +214,7 @@ impl Projects {
         }
         let options = ProjectOptions::default();
         // Only look within the IDE workspace. A neighboring checkout never
-        // receives the primary project's CLI flags or contributes its specs.
+        // receives the primary project's paths or contributes its specs.
         let Some(root) = path
             .ancestors()
             .skip(1)
@@ -226,8 +229,8 @@ impl Projects {
                 root.clone(),
                 &options,
                 false,
-                self.client.versioned_edits,
-                self.client.test_tree,
+                self.check_unannotated,
+                &self.client,
                 self.extern_buffers.clone(),
                 self.lint.clone(),
             );

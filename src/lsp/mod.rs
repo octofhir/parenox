@@ -30,6 +30,7 @@ const WATCH_REQUEST_ID: &str = "parenox/file-watch";
 
 struct ServerOptions {
     project: ProjectOptions,
+    check_unannotated: bool,
     clojuredocs: Docs,
     lint: Option<Rc<LintConfig>>,
 }
@@ -150,6 +151,7 @@ pub(super) fn run(options: LspOptions) -> Result<u8, String> {
     };
     let options = ServerOptions {
         project: options.project,
+        check_unannotated: options.check_unannotated,
         clojuredocs: Docs::open(options.clojuredocs.as_deref(), options.clojuredocs_offline)?,
         lint,
     };
@@ -337,6 +339,7 @@ fn request(
             root,
             &options.project,
             watch,
+            options.check_unannotated,
             ClientFeatures {
                 apply_edit,
                 versioned_edits,

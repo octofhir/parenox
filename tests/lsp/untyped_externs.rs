@@ -17,6 +17,84 @@ const EXTERNS: &str = r#"{edamame.core/parse-string [[string? (clojure.spec.alph
                          fixture.macros/ignore [[t/any :-> t/any]]}"#;
 
 #[test]
+fn full_body_diagnostics_follow_unsaved_provider_edits_and_standalone_buffers() {
+    let fixture = Fixture::new("explicit full checking");
+    let provider_path = fixture.0.join("src/provider.clj");
+    let consumer_path = fixture.0.join("src/consumer.clj");
+    let scratch_path = fixture.0.join("scratch.clj");
+    let nested_path = fixture.0.join("nested/check.clj");
+    let provider = uri(&provider_path);
+    let consumer = uri(&consumer_path);
+    let scratch = uri(&scratch_path);
+    let nested = uri(&nested_path);
+    let good = "(ns provider) (def setting 7)";
+    let bad = r#"(ns provider) (def setting "wrong")"#;
+    let caller =
+        "(ns consumer (:require [provider :as p]))\n(defn read-setting [] (inc p/setting))";
+    fs::write(&provider_path, good).unwrap();
+    fs::write(&consumer_path, caller).unwrap();
+    fs::create_dir(fixture.0.join("nested")).unwrap();
+    fs::write(fixture.0.join("nested/deps.edn"), r#"{:paths ["."]}"#).unwrap();
+    let invalid = "(ns check) (defn invalid [] (inc :wrong))";
+    fs::write(&nested_path, invalid).unwrap();
+    let open = |uri: &str, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+            "textDocument":{"uri":uri,"languageId":"clojure","version":1,"text":text}
+        }})
+    };
+    let change = |version, text: &str| {
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":provider,"version":version},"contentChanges":[{"text":text}]
+        }})
+    };
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":uri(&fixture.0)}}),
+        open(&consumer, caller),
+        open(&provider, good),
+        change(2, bad),
+        change(3, good),
+        open(&scratch, invalid),
+        open(&nested, invalid),
+        json!({"jsonrpc":"2.0","id":2,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let error_counts = |replies: &[Value], uri: &str| {
+        replies
+            .iter()
+            .filter(|message| {
+                message["method"] == "textDocument/publishDiagnostics"
+                    && message["params"]["uri"] == uri
+            })
+            .map(|message| {
+                let params = &message["params"];
+                let errors = params["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|finding| finding["code"] == "PNX2322")
+                    .count();
+                (params["version"].as_u64().unwrap(), errors)
+            })
+            .collect::<Vec<_>>()
+    };
+    let ordinary = transcript(&messages);
+    assert_eq!(error_counts(&ordinary, &consumer), [(1, 0)]);
+    assert_eq!(error_counts(&ordinary, &scratch), [(1, 0)]);
+    assert_eq!(error_counts(&ordinary, &nested), [(1, 0)]);
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_parenox"));
+    let full = transcript_with(
+        lsp_server_args(binary, ["lsp", "--check-unannotated"]),
+        &messages,
+    );
+    assert_eq!(error_counts(&full, &consumer), [(1, 0), (1, 1), (1, 0)]);
+    assert_eq!(error_counts(&full, &scratch), [(1, 1)]);
+    assert_eq!(error_counts(&full, &nested), [(1, 1)]);
+    assert_eq!(fs::read_to_string(provider_path).unwrap(), good);
+    assert!(!scratch_path.exists());
+}
+
+#[test]
 fn external_calls_in_untyped_bodies_recheck_overlays_and_extern_edits() {
     let fixture = Fixture::new("untyped externs");
     let path = fixture.0.join("src/edn.cljc");

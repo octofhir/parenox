@@ -36,6 +36,7 @@ use super::completion;
 use super::contract_locations::ContractLocations;
 use super::extern_buffers::{ExternBuffers, physical_path};
 use super::lint;
+use super::projects::ClientFeatures;
 use super::protocol::write_message;
 use super::symbols;
 use super::text::{Lines, Position, Range, file_path, file_uri, normalize};
@@ -59,6 +60,7 @@ pub(super) struct Workspace {
     externs: Vec<FileSnapshot>,
     extern_buffers: Option<ExternBuffers>,
     lint: Option<Rc<LintConfig>>,
+    check_unannotated: bool,
     session: Session,
     session_ready: bool,
     load_issue: Option<ProjectLoadIssue>,
@@ -209,8 +211,8 @@ impl Workspace {
         root: PathBuf,
         options: &ProjectOptions,
         register_watches: bool,
-        versioned_edits: bool,
-        test_tree: bool,
+        check_unannotated: bool,
+        client: &ClientFeatures,
         extern_buffers: Option<ExternBuffers>,
         lint: Option<Rc<LintConfig>>,
     ) -> Self {
@@ -222,15 +224,16 @@ impl Workspace {
             source_aliases: Vec::new(),
             register_watches,
             watched_archives: BTreeSet::new(),
-            versioned_edits,
-            test_tree,
+            versioned_edits: client.versioned_edits,
+            test_tree: client.test_tree,
             format_options: FormatOptions::default(),
             dependency_completions: completion::DependencyCompletions::default(),
             documents: BTreeMap::new(),
             externs: Vec::new(),
             extern_buffers,
             lint,
-            session: Session::default(),
+            check_unannotated,
+            session: Session::default().with_unannotated_bodies(check_unannotated),
             session_ready: false,
             load_issue: None,
         };
@@ -239,6 +242,10 @@ impl Workspace {
             Err(error) => Some(ProjectLoadIssue::Fatal(error)),
         };
         workspace
+    }
+
+    fn standalone_session(&self) -> Box<Session> {
+        Box::new(Session::default().with_unannotated_bodies(self.check_unannotated))
     }
 
     pub fn initialized(&mut self, output: &mut impl Write) -> io::Result<()> {
@@ -348,7 +355,9 @@ impl Workspace {
                 {
                     document.standalone = None;
                 } else if is_clojure_source(Path::new(&key)) {
-                    document.standalone.get_or_insert_with(Box::default);
+                    document
+                        .standalone
+                        .get_or_insert_with(|| self.standalone_session());
                 }
                 if key != path || document.standalone.is_some() {
                     self.session.forget_file(&path);
@@ -391,9 +400,10 @@ impl Workspace {
             .get(&path)
             .is_some_and(|document| document.indexed);
         let file = Path::new(&path);
-        let standalone = !indexed
+        let standalone = (!indexed
             && is_clojure_source(file)
-            && !in_source_roots(file, &self.source_roots, &self.source_aliases);
+            && !in_source_roots(file, &self.source_roots, &self.source_aliases))
+        .then(|| self.standalone_session());
         self.documents.insert(
             path.clone(),
             Document {
@@ -402,7 +412,7 @@ impl Workspace {
                     Language::for_path(file).unwrap_or(Language::Clojure),
                 ),
                 indexed,
-                standalone: standalone.then(Box::default),
+                standalone,
                 editor: Some(Editor {
                     uri,
                     version,

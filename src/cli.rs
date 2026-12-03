@@ -278,6 +278,9 @@ impl CheckOptions {
 pub(crate) struct LspOptions {
     #[command(flatten)]
     pub(crate) project: ProjectOptions,
+    /// Check recognized function and method bodies without a declared signature in open buffers.
+    #[arg(long)]
+    pub(crate) check_unannotated: bool,
     /// Use a pinned compact EDN export for ClojureDocs requests and hover.
     #[arg(long, value_name = "FILE")]
     pub(crate) clojuredocs: Option<PathBuf>,

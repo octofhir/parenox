@@ -36,6 +36,21 @@ The lint results use source `parenox-lint`, skip reader findings the
 checker already publishes, and are reused while the buffer is unchanged.
 Closing a document clears both sets of diagnostics.
 
+### Checking unannotated editor buffers
+
+`parenox lsp --check-unannotated` checks recognized unannotated bodies
+in project, nested project and standalone buffers. An unsaved provider
+edit can publish a new finding for a consumer at its existing buffer
+version. Restoring the provider clears the finding.
+
+On the pinned Clojure LSP checkout, a probe added one unannotated
+function to an overlay of `signature_help.clj`. Five sessions per mode
+alternated between numeric and keyword operands for 100 edits each.
+Median stdio latency from edit to diagnostics was 0.68 ms on the
+previous default, 0.69 ms on the current default and 1.02 ms with full
+body checks. The corresponding p95 values were 0.74, 0.73 and 1.08 ms.
+With full checks, each keyword edit reported the type mismatch.
+
 ## Completing an empty require
 
 Inside a top-level `ns`, completion can insert a project namespace
