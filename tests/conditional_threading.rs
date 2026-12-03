@@ -55,6 +55,45 @@ fn unknown_conditions_join_paths_and_guards_narrow_seed_and_step_arguments() {
 }
 
 #[test]
+fn conditional_steps_share_the_truth_of_a_reused_local() {
+    let report = check(
+        r#"
+(defn same {:t/sig '[boolean? :-> (s/or :off #{:cat} :on (s/tuple #{:cat} #{:tail}))]} [ready]
+  (cond-> :cat ready vector ready (conj :tail)))
+(defn implied {:t/sig '[boolean? t/any :-> t/any]} [initial ready]
+  (cond-> :cat (or initial ready) vector false (conj :unused) ready (conj :tail)))
+(defn from-end {:t/sig '[boolean? :-> (s/or :off #{:cat} :on (s/coll-of keyword? :kind seq?))]} [ready]
+  (cond->> :cat ready vector ready (cons :tail)))
+"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+    let report = check(
+        r#"(defn uncertain {:t/sig '[t/any t/any :-> t/any]} [items ready]
+             (cond-> :cat (or (seq items) ready) vector ready (conj :tail)))"#,
+    );
+    assert!(report.ok, "{report:#?}");
+}
+
+#[test]
+fn conditional_steps_keep_errors_from_independent_and_re_evaluated_tests() {
+    for body in [
+        r#"(defn separate {:t/sig '[boolean? boolean? :-> t/any]} [build? append?]
+             (cond-> :cat build? vector append? (conj :tail)))"#,
+        r#"(defn repeat {:t/sig '[t/any :-> t/any]} [items]
+             (cond-> :cat (seq items) vector (seq items) (conj :tail)))"#,
+    ] {
+        let report = check(body);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|finding| finding.code == "PNX2322" && finding.message.contains("got :cat")),
+            "{report:#?}"
+        );
+    }
+}
+
+#[test]
 fn named_threading_rebinds_each_expression_and_keeps_outer_scope() {
     for body in [
         r#"(defn f {:t/sig '[:-> string?]} [] (as-> false value (str value) nil (str value)))"#,

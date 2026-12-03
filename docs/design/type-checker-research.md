@@ -1202,3 +1202,18 @@ The comparison on pinned Clojure LSP and Malli found identical diagnostics
 and coverage. In 20 alternating runs per project and build, median analyzer
 time moved from 148.49 to 147.97 ms on Clojure LSP and from 62.63 to
 62.30 ms on Malli.
+
+## A shared local in conditional threading
+
+A short `cond->` or `cond->>` can use the same local to decide whether
+to construct a collection and whether to update it later. The checker
+tracks one shared local across the steps. It uses stock `and`, `or`, and
+`not` to relate the decisions when the test completes successfully.
+
+Repeated calls to `seq` on an open input can yield different results.
+A custom `Seqable` on Clojure `1.13.0-alpha11` can skip a step on its
+first `seq` call and take a later step on its second. The comparison on
+pinned Malli and Clojure LSP retained the same diagnostics and coverage.
+Across 20 alternating checks per build and project, median analyzer
+time moved from 152.96 to 153.51 ms on Clojure LSP and from 64.97 to
+65.68 ms on Malli.

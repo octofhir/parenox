@@ -196,7 +196,11 @@ impl Checker<'_> {
         }
         self.with_thread_expansion(span, 1, |checker| {
             if threading.is_conditional() {
-                checker.conditional_steps(xs, env, threading, name, span, tail)
+                checker
+                    .conditional_steps_with_shared_test(xs, env, threading, name, span, tail)
+                    .unwrap_or_else(|| {
+                        checker.conditional_steps(xs, env, threading, name, span, tail)
+                    })
             } else {
                 checker.thread_steps(xs, env, threading, name, span, tail)
             }
@@ -354,6 +358,105 @@ impl Checker<'_> {
         current
     }
 
+    fn conditional_steps_with_shared_test(
+        &mut self,
+        xs: &[Form],
+        env: &Env,
+        threading: Threading,
+        name: &str,
+        span: Span,
+        tail: bool,
+    ) -> Option<Value> {
+        let steps = xs[2..].as_chunks::<2>().0;
+        // Bound repeated analysis to one local in a short outermost thread.
+        if !self.path_reachable
+            || self.thread_depth != 1
+            || self.untyped_binding_budget.is_some()
+            || self.discarded_result == Some(span.start.offset)
+            || steps.len() > MAX_THREAD_EXPANSION_DEPTH
+        {
+            return None;
+        }
+        let (local, truthy, falsey) =
+            steps
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(index, [test, _])| {
+                    let local = test.symbol()?;
+                    let ty = &env.get(local)?.known;
+                    if !steps[..index].iter().any(|[test, _]| {
+                        self.thread_test_truth(test, env, Some((local, true)))
+                            != self.thread_test_truth(test, env, Some((local, false)))
+                    }) {
+                        return None;
+                    }
+                    let truthy = if *ty == Type::Unknown {
+                        Type::Any.truthy()
+                    } else {
+                        ty.truthy()
+                    };
+                    let falsey = ty.falsey();
+                    (truthy != Type::Never
+                        && falsey != Type::Never
+                        && truthy.falsey() == Type::Never
+                        && falsey.truthy() == Type::Never)
+                        .then_some((local, truthy, falsey))
+                })?;
+        let start = self.diagnostics.len();
+        let [selected, skipped] = [truthy, falsey].map(|part| {
+            let mut scope = env.clone();
+            scope.get_mut(local).unwrap().narrow(part);
+            self.conditional_steps(xs, &scope, threading, name, span, tail)
+        });
+        self.dedup_diagnostics(start);
+        Some(selected.join(skipped))
+    }
+
+    // Use immutable bindings to prove the truth of a normal return even
+    // when an earlier operand has an unknown type.
+    fn thread_test_truth(
+        &self,
+        test: &Form,
+        env: &Env,
+        assumption: Option<(&str, bool)>,
+    ) -> Option<bool> {
+        if let Some(local) = test.symbol() {
+            if let Some((_, truth)) = assumption.filter(|(name, _)| *name == local) {
+                return Some(truth);
+            }
+            let ty = &env.get(local)?.known;
+            return match (ty.truthy() == Type::Never, ty.falsey() == Type::Never) {
+                (true, false) => Some(false),
+                (false, true) => Some(true),
+                _ => None,
+            };
+        }
+        let Kind::List(items) = &test.without_metadata().kind else {
+            return None;
+        };
+        let (head, operands) = items.split_first()?;
+        let operator = self.standard_core_name(head, env)?;
+        match (operator.as_str(), operands) {
+            ("clojure.core/not", [operand]) => self
+                .thread_test_truth(operand, env, assumption)
+                .map(|truth| !truth),
+            ("clojure.core/and" | "clojure.core/or", _) => {
+                let decisive = operator == "clojure.core/or";
+                let mut unknown = false;
+                for operand in operands {
+                    match self.thread_test_truth(operand, env, assumption) {
+                        Some(truth) if truth == decisive => return Some(decisive),
+                        None => unknown = true,
+                        _ => {}
+                    }
+                }
+                (!unknown).then_some(!decisive)
+            }
+            _ => None,
+        }
+    }
+
     fn conditional_steps(
         &mut self,
         xs: &[Form],
@@ -386,7 +489,14 @@ impl Checker<'_> {
             let condition = self.infer_path(test, env, current.known != Type::Never, false);
             self.expansion_origin(start, name, span, false);
             let mut yes_reachable = condition.known.truthy() != Type::Never;
-            let no_reachable = condition.known.falsey() != Type::Never;
+            let mut no_reachable = condition.known.falsey() != Type::Never;
+            if yes_reachable
+                && no_reachable
+                && let Some(truth) = self.thread_test_truth(test, env, None)
+            {
+                yes_reachable = truth;
+                no_reachable = !truth;
+            }
             let mut yes_env = env.clone();
             self.narrow(test, true, &mut yes_env);
             yes_reachable &= yes_env.reachable();
