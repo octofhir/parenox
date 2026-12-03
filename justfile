@@ -42,6 +42,10 @@ pilot-check format="pretty": build
     @test -f {{quote(pilot_deps)}} || { echo "Run just pilot-setup first." >&2; exit 2; }
     @./target/release/parenox check --deps {{quote(pilot_deps)}} --alias test --allow-incomplete --format {{quote(format)}}
 
+# Compare two release builds on the pinned Clojure LSP and Malli checkouts.
+pilot-diff before after malli iterations="10": pilot-fetch
+    @cargo run --locked --release --example pilot_diff -- {{quote(before)}} {{quote(after)}} --malli {{quote(malli)}} --iterations {{quote(iterations)}}
+
 # Check generated contracts from the pinned lsp4clj source in an isolated consumer.
 pilot-contract-smoke coercer:
     PARENOX_LSP4CLJ_COERCER={{quote(coercer)}} cargo test --locked --release --test spec_contract_proposals pinned_lsp4clj_proposals -- --ignored --nocapture
@@ -212,6 +216,14 @@ uri-editor-bench project binary="target/release/parenox": build
 # Measure checked Malli edits with full or range changes on assertions or core.
 malli-editor-bench project binary="target/release/parenox" transport="full" document="assertions": build
     PARENOX_MALLI_PILOT={{quote(project)}} PARENOX_LSP_BINARY={{quote(binary)}} PARENOX_LSP_TRANSPORT={{quote(transport)}} PARENOX_MALLI_DOCUMENT={{quote(document)}} cargo test --locked --release --test lsp malli_pilot_editor_benchmark -- --ignored --nocapture
+
+# Measure body and public contract edits with open callers.
+cross-file-editor-bench binary="target/release/parenox": build
+    PARENOX_LSP_BINARY={{quote(binary)}} cargo test --locked --release --test lsp cross_file_editor_benchmark -- --ignored --nocapture
+
+# Score completion ranking and request latency on pinned pilots and typed map keys.
+completion-eval malli binary="target/release/parenox": pilot-fetch build
+    PARENOX_MALLI_PILOT={{quote(malli)}} PARENOX_LSP_BINARY={{quote(binary)}} cargo test --locked --release --test lsp completion_ranking_on_pilots -- --ignored --nocapture
 
 # Exercise JVM evaluation, application launches and clojure.test (optional).
 jvm-test-smoke:

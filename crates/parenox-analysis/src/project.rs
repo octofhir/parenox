@@ -129,6 +129,7 @@ struct FileCache {
     suppressions: Suppressions,
     declarations: Option<Declarations>,
     known_var_surface: OnceLock<bool>,
+    static_macro_surface: OnceLock<bool>,
     navigation_fallback: Option<Box<NavigationFallback>>,
     recovered_delimiters: OnceLock<Option<navigation::RecoveredDelimiters>>,
     hover_types: TypeQueries<String>,
@@ -217,6 +218,7 @@ impl FileCache {
         self.model = None;
         self.unannotated_bodies = None;
         self.known_var_surface.take();
+        self.static_macro_surface.take();
     }
 
     fn needs_read(&self, source: &str, kind: FileKind) -> bool {
@@ -242,6 +244,7 @@ impl FileCache {
         self.suppressions = Suppressions::default();
         self.declarations = None;
         self.known_var_surface.take();
+        self.static_macro_surface.take();
         self.navigation_fallback = None;
         let conditionals = if kind == FileKind::Source && path.ends_with(".cljc") {
             reader::Conditionals::Select(":clj")

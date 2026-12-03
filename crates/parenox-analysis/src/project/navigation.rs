@@ -486,18 +486,51 @@ impl Session {
     }
 
     fn navigation_call(&self, namespace: &str, local: &str, actual: usize) -> ProjectCall {
-        self.navigation_provider(namespace)
-            .filter(|(_, file, declarations, forms)| {
-                file.parse_error.is_none()
-                    && *file
-                        .known_var_surface
-                        .get_or_init(|| declarations.has_known_var_surface(forms))
+        self.resolve_navigation_call(namespace, local, actual, false)
+    }
+
+    fn resolve_navigation_call(
+        &self,
+        namespace: &str,
+        local: &str,
+        actual: usize,
+        lexical: bool,
+    ) -> ProjectCall {
+        let Some((_, file, declarations, forms)) = self.navigation_provider(namespace) else {
+            return ProjectCall::Unknown;
+        };
+        if file.parse_error.is_some() {
+            return ProjectCall::Unknown;
+        }
+        let globals = self.query_globals.as_deref();
+        if *file
+            .known_var_surface
+            .get_or_init(|| declarations.has_known_var_surface(forms))
+        {
+            return declarations
+                .project_call(forms, local, actual)
+                .with_source_proof(globals, namespace, local);
+        }
+        if lexical
+            && *file
+                .static_macro_surface
+                .get_or_init(|| declarations.has_static_macro_surface(forms))
+            && !self.has_source_namespace("clojure.core")
+            && globals.is_some_and(|globals| {
+                !globals.has_root_write(namespace, local)
+                    && ["defmacro", "defn", "defn-"]
+                        .iter()
+                        .all(|name| !globals.has_root_write("clojure.core", name))
             })
-            .map_or(ProjectCall::Unknown, |(_, _, declarations, forms)| {
-                declarations
-                    .project_call(forms, local, actual)
-                    .with_source_proof(self.query_globals.as_deref(), namespace, local)
-            })
+            && matches!(
+                declarations.project_call(forms, local, actual),
+                ProjectCall::Function { .. }
+            )
+        {
+            // Lexical queries only need to know that the arguments are evaluated.
+            return ProjectCall::function(None);
+        }
+        ProjectCall::Unknown
     }
 
     fn navigation_provider(&self, namespace: &str) -> Option<Provider<'_>> {

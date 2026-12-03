@@ -320,6 +320,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "print-dup"
                 | "ns-unmap"
                 | "into"
+                | "keep"
                 | "reduce-kv"
                 | "conj"
                 | "set"
@@ -733,7 +734,7 @@ impl Model {
         // With an otherwise known surface, absent arity proof means a possible Var mutation.
         let var_inventory = if opaque_definition
             || declarations.has_unmodeled_var_exports()
-            || (!declarations.opaque_var_surface && !source_arities_known)
+            || (!declarations.has_opaque_var_surface() && !source_arities_known)
         {
             VarInventory::Incomplete
         } else if source_arities_known {

@@ -1,0 +1,17 @@
+;; Project, case name, file, unique source fragment, expected token, typed prefix.
+[[:clojure-lsp "qualified definition" "lib/src/clojure_lsp/feature/signature_help.clj"
+  "(q/find-definition-from-cursor db uri (:row function-meta)" "q/find-definition-from-cursor" "q/find-def"]
+ [:clojure-lsp "lexical argument" "lib/src/clojure_lsp/feature/signature_help.clj"
+  "parameters arglist-str)}" "arglist-str" "argli"]
+ [:clojure-lsp "local let binding" "lib/src/clojure_lsp/feature/signature_help.clj"
+  "(if selected-arg" "selected-arg" "selec"]
+ [:clojure-lsp "JVM static method" "lib/src/clojure_lsp/shared.clj"
+  "(System/getProperty \"os.name\")" "System/getProperty" "System/getPropert"]
+ [:malli "schema properties" "src/malli/transform.cljc"
+  "?interceptor (or (from (m/properties schema))" "m/properties" "m/pro"]
+ [:malli "keyword conversion" "src/malli/transform.cljc"
+  ":map-of (-transform-map-keys m/-keyword->string)" "m/-keyword->string" "m/-keyword"]
+ [:contracts "required map key" "src/probe.clj"
+  "(register {:score 42})" ":score" ":s"]
+ [:contracts "optional map key" "src/probe.clj"
+  "42 :debug false" ":debug" ":de"]]

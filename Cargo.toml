@@ -41,5 +41,9 @@ libc = "0.2"
 name = "parenox"
 path = "src/main.rs"
 
+[[example]]
+name = "pilot_diff"
+test = true
+
 [dev-dependencies]
 zip = { version = "=9.9.0", default-features = false }

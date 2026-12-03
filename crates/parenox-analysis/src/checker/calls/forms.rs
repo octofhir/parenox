@@ -1,5 +1,5 @@
 //! Names of core forms with their own evaluation rules.
-use super::{Conditional, search::Search};
+use super::{Conditional, lazy_map::LazyTransform, search::Search};
 use crate::checker::{Checker, Env, Value};
 use crate::expand::Threading;
 use crate::reader::{Form, Span};
@@ -27,7 +27,7 @@ pub(super) enum CoreForm {
     Fnil,
     Update,
     MapTransform,
-    LazyMap,
+    LazyTransform(LazyTransform),
     Repeatedly,
     GroupBy,
     MergeWith,
@@ -69,7 +69,8 @@ impl CoreForm {
             "fnil" => Self::Fnil,
             "update" | "update-in" => Self::Update,
             "update-keys" | "update-vals" => Self::MapTransform,
-            "map" => Self::LazyMap,
+            "map" => Self::LazyTransform(LazyTransform::Map),
+            "keep" => Self::LazyTransform(LazyTransform::Keep),
             "repeatedly" => Self::Repeatedly,
             "group-by" => Self::GroupBy,
             "merge-with" => Self::MergeWith,
@@ -96,7 +97,7 @@ impl CoreForm {
                 | Self::Fnil
                 | Self::Update
                 | Self::MapTransform
-                | Self::LazyMap
+                | Self::LazyTransform(_)
                 | Self::Repeatedly
                 | Self::GroupBy
                 | Self::MergeWith
@@ -182,7 +183,7 @@ impl Checker<'_> {
             }
             CoreForm::Update => self.update(xs, span, env, name),
             CoreForm::MapTransform => self.map_transform(&xs[1..], span, env, name),
-            CoreForm::LazyMap => self.lazy_map(xs, span, env),
+            CoreForm::LazyTransform(operation) => self.lazy_transform(operation, xs, span, env),
             CoreForm::Repeatedly => self.repeatedly(xs, span, env),
             CoreForm::GroupBy => self.group_by(&xs[1..], span, env),
             CoreForm::MergeWith => self.merge_with(&xs[1..], span, env),

@@ -171,7 +171,7 @@ impl Session {
                 {
                     ProjectCall::function(None)
                 } else {
-                    self.navigation_call(namespace, local, actual)
+                    self.resolve_navigation_call(namespace, local, actual, true)
                 }
             },
         )

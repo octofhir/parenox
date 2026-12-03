@@ -1,8 +1,10 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -10,12 +12,16 @@ use serde_json::{Value, json};
 mod clojuredocs;
 #[path = "lsp/collections.rs"]
 mod collections;
+#[path = "lsp/completion_eval.rs"]
+mod completion_eval;
 #[path = "lsp/completion_latency.rs"]
 mod completion_latency;
 #[path = "lsp/cond_to_if.rs"]
 mod cond_to_if;
 #[path = "lsp/contract_locations.rs"]
 mod contract_locations;
+#[path = "lsp/cross_file_edits.rs"]
+mod cross_file_edits;
 #[path = "lsp/cycle_privacy.rs"]
 mod cycle_privacy;
 #[path = "lsp/document_links.rs"]
@@ -184,6 +190,46 @@ fn transcript_with(mut child: Child, messages: &[Value]) -> Vec<Value> {
     );
     let mut reader = Cursor::new(output.stdout);
     std::iter::from_fn(|| read_message(&mut reader)).collect()
+}
+
+fn lsp_with_deadline<T: Send>(
+    mut child: Child,
+    timeout: Duration,
+    run: impl FnOnce(ChildStdin, BufReader<ChildStdout>) -> T + Send,
+) -> T {
+    let stop = Instant::now() + timeout;
+    let input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    thread::scope(|scope| {
+        let (done, completion) = mpsc::sync_channel(1);
+        let worker = scope.spawn(move || {
+            let _ = done.send(run(input, output));
+        });
+        let result = completion.recv_timeout(stop.saturating_duration_since(Instant::now()));
+        if let Err(error) = &result {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Err(panic) = worker.join()
+                && *error == mpsc::RecvTimeoutError::Disconnected
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        let result = result
+            .unwrap_or_else(|error| panic!("LSP probe failed ({timeout:?} deadline): {error}"));
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "LSP exited with {status}");
+                return result;
+            }
+            if Instant::now() >= stop {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("LSP did not exit within the {timeout:?} probe deadline");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    })
 }
 
 #[test]
@@ -1117,12 +1163,12 @@ fn completes_only_visible_lexical_names_in_written_expressions() {
     let file = uri(&path);
     fs::write(
         fixture.0.join("src/api.clj"),
-        "(ns api) (defn echo [x] x)\n",
+        "(ns api) (defn echo [x] x) (defn step [m k v] (assoc m k v)) (defmacro omit [_] nil)\n",
     )
     .unwrap();
     fs::write(
         fixture.0.join("src/opaque.clj"),
-        "(ns opaque) (defmacro omit [x] nil)\n",
+        "(ns opaque) (defn echo [x] x) (defmacro omit [x] nil) (omit nil)\n",
     )
     .unwrap();
     fs::write(
@@ -1130,7 +1176,7 @@ fn completes_only_visible_lexical_names_in_written_expressions() {
         "(ns unloaded) (defn echo [x] x)\n",
     )
     .unwrap();
-    let prefix = "(ns app (:require [api :as api] [opaque :as opaque] [unloaded :as-alias data]))\n(defn- echo [x] x)\n";
+    let prefix = "(ns app (:require [api :as api :refer [step]] [opaque :as opaque] [unloaded :as-alias data]))\n(defn- echo [x] x)\n";
     let cases: &[(&str, &str, &[&str])] = &[
         (
             "(defn f [fragment] (do #_\"🦊\" (echo frag|meent)))",
@@ -1144,6 +1190,21 @@ fn completes_only_visible_lexical_names_in_written_expressions() {
         ),
         (
             "(defn f [fragment] (opaque/omit frag|ment))",
+            "fragment",
+            &[],
+        ),
+        (
+            "(defn f [] (map (fn [argument] (-> {:value argu|} (step :other nil))) []))",
+            "argu",
+            &["argument"],
+        ),
+        (
+            "(defn f [fragment] (-> frag|ment api/omit))",
+            "fragment",
+            &[],
+        ),
+        (
+            "(defn f [fragment] (opaque/echo frag|ment))",
             "fragment",
             &[],
         ),

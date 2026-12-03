@@ -286,7 +286,7 @@ pub(crate) struct Declarations {
     types: Vec<TypeDeclaration>,
     protocols: Vec<usize>,
     protocol_extensions: Vec<usize>,
-    pub(super) opaque_var_surface: bool,
+    opaque_var_surface: bool,
     pub(super) diagnostics: Vec<Diagnostic>,
 }
 
@@ -1076,7 +1076,7 @@ impl Declarations {
                 model.read_ns(xs, form.span, globals);
             }
         }
-        if !model.opaque_var_surface
+        if !model.has_opaque_var_surface()
             && model.all_refers.is_empty()
             && let [namespace, first, rest @ ..] = forms
             && let Some(first) = reflection_flag_assignment(first, &model.names)
@@ -1146,7 +1146,7 @@ impl Declarations {
             match resolved.as_str() {
                 "clojure.core/ns" => {}
                 "clojure.core/comment"
-                    if !model.opaque_var_surface
+                    if !model.has_opaque_var_surface()
                         && !model.has_unchecked_dispatch(form.span)
                         && model.namespace() != "clojure.core"
                         && globals
@@ -1242,7 +1242,6 @@ impl Declarations {
                                     private,
                                 });
                             }
-                            model.opaque_var_surface = true;
                         }
                         "clojure.core/defonce" | "clojure.core/defmulti" => {
                             model.add_named_source(xs, NamedSource::Unchecked(index));
@@ -1459,6 +1458,53 @@ impl Declarations {
                 .unchecked_dispatches
                 .as_ref()
                 .is_some_and(|dispatches| dispatches.first_tag.is_some())
+    }
+
+    pub(super) fn has_opaque_var_surface(&self) -> bool {
+        self.opaque_var_surface || !self.macros.is_empty()
+    }
+
+    /// Written macro declarations can leave the binding of an unrelated
+    /// function intact even when diagnostics require a complete Var surface.
+    pub(crate) fn has_static_macro_surface(&self, forms: &[Form]) -> bool {
+        !self.macros.is_empty()
+            && !self.opaque_var_surface
+            && !self.has_unmodeled_var_exports()
+            && self.static_namespace_end(forms).is_some()
+            && Self::has_no_var_mutation(forms)
+            && !self.has_var_metadata_writes(forms)
+            && !self.has_opaque_var_metadata(forms)
+            && self.literal_vars.iter().all(|&index| {
+                let Kind::List(items) = &forms[index].without_metadata().kind else {
+                    return false;
+                };
+                let [_, _, tail @ ..] = items.as_slice() else {
+                    return false;
+                };
+                super::vars::def_initializer(tail).is_none_or(|initializer| {
+                    symbols_match(initializer, &mut |symbol| {
+                        self.names.local_source_macros(symbol).is_none()
+                    })
+                })
+            })
+            && self.macros.iter().all(|&index| {
+                let Kind::List(items) = &forms[index].kind else {
+                    return false;
+                };
+                let [head, name, tail @ ..] = items.as_slice() else {
+                    return false;
+                };
+                let (arms, mut attributes) = function_parts(tail);
+                self.is_unshadowed_core_operator(forms, head, "defmacro")
+                    && inert_namespace_metadata_target(name)
+                        .and_then(Form::symbol)
+                        .is_some_and(|name| !name.contains('/') && name != "&")
+                    && attributes.all(|[key, value]| {
+                        matches!(&key.kind, Kind::Keyword(keyword) if !keyword.starts_with("::"))
+                            && inert_namespace_attribute(value)
+                    })
+                    && function_clauses(arms, forms[index].span).is_ok()
+            })
     }
 
     pub(crate) fn has_stable_arity_surface(&self, forms: &[Form]) -> bool {

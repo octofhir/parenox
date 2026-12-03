@@ -1,5 +1,63 @@
 # Parenox benchmarks
 
+## Checker comparison on real projects
+
+Build both Parenox revisions with `cargo build --locked --release --bin parenox`
+in separate checkouts. The recipe uses `just pilot-fetch` for Clojure LSP
+`1e93ac58bede574786c5cc75b0fd3a51bc224f7a`. Prepare a clean Malli checkout at
+`91d3c1bb81288d5b2e3d260fd9847da3b74c631c` and pass its path to the recipe.
+
+```sh
+just pilot-diff /path/to/baseline/target/release/parenox \
+  target/release/parenox /path/to/malli 30 > pilot-diff.json
+```
+
+Both executables run `check --deps deps.edn --alias test --allow-incomplete
+--format json` from each pilot's root. The report lists added and removed
+diagnostics and suppressions with their source spans and payloads, plus changes
+to the file list and per-file `ok` and `complete` flags. It ignores occurrence
+IDs and ordering and preserves repeated findings. Each build also reports its
+total and incomplete file counts and the sum of fresh and reused function
+checks. A diagnostic change is a comparison result. A failed command or
+inconsistent results across runs cause the recipe to fail.
+
+Timings report p50 and p95 in microseconds for the fresh CLI process and the
+analyzer's `stats.elapsed_us`. Runs alternate which build goes first and
+discard an initial warm-up pair. Use the same machine and toolchain for both
+builds. The pilots exercise partial analysis of existing Clojure projects.
+
+## Completion ranking
+
+`just completion-eval /path/to/malli` evaluates eight tasks from
+[`completion.edn`](completion.edn) through the stdio language server. The
+tasks use pinned Clojure LSP `1e93ac5`, Malli `91d3c1b` and a typed-map fixture.
+Use the same JDK for comparisons because the tasks include a Java method.
+The recipe prepares the Clojure LSP checkout through `just pilot-fetch`.
+
+```sh
+just completion-eval /path/to/malli
+just completion-eval /path/to/malli /path/to/baseline/target/release/parenox
+```
+
+For each task, the harness shortens one token in an unsaved buffer and
+requests completion. A candidate counts if its edit restores the original
+source at that site. The report shows its rank in reply order and its rank
+by LSP sort key (`sortText`, falling back to the label), along with the top
+five labels and first and repeated request latency. It reports top-one and
+top-three counts and mean reciprocal rank. A missing answer contributes zero
+to the mean. The sort-key score models LSP sorting, which editors can combine
+with their own ranking.
+
+The required map key `:score` was first in reply order and fourth by label.
+Providing `sortText` moved it to first by sort key while preserving the order
+between the optional keys. On this suite, top-three coverage rose from six to
+seven tasks and mean reciprocal rank from 0.65625 to 0.75. In Clojure LSP's
+`signature_help.clj`, the final `assoc-some` step in `->` calls a function from
+a namespace that also declares macros. Lexical completion now uses the source
+declaration to recognize that call. The nested argument `arglist-str` moved
+from missing to first, bringing top-three coverage to all eight tasks and mean
+reciprocal rank to 0.875.
+
 ## Linting with the same two rules
 
 On Clojure LSP `1e93ac5`, both tools checked the same 127 `.clj` files with
@@ -130,6 +188,38 @@ current in-process recipe.
 |---|---:|---:|---:|
 | 129 files, 4,000 provider functions (30 iterations) | 184 → 33 ms | 158 → 6.8 ms | 165 → 7.4 ms |
 | 1,025 files, 1,000 provider functions (12 iterations) | 427 → 78 ms | 397 → 41 ms | 392 → 39 ms |
+
+### Cross-file edits in the editor
+
+`just cross-file-editor-bench` runs one stdio LSP session with a provider,
+16 callers of its edited function, and eight callers of a different function
+in the same namespace. The provider also has 256 unrelated typed functions.
+The body edit replaces a number with another number. The contract edit
+changes an argument from `number?` to `string?`, so every affected caller
+reports a type mismatch at its original argument. Undo clears the mismatches.
+All edits are incremental UTF-16 ranges over the same unsaved provider buffer.
+
+The benchmark times `didChange` through the last diagnostic publication.
+A following LSP request marks the end of each edit and lets the benchmark
+check that the server only published for the edited document and callers
+whose diagnostics changed. Each edit agrees with a fresh `Session` on
+the diagnostic codes, messages, severities and ranges. A separate warm
+`Session` run in the Rust harness reports analysis time and the number of
+checked and reused functions. The output includes 50 samples each for
+applying and undoing both edits, after an initial warm-up pair for each.
+
+```sh
+just cross-file-editor-bench
+just cross-file-editor-bench /path/to/another/release/parenox
+```
+
+The optional binary path selects the LSP process. The in-process `Session`
+measurements always come from the checkout that builds the harness.
+
+In one arm64 macOS release run against `70b3792`, the body edit checked one
+function and reused 281. The contract edit checked 17 and reused 265. Both
+counts held on undo. The p95 from applying the edit through the last
+diagnostic publication was 1.53 ms for the body and 1.74 ms for the contract.
 
 ## Clojure LSP pilot
 

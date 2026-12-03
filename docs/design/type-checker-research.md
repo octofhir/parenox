@@ -1126,3 +1126,32 @@ checks URI conversion, a root path with no parent, a user-defined
 `Path.toString` returning nil, and an unsupported URI scheme. A
 separate checker case keeps the error when a namespace alias resolves
 the same spelling to a Clojure Var instead of the JDK method.
+
+## Lazy `keep` results
+
+The two-argument `clojure.core/keep` checks its callback against the source's
+element type and infers a lazy sequence of the callback's non-nil results.
+This preserves `false`. A possible nil result lowers the minimum output
+length to zero, while the source still bounds the maximum. When a standard
+`identity` callback consumes a proven literal vector, the checker can keep
+the exact surviving positions. Construction checks the operands immediately
+and defers traversal and callback effects. `into` still checks its supported
+`keep` transducer, and a standalone transducer reports its analysis gap.
+
+The [source-path fixture](../../tests/fixtures/lazy_keep.clj) isolates the
+filtering step in the pinned Clojure LSP `parse-source-paths` function. With
+a contract for the input vector, the checker proves the resulting sequence
+contains only strings. The pinned JVM fixture check agrees on `nil`, `false`,
+and the callback throwing when the lazy sequence is read.
+
+Default CLI diagnostics match on Clojure LSP `1e93ac5` and Malli `91d3c1b`.
+With `--check-unannotated`, Malli's 1,124 checked functions yield the same
+diagnostics. Clojure LSP still checks 1,486 functions and reports 51 errors
+and 949 warnings, up from 42 and 929. The nine additional errors point to
+three source locations across repeated checked call paths. They concern the
+nullable result of `name` on a symbol and two dereferences of a `JarFile`
+whose earlier dereference does not currently narrow the callback's receiver.
+
+Across ten alternating release runs per build and project, median analyzer
+time for full body checks moved from 149.17 to 151.45 ms on Clojure LSP and
+from 66.70 to 66.11 ms on Malli.

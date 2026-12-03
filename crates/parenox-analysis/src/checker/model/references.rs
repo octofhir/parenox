@@ -99,23 +99,26 @@ impl Declarations {
     /// An opaque top-level form or a known namespace mutation prevents
     /// diagnosing absence from the source declarations.
     pub(crate) fn has_known_var_surface(&self, forms: &[Form]) -> bool {
-        !self.opaque_var_surface
-            && forms.iter().all(|form| {
-                symbols_match(form, &mut |symbol| {
-                    let name = symbol.rsplit('/').next().unwrap_or(symbol);
-                    !matches!(
-                        name,
-                        "intern"
-                            | "eval"
-                            | "load"
-                            | "load-file"
-                            | "load-string"
-                            | "in-ns"
-                            | "ns-unmap"
-                            | "alter-var-root"
-                    )
-                })
+        !self.has_opaque_var_surface() && Self::has_no_var_mutation(forms)
+    }
+
+    pub(super) fn has_no_var_mutation(forms: &[Form]) -> bool {
+        forms.iter().all(|form| {
+            symbols_match(form, &mut |symbol| {
+                let name = symbol.rsplit('/').next().unwrap_or(symbol);
+                !matches!(
+                    name,
+                    "intern"
+                        | "eval"
+                        | "load"
+                        | "load-file"
+                        | "load-string"
+                        | "in-ns"
+                        | "ns-unmap"
+                        | "alter-var-root"
+                )
             })
+        })
     }
 
     pub(crate) fn project_call(&self, forms: &[Form], name: &str, actual: usize) -> ProjectCall {

@@ -298,7 +298,9 @@ pub fn complete(
                         };
                         let detail = value_type
                             .map_or_else(|| role.to_owned(), |ty| format!("{role} · {ty}"));
-                        json!({"label":keyword,"kind":5,"detail":detail,
+                        // Preserve required-first ordering when the client sorts the list.
+                        let sort_text = format!("{}{keyword}", u8::from(!required));
+                        json!({"label":keyword,"kind":5,"detail":detail,"sortText":sort_text,
                                "textEdit":{"range":range,"newText":keyword}})
                     }
                 })

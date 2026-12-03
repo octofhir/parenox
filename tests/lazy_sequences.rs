@@ -124,6 +124,96 @@ fn lazy_map_preserves_the_shortest_source_bounds() {
 }
 
 #[test]
+fn lazy_keep_excludes_nil_and_preserves_false_and_sequence_bounds() {
+    for (expression, result) in [
+        ("(first (keep identity [nil false 1]))", "#{false}"),
+        (
+            "(= 2 (count (keep identity [nil false \"text\"])))",
+            "#{true}",
+        ),
+        (
+            "(nth (keep identity [nil false \"text\"]) 1)",
+            "#{\"text\"}",
+        ),
+        ("(= 3 (count (keep inc (range 3))))", "#{true}"),
+        ("(empty? (keep (fn [_] nil) [1 2]))", "#{true}"),
+        ("(empty? (keep inc nil))", "#{true}"),
+        (
+            "(keep (fn [n] (when (< 0 n) (inc n))) [-1 0 1])",
+            "(s/coll-of int? :kind seq? :max-count 3)",
+        ),
+        (
+            "(try (keep (fn [_] (throw (ex-info \"late\" {}))) [1]) (catch Exception _ :failed))",
+            "(s/coll-of number? :kind seq?)",
+        ),
+        (
+            "(try (keep identity (throw (ex-info \"now\" {}))) (catch Exception _ :failed))",
+            "#{:failed}",
+        ),
+    ] {
+        let report = check(expression, result);
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn lazy_keep_checks_callback_inputs_and_reports_unsupported_standalone_transducers() {
+    for (expression, code) in [
+        ("(keep inc [\"text\"])", "PNX2322"),
+        ("(keep inc [] [])", "PNX2554"),
+    ] {
+        let report = check(expression, "t/any");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|finding| finding.code == code && finding.severity == "error"),
+            "{expression}: {report:#?}"
+        );
+    }
+    let report = check("(keep identity)", "t/any");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|finding| finding.message.contains("unapplied keep transducer")),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn keeps_only_strings_in_the_clojure_lsp_source_path_pipeline() {
+    let report = Session::default().check("lazy_keep.clj", include_str!("fixtures/lazy_keep.clj"));
+    assert!(report.ok && report.complete, "{report:#?}");
+    assert_eq!(report.stats.checked_functions, 1);
+}
+
+#[test]
+fn a_root_write_disables_stock_keep_in_a_warm_session() {
+    let app = Source {
+        path: "app.clj",
+        source: "(ns app) (defn run {:t/sig '[:-> t/any]} [] (keep inc [\"text\"]))",
+    };
+    let replacement = Source {
+        path: "startup.clj",
+        source: "(ns startup) (alter-var-root #'clojure.core/keep (constantly (fn [_ _] [])))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[app], None);
+    assert_eq!(original.files[0].diagnostics[0].code, "PNX2322");
+
+    let replaced = session.check_project(&[app, replacement], None);
+    let [gap] = replaced.files[0].diagnostics.as_slice() else {
+        panic!("{replaced:#?}");
+    };
+    assert_eq!(gap.code, "PNX9001");
+    assert!(gap.message.contains("clojure.core/keep"));
+
+    let restored = session.check_project(&[app], None);
+    assert_eq!(restored.files[0].diagnostics[0].code, "PNX2322");
+}
+
+#[test]
 fn take_preserves_prefix_types_and_caps_sequence_length() {
     for (expression, result) in [
         ("(= 10 (count (take 10 (range))))", "#{true}"),

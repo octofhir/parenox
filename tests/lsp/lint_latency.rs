@@ -1,16 +1,15 @@
 use std::env::{self, VarError};
 use std::fs;
-use std::io::BufReader;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout};
-use std::sync::mpsc;
-use std::thread;
+use std::process::ChildStdin;
 use std::time::{Duration, Instant};
 
 use parenox_lsp::text::Lines;
 use serde_json::{Value, json};
 
-use super::{Fixture, latencies, lsp_server_args, read_message, send_message, uri};
+use super::{
+    Fixture, latencies, lsp_server_args, lsp_with_deadline, read_message, send_message, uri,
+};
 
 const ALIAS: &str = " :as shared";
 const DEFAULT_EDITS: usize = 120;
@@ -171,44 +170,4 @@ fn clojure_lsp_pilot_lint_latency() {
         "{}",
         json!({"source_bytes":original.len(),"overlay_bytes":source.len(),"off":off,"on":on})
     );
-}
-
-fn lsp_with_deadline<T: Send>(
-    mut child: Child,
-    timeout: Duration,
-    run: impl FnOnce(ChildStdin, BufReader<ChildStdout>) -> T + Send,
-) -> T {
-    let stop = Instant::now() + timeout;
-    let input = child.stdin.take().unwrap();
-    let output = BufReader::new(child.stdout.take().unwrap());
-    thread::scope(|scope| {
-        let (done, completion) = mpsc::sync_channel(1);
-        let worker = scope.spawn(move || {
-            let _ = done.send(run(input, output));
-        });
-        let result = completion.recv_timeout(stop.saturating_duration_since(Instant::now()));
-        if let Err(error) = &result {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Err(panic) = worker.join()
-                && *error == mpsc::RecvTimeoutError::Disconnected
-            {
-                std::panic::resume_unwind(panic);
-            }
-        }
-        let result = result
-            .unwrap_or_else(|error| panic!("LSP probe failed ({timeout:?} deadline): {error}"));
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "LSP exited with {status}");
-                return result;
-            }
-            if Instant::now() >= stop {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("LSP did not exit within the {timeout:?} probe deadline");
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    })
 }

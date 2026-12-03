@@ -1,18 +1,44 @@
-//! Deferred callbacks for clojure.core/map.
+//! Deferred callbacks for clojure.core/map and clojure.core/keep.
 use super::{
     CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
-    call_returns,
-    sequences::{definitely_not_seqable, nonempty_sequence},
+    call_returns, nil_part,
+    sequences::{bounded_sequence_value, definitely_not_seqable},
     vectors::{VectorOperation, element_type},
 };
 use crate::ContractKind;
 use crate::reader::{Form, Span};
 use crate::types::{LengthBounds, Type};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LazyTransform {
+    Map,
+    Keep,
+}
+
+impl LazyTransform {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Keep => "keep",
+        }
+    }
+}
+
 impl Checker<'_> {
-    pub(super) fn lazy_map(&mut self, forms: &[Form], span: Span, env: &Env) -> Value {
+    pub(super) fn lazy_transform(
+        &mut self,
+        operation: LazyTransform,
+        forms: &[Form],
+        span: Span,
+        env: &Env,
+    ) -> Value {
+        let name = operation.name();
         let [head, callback, sources @ ..] = forms else {
-            self.error("PNX2554", span, "map expects at least a callback");
+            self.error(
+                "PNX2554",
+                span,
+                format!("{name} expects at least a callback"),
+            );
             self.arity_error();
             return Value::new(Type::Never);
         };
@@ -20,7 +46,10 @@ impl Checker<'_> {
             .model
             .can_use_standard_core(head.symbol().unwrap(), self.globals)
         {
-            return self.unchecked_form(head.span, "Standard clojure.core/map is unconfirmed");
+            return self.unchecked_form(
+                head.span,
+                &format!("Standard clojure.core/{name} is unconfirmed"),
+            );
         }
         self.with_callback_choice(callback, env, |checker, selected, scope| {
             let callable = checker.prepare_callable(selected, scope);
@@ -31,26 +60,39 @@ impl Checker<'_> {
                 checker.call_prepared(&callable, Vec::new(), span, scope, false);
                 return Value::new(Type::Never);
             }
+            if operation == LazyTransform::Keep && inputs.len() > 1 {
+                checker.call_prepared(&callable, Vec::new(), span, scope, false);
+                checker.error(
+                    "PNX2554",
+                    span,
+                    "keep expects a callback and at most one collection",
+                );
+                checker.arity_error();
+                return Value::new(Type::Never);
+            }
             if inputs.is_empty() {
                 checker.call_prepared(&callable, Vec::new(), span, scope, false);
                 return checker.unchecked_form(
                     span,
-                    "Type analysis for an unapplied map transducer is unavailable",
+                    &format!("Type analysis for an unapplied {name} transducer is unavailable"),
                 );
             }
             // Constructing the lazy sequence evaluates the operands, but does
             // not traverse them or invoke the callback.
             let enclosing = checker.throws.take();
             let result = checker
-                .fixed_lazy_map(&callable, &inputs, sources, span, scope)
-                .unwrap_or_else(|| checker.lazy_map_items(&callable, inputs, span, scope));
+                .fixed_lazy_transform(operation, &callable, &inputs, sources, span, scope)
+                .unwrap_or_else(|| {
+                    checker.lazy_transform_items(operation, &callable, inputs, span, scope)
+                });
             checker.throws = enclosing;
             result
         })
     }
 
-    fn fixed_lazy_map(
+    fn fixed_lazy_transform(
         &mut self,
+        operation: LazyTransform,
         callable: &PreparedCallable<'_, '_>,
         inputs: &[(Value, Span)],
         sources: &[Form],
@@ -72,14 +114,12 @@ impl Checker<'_> {
         if name != CORE_VECTOR && !(name == CORE_IDENTITY && inputs.len() == 1) {
             return None;
         }
-        let result = self.transform_fixed_vectors(
-            callable,
-            inputs,
-            sources,
-            VectorOperation::Map,
-            span,
-            env,
-        )?;
+        let operation = match operation {
+            LazyTransform::Map => VectorOperation::Map,
+            LazyTransform::Keep => VectorOperation::Keep,
+        };
+        let result =
+            self.transform_fixed_vectors(callable, inputs, sources, operation, span, env)?;
         let Type::Tuple(items) = result.known else {
             return Some(result);
         };
@@ -94,8 +134,9 @@ impl Checker<'_> {
         Some(sequence)
     }
 
-    fn lazy_map_items(
+    fn lazy_transform_items(
         &mut self,
+        operation: LazyTransform,
         callable: &PreparedCallable<'_, '_>,
         inputs: Vec<(Value, Span)>,
         span: Span,
@@ -112,9 +153,12 @@ impl Checker<'_> {
             .map(|(input, source)| {
                 if input.unproven_tuple_traversal() {
                     unsupported = true;
-                    return (self.unchecked_tuple_traversal("map", source), source);
+                    return (
+                        self.unchecked_tuple_traversal(operation.name(), source),
+                        source,
+                    );
                 }
-                let seq = self.map_source_seq(&input.known, source);
+                let seq = self.lazy_source_seq(operation.name(), &input.known, source);
                 lengths_known &= !matches!(seq, Type::Never | Type::Unknown);
                 let source_lengths = input.known.length_bounds();
                 let traversal_lengths = seq.length_bounds();
@@ -145,28 +189,31 @@ impl Checker<'_> {
         } else {
             item.known
         };
-        let lengths = if !lengths_known || unsupported || element == Type::Never {
-            LengthBounds::UNBOUNDED
+        if !lengths_known || unsupported || element == Type::Never {
+            lengths = LengthBounds::UNBOUNDED;
+        }
+        let element = if operation == LazyTransform::Keep && nil_part(&element) != Type::Never {
+            let kept = element.without_nil();
+            lengths.min = 0;
+            if kept == Type::Never {
+                lengths.max = Some(0);
+            }
+            kept
         } else {
-            lengths
+            element
         };
-        // A completed traversal emits one value per step up to the shortest input.
-        let results = nonempty_sequence(element, lengths);
-        let ty = if lengths.min == 0 {
-            Type::union([Type::empty_seq(), results])
-        } else {
-            results
-        };
-        Value::with_notes(ty, item.notes)
+        bounded_sequence_value(element, lengths, item.notes)
     }
 
-    fn map_source_seq(&mut self, ty: &Type, source: Span) -> Type {
+    fn lazy_source_seq(&mut self, name: &str, ty: &Type, source: Span) -> Type {
         match ty {
-            Type::Union(parts) => {
-                Type::union(parts.iter().map(|part| self.map_source_seq(part, source)))
-            }
+            Type::Union(parts) => Type::union(
+                parts
+                    .iter()
+                    .map(|part| self.lazy_source_seq(name, part, source)),
+            ),
             Type::Parameter(parameter) if let Some(upper) = &parameter.upper => {
-                self.map_source_seq(upper, source)
+                self.lazy_source_seq(name, upper, source)
             }
             Type::Nil
             | Type::Never
@@ -184,11 +231,14 @@ impl Checker<'_> {
             | Type::Map(_)
             | Type::Set(_)
             | Type::String
-            | Type::Str(_) => self.seq_type(ty, "map", source),
-            other if definitely_not_seqable(other) => self.seq_type(ty, "map", source),
+            | Type::Str(_) => self.seq_type(ty, name, source),
+            other if definitely_not_seqable(other) => self.seq_type(ty, name, source),
             _ => {
-                self.unchecked_form(source, "map traversal for this source type is unchecked")
-                    .known
+                self.unchecked_form(
+                    source,
+                    &format!("{name} traversal for this source type is unchecked"),
+                )
+                .known
             }
         }
     }

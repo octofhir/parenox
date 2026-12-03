@@ -370,7 +370,11 @@ fn dedupe_skips_initial(item: &Type) -> Option<bool> {
         .or_else(|| (item.known_intersection(&initial) == Some(Type::Never)).then_some(false))
 }
 
-fn bounded_sequence_value(element: Type, lengths: LengthBounds, notes: Vec<String>) -> Value {
+pub(super) fn bounded_sequence_value(
+    element: Type,
+    lengths: LengthBounds,
+    notes: Vec<String>,
+) -> Value {
     let result = if lengths.max == Some(0) {
         Type::empty_seq()
     } else if lengths.min == 0 {
