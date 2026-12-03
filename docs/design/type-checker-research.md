@@ -1272,3 +1272,21 @@ type on hover and updates it after an unsaved initializer edit.
 Over 40 alternating release runs per build and project, median analyzer
 time moved from 187.18 to 185.75 ms on Clojure LSP and from 82.83 to
 83.13 ms on Malli.
+
+## Local references in JVM calls
+
+Go to Definition and Find References follow the receiver and written
+arguments of JVM member forms, including nested member syntax.
+A bare dotted operator uses that scope when the source and referral
+information establish that it is JVM shorthand. A referred macro
+keeps its own argument scope.
+
+In the stdio editor probe, Go to Definition on `input` in
+`(.read input)` resolves to the binding in `with-open`. Find References
+returns both the binding and the receiver, including after an unsaved
+initializer edit.
+
+In seven alternating pairs of 100,000 stdio definition requests, the
+median whole-process time was 0.71 s with null results and 0.80 s when
+each request returned the resource binding. Both measurements include
+startup, the initial document check and response serialization.

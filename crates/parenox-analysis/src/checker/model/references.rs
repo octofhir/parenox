@@ -815,7 +815,11 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
         }
         match symbol {
             "quote" => return,
-            "." if matches!(self.purpose, Purpose::Check { .. }) => {
+            "." if matches!(
+                self.purpose,
+                Purpose::Check { .. } | Purpose::Collect(_) | Purpose::Navigate { .. }
+            ) =>
+            {
                 if let Some((receiver, _, arguments)) = dot_form(args) {
                     self.forms(std::slice::from_ref(receiver));
                     self.forms(arguments);
@@ -851,6 +855,12 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
             "try" => return self.try_body(args),
             "let*" | "loop*" => return self.bindings(args, symbol),
             "fn*" => return self.function(args, head.span, true),
+            _ if matches!(self.purpose, Purpose::Collect(_) | Purpose::Navigate { .. })
+                && jvm_member_shorthand(symbol)
+                && self.shorthand_has_jvm_operands(symbol, args.len()) =>
+            {
+                return self.forms(args);
+            }
             _ if self.completing_locals() && special_callee(symbol) => return,
             _ => {}
         }
@@ -922,6 +932,17 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
             }
         }
         self.source_call(symbol, (namespace, local), span, args, 0);
+    }
+
+    fn shorthand_has_jvm_operands(&mut self, symbol: &str, arity: usize) -> bool {
+        // A source or referred macro can claim a dotted operator.
+        self.names.all_refers.is_empty()
+            && !self.names.names.refers.contains_key(symbol)
+            && !self.top_level_names.contains(symbol)
+            && matches!(
+                (self.resolve)(self.names.namespace(), symbol, arity),
+                ProjectCall::Missing
+            )
     }
 
     // Returns whether the source target is known to take an ordinary argument list.
