@@ -112,6 +112,94 @@ fn check(body: &str) -> Report {
 }
 
 #[test]
+fn composed_mapping_transducers_preserve_vector_positions_and_map_entries() {
+    let report = check(
+        r#"(defn positions
+              {:t/sig '[:-> (s/tuple (s/tuple #{0} #{2}) (s/tuple #{1} #{5}))]}
+              []
+              (into [] (comp (map inc) (map-indexed vector)) [1 4]))
+           (defn separates-false-and-nil
+             {:t/sig '[:-> (s/tuple (s/tuple #{0} nil?) (s/tuple #{1} #{false}))]}
+             []
+             (into [] (comp (map identity) (map-indexed vector)) [nil false]))
+           (defn parser-name {:t/sig '[:-> #{"right"}]} []
+             (get (into {} (comp (map name) (map-indexed vector)) [:left :right]) 1))
+           (defn empty-input {:t/sig '[:-> #{0}]} []
+             (count (into [] (comp (map false) (map-indexed vector)) nil)))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn composed_mapping_transducers_run_each_positions_stages_before_advancing() {
+    let report = check(
+        r#"(defn first-step {:t/sig '[:-> #{:first}]} []
+              (try
+                (into []
+                      (comp
+                        (map (fn [x] (if (= x 0) x (throw (ex-info "later" {:stage :later})))))
+                        (map (fn [_] (throw (ex-info "first" {:stage :first})))))
+                      [0 1])
+                (catch clojure.lang.ExceptionInfo e (:stage (ex-data e)))))
+           (defn prepare-before-source {:t/sig '[:-> #{:prepare}]} []
+             (try
+               (into []
+                     (comp
+                       (map (do (throw (ex-info "prepare" {:stage :prepare})) identity))
+                       (map-indexed vector))
+                     (throw (ex-info "source" {:stage :source})))
+               (catch clojure.lang.ExceptionInfo e (:stage (ex-data e)))))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn composed_mapping_requires_ordinary_sources_and_reports_written_arguments() {
+    let unsupported = check(
+        r#"(defn open {:t/sig '[(s/tuple number?) :-> t/any]} [input]
+             (into [] (comp (map inc) (map-indexed vector)) input))"#,
+    );
+    assert!(!unsupported.complete, "{unsupported:#?}");
+    assert!(unsupported.diagnostics.iter().any(|finding| {
+        finding.code == "PNX9001" && finding.message.contains("fixed ordinary vector")
+    }));
+
+    let source = r#"(ns demo)
+      (defn wrong {:t/sig '[:-> t/any]} []
+        (into [] (comp (map inc) (map-indexed vector)) ["actual"]))"#;
+    let report = Session::default().check("vectors.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        r#""actual""#
+    );
+}
+
+#[test]
+fn deeply_nested_composed_mappings_fit_on_a_checker_thread() {
+    let nested = 120;
+    let expression = format!(
+        "{}[7]{}",
+        "(into [] (comp (map identity)) ".repeat(nested),
+        ")".repeat(nested)
+    );
+    let report = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            check(&format!(
+                "(defn f {{:t/sig '[:-> #{{7}}]}} [] (first {expression}))"
+            ))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
 fn checks_vector_pipelines_and_narrows_elements_with_core_predicates() {
     let report = Session::default().check("vectors.clj", include_str!("../examples/vectors.clj"));
     assert!(report.ok && report.complete, "{report:#?}");

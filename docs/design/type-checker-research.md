@@ -1311,3 +1311,22 @@ remain the same.
 Across 40 alternating release runs per build, median analyzer time
 moved from 190.50 to 189.90 ms on Clojure LSP and from 81.42 to
 81.14 ms on Malli.
+
+## Composed mapping transducers
+
+`into []` and `into {}` check compositions of stock `map` and
+`map-indexed` transducers over a fixed ordinary vector, list or nil.
+The checker evaluates the callback expressions before the collection
+and runs all stages for each item in order. A throwing callback ends
+the traversal. Numeric map keys and fixed vector positions retain
+their types.
+
+An editor fixture follows the parser-building pattern in Malli with
+`(into {} (comp (map name) (map-indexed vector)) [:left :right])`.
+Hover shows `{0: "left", 1: "right"}`. Replacing `:right` with `7`
+in the unsaved buffer reports the bad argument on that number.
+
+Full body checks on the two pinned projects produced the same findings
+and coverage. In 40 alternating release runs per build, median analyzer
+time moved from 196.07 to 192.47 ms on Clojure LSP and from 79.00
+to 78.12 ms on Malli.

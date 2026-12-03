@@ -1,4 +1,6 @@
 //! Contextual calls over eager Clojure collection inputs.
+mod transducers;
+
 use super::super::{
     Checker, Env, LiteralContainer, Value, exact_set_member, flow::has_closed_scalar_class,
     flow::narrow_by_type, literal_vector_value, maps::copy_map_fields, nil_part,
@@ -596,10 +598,16 @@ impl Checker<'_> {
         let Kind::List(form) = &transducer.kind else {
             return None;
         };
-        let [operator, callback] = form.as_slice() else {
+        let [operator, operands @ ..] = form.as_slice() else {
             return None;
         };
         let name = self.standard_core_name(operator, env)?;
+        if name == "clojure.core/comp" {
+            return self.collect_composed_mappings(target, operands, source, span, env);
+        }
+        let [callback] = operands else {
+            return None;
+        };
         let operation = match (&target.kind, name.as_str()) {
             (Kind::Vector(_), "clojure.core/take" | "clojure.core/drop") => {
                 return Some(self.collect_vector_slice(&name, target, callback, source, env));
