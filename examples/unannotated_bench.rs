@@ -1,5 +1,6 @@
 //! Compare complete body checks on the same snapshots across revisions.
 use std::error::Error;
+use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -26,6 +27,9 @@ struct Options {
     /// Edit one source contract used from only one of the generated files.
     #[arg(long, conflicts_with_all = ["pilot_report", "typed_arrays"])]
     contract_edit: bool,
+    /// Let the other generated namespaces read a separate contract from the same provider.
+    #[arg(long, requires = "contract_edit")]
+    shared_provider: bool,
     /// Alternate a real split limit edit and its restoration in one Session.
     #[arg(long, requires = "pilot_report", conflicts_with = "reports")]
     soak: bool,
@@ -69,12 +73,31 @@ fn generated(typed: bool) -> Sources {
         .collect()
 }
 
-fn with_provider(sources: &mut [(String, String)]) {
+const SETTING: &str = "(defn setting {:t/sig '[:-> int?]} [] 7)";
+
+fn with_provider(sources: &mut [(String, String)], shared: bool) {
     let (_, provider) = &mut sources[0];
-    *provider = "(ns calls-0)\n(defn setting {:t/sig '[:-> int?]} [] 7)\n".into();
-    let (_, consumer) = &mut sources[1];
-    *consumer = consumer.replacen("(ns calls-1)", "(ns calls-1 (:require [calls-0 :as p]))", 1);
-    consumer.push_str("(defn read-setting [] (inc (p/setting)))\n");
+    *provider = "(ns calls-0)\n".into();
+    if shared {
+        provider.push_str("(defn stable {:t/sig '[:-> int?]} [] 11)\n");
+    }
+    writeln!(provider, "{SETTING}").unwrap();
+
+    let consumers = if shared {
+        &mut sources[1..]
+    } else {
+        &mut sources[1..2]
+    };
+    for (index, (_, source)) in consumers.iter_mut().enumerate() {
+        let namespace = format!("calls-{}", index + 1);
+        *source = source.replacen(
+            &format!("(ns {namespace})"),
+            &format!("(ns {namespace} (:require [calls-0 :as p]))"),
+            1,
+        );
+        let accessed = if index == 0 { "setting" } else { "stable" };
+        writeln!(source, "(defn read-{accessed} [] (inc (p/{accessed})))").unwrap();
+    }
 }
 
 fn stable_report(report: &ProjectReport) -> Value {
@@ -401,7 +424,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => (generated(options.typed_arrays), 0),
     };
     if options.contract_edit {
-        with_provider(&mut sources);
+        with_provider(&mut sources, options.shared_provider);
     }
     let input: Vec<_> = sources
         .iter()
@@ -419,7 +442,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let edited = if is_pilot {
         before.replacen("\".cljd\"", "\".cljx\"", 1)
     } else if options.contract_edit {
-        "(ns calls-0)\n(defn setting {:t/sig '[:-> string?]} [] \"changed\")\n".into()
+        before.replacen(
+            SETTING,
+            "(defn setting {:t/sig '[:-> string?]} [] \"changed\")",
+            1,
+        )
     } else {
         before.replacen("[-5]", "[-7]", 1)
     };

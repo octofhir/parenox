@@ -1179,9 +1179,11 @@ impl Session {
         let core_in_extern_surface =
             mode == SnapshotMode::ExternSurface && namespaces.contains_key("clojure.core");
         if self.check_unannotated {
-            let changes = previous.as_deref().map_or(BodyInputChanges::All, |before| {
-                globals.body_input_changes(before)
-            });
+            let changes = previous
+                .as_deref()
+                .map_or_else(BodyInputChanges::all, |before| {
+                    globals.body_input_changes(before)
+                });
             // Invalidate even files not reported by this check and files
             // currently absent from the snapshot that may later reappear.
             for cache in self

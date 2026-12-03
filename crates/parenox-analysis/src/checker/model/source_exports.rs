@@ -20,36 +20,82 @@ impl Clone for SourceExports {
     }
 }
 
-pub(crate) enum SourceReads {
-    Names(BTreeSet<String>),
+pub(crate) struct SourceReads(Option<BTreeMap<String, NamespaceReads>>);
+
+enum NamespaceReads {
     All,
+    Vars(BTreeSet<String>),
 }
 
-pub(crate) enum BodyInputChanges {
-    All,
-    SourceExports(BTreeSet<String>),
+pub(crate) struct BodyInputChanges(Option<BTreeMap<String, NamespaceChange>>);
+
+enum NamespaceChange {
+    AddedOrRemoved,
+    Updated {
+        before: Arc<Exports>,
+        after: Arc<Exports>,
+    },
 }
 
 impl BodyInputChanges {
+    pub(crate) fn all() -> Self {
+        Self(None)
+    }
+
     pub(crate) fn invalidates(&self, reads: &SourceReads) -> bool {
-        match (self, reads) {
-            (Self::All, _) => true,
-            (Self::SourceExports(changed), SourceReads::All) => !changed.is_empty(),
-            (Self::SourceExports(changed), SourceReads::Names(names)) => {
-                !changed.is_disjoint(names)
+        let Some(changes) = &self.0 else {
+            return true;
+        };
+        let Some(namespaces) = &reads.0 else {
+            return !changes.is_empty();
+        };
+        changes.iter().any(|(namespace, change)| {
+            let Some(read) = namespaces.get(namespace) else {
+                return false;
+            };
+            match (change, read) {
+                (NamespaceChange::Updated { before, after }, NamespaceReads::Vars(names)) => {
+                    names.iter().any(|name| !after.same_var(before, name))
+                }
+                _ => true,
             }
-        }
+        })
     }
 }
 
 impl SourceExports {
     pub(super) fn get(&self, namespace: &str) -> Option<&Arc<Exports>> {
         if let Some(recorder) = &self.recorder
-            && let SourceReads::Names(names) = &mut *recorder.lock().unwrap()
-            && !names.contains(namespace)
+            && let Some(namespaces) = &mut recorder.lock().unwrap().0
         {
-            // A missing table or missing var can become available later.
-            names.insert(namespace.to_owned());
+            match namespaces.get_mut(namespace) {
+                Some(read) => *read = NamespaceReads::All,
+                None => {
+                    namespaces.insert(namespace.to_owned(), NamespaceReads::All);
+                }
+            }
+        }
+        self.tables.get(namespace)
+    }
+
+    /// Records a single Var dependency. Callers must consult only that Var
+    /// in the returned table. Missing definitions are dependencies as well.
+    pub(super) fn get_var(&self, namespace: &str, qualified: &str) -> Option<&Arc<Exports>> {
+        if let Some(recorder) = &self.recorder
+            && let Some(namespaces) = &mut recorder.lock().unwrap().0
+        {
+            match namespaces.get_mut(namespace) {
+                Some(NamespaceReads::Vars(names)) if !names.contains(qualified) => {
+                    names.insert(qualified.to_owned());
+                }
+                None => {
+                    namespaces.insert(
+                        namespace.to_owned(),
+                        NamespaceReads::Vars(BTreeSet::from([qualified.to_owned()])),
+                    );
+                }
+                _ => {}
+            }
         }
         self.tables.get(namespace)
     }
@@ -65,34 +111,40 @@ impl SourceExports {
 
     fn record_all(&self) {
         if let Some(recorder) = &self.recorder {
-            *recorder.lock().unwrap() = SourceReads::All;
+            recorder.lock().unwrap().0 = None;
         }
     }
 
     pub(super) fn begin_recording(&mut self) {
         debug_assert!(self.recorder.is_none());
-        self.recorder = Some(Mutex::new(SourceReads::Names(BTreeSet::new())));
+        self.recorder = Some(Mutex::new(SourceReads(Some(BTreeMap::new()))));
     }
 
     pub(super) fn end_recording(&mut self) -> SourceReads {
         self.recorder.take().unwrap().into_inner().unwrap()
     }
 
-    pub(super) fn changes(&self, before: &Self) -> BTreeSet<String> {
+    pub(super) fn changes(&self, before: &Self) -> BodyInputChanges {
         if self.tables == before.tables {
-            return BTreeSet::new();
+            return BodyInputChanges(Some(BTreeMap::new()));
         }
-        self.tables
-            .iter()
-            .filter(|(namespace, current)| before.tables.get(*namespace) != Some(*current))
-            .map(|(namespace, _)| namespace)
-            .chain(
-                before
-                    .tables
-                    .keys()
-                    .filter(|name| !self.tables.contains_key(*name)),
-            )
-            .cloned()
-            .collect()
+        let mut changes = BTreeMap::new();
+        for (namespace, after) in &self.tables {
+            let change = match before.tables.get(namespace) {
+                Some(old) if old == after => continue,
+                Some(old) => NamespaceChange::Updated {
+                    before: old.clone(),
+                    after: after.clone(),
+                },
+                None => NamespaceChange::AddedOrRemoved,
+            };
+            changes.insert(namespace.clone(), change);
+        }
+        for namespace in before.tables.keys() {
+            if !self.tables.contains_key(namespace) {
+                changes.insert(namespace.clone(), NamespaceChange::AddedOrRemoved);
+            }
+        }
+        BodyInputChanges(Some(changes))
     }
 }

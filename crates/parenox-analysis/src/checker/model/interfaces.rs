@@ -25,6 +25,15 @@ impl VarInventory {
     pub(super) fn is_incomplete(&self) -> bool {
         matches!(self, Self::Incomplete)
     }
+
+    fn same_var(&self, previous: &Self, local: &str) -> bool {
+        match (self, previous) {
+            (Self::Complete(current), Self::Complete(before)) => {
+                current.contains(local) == before.contains(local)
+            }
+            _ => self == previous,
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -39,6 +48,19 @@ pub(super) struct Exports {
 }
 
 impl Exports {
+    pub(super) fn same_var(&self, previous: &Self, qualified: &str) -> bool {
+        let (_, local) = qualified.split_once('/').expect("qualified Var name");
+        self.functions.get(qualified) == previous.functions.get(qualified)
+            && self.literals.get(qualified) == previous.literals.get(qualified)
+            && self.unchecked_functions.get(qualified)
+                == previous.unchecked_functions.get(qualified)
+            && self.macros.get(qualified) == previous.macros.get(qualified)
+            && self.private_vars.contains(qualified) == previous.private_vars.contains(qualified)
+            && self.ordinary_dotted_functions.contains(qualified)
+                == previous.ordinary_dotted_functions.contains(qualified)
+            && self.var_inventory.same_var(&previous.var_inventory, local)
+    }
+
     pub(super) fn unchecked_arities(&self, qualified: &str) -> Option<&[Arity]> {
         Some(
             &self
@@ -110,7 +132,7 @@ impl Globals {
         let Some((namespace, _)) = qualified.split_once('/') else {
             return false;
         };
-        self.exports.get(namespace).map_or_else(
+        self.exports.get_var(namespace, qualified).map_or_else(
             || self.project_namespaces.contains(namespace),
             |source| source.macros.contains_key(qualified),
         ) || matches!(

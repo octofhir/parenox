@@ -186,9 +186,9 @@ impl Globals {
             && *root_writes == before.root_writes
             && *externs == before.externs;
         if same_untracked_inputs {
-            BodyInputChanges::SourceExports(exports.changes(&before.exports))
+            exports.changes(&before.exports)
         } else {
-            BodyInputChanges::All
+            BodyInputChanges::all()
         }
     }
 
@@ -279,7 +279,7 @@ impl Globals {
     fn declared_value(&self, name: &str) -> Option<DeclaredValue<'_>> {
         let (namespace, _) = name.split_once('/')?;
         visible_value(
-            self.exports.get(namespace).map(Arc::as_ref),
+            self.exports.get_var(namespace, name).map(Arc::as_ref),
             || {
                 self.externs
                     .as_ref()
@@ -1111,17 +1111,14 @@ impl Model {
             // The default runtime namespace can have startup mappings.
             return None;
         }
-        let source = globals.exports.get(namespace)?;
+        let qualified = format!("{namespace}/{local}");
+        let source = globals.exports.get_var(namespace, &qualified)?;
         let externs = globals
             .externs
             .as_ref()
             .and_then(|table| table.namespaces.get(namespace));
-        proves_missing_var(
-            Some(source),
-            externs.map(Arc::as_ref),
-            &format!("{namespace}/{local}"),
-        )
-        .then(|| Diagnostic::new("PNX2304", span, format!("Could not resolve Var {name}")))
+        proves_missing_var(Some(source), externs.map(Arc::as_ref), &qualified)
+            .then(|| Diagnostic::new("PNX2304", span, format!("Could not resolve Var {name}")))
     }
 
     pub(super) fn declared_value<'a>(
@@ -1204,7 +1201,7 @@ impl Model {
         let (namespace, _) = referred.split_once('/')?;
         globals
             .exports
-            .get(namespace)?
+            .get_var(namespace, referred)?
             .ordinary_dotted_functions
             .get(referred)
             .map(String::as_str)

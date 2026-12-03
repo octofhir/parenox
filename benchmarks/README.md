@@ -642,6 +642,16 @@ and report the same new argument error after the edit. The controls
 also produce identical reports. Tracking adds some work on a cold
 check; the change targets latency after source contract edits.
 
+With `--contract-edit --shared-provider`, all 511 consumers read the
+same namespace. One reads the changed signature and 510 read a
+different Var. Compared with namespace-level tracking at `47d66a9`,
+tracking individual Vars rechecks 34 of 16,865 bodies instead of
+16,864. Across three alternating pairs of 10 checks per phase on
+macOS arm64 with Corretto 22.0.1 class metadata, the median of the
+per-run medians was 135.41 → 138.58 ms cold, 11.69 → 11.74 ms warm,
+and 101.13 → 12.20 ms after the edit. All three pairs produced
+identical findings and coverage, including the new argument error.
+
 ### Integrated revision against `f05e543`
 
 A clean build of `f05e543` and the integrated revision ran four alternating

@@ -1076,9 +1076,10 @@ show a faster repeat check and body-only edit with identical diagnostics
 and coverage. An EDN extern, spec, runtime load graph, modeled root
 write, or classpath change still invalidates all cached unannotated
 bodies. For changes to published source interfaces alone, the body
-pass records which namespace tables it read, including misses. An
-edit only invalidates a file if its lookups could change. If a
-query reads all the tables, it still uses the full fallback.
+pass records which Vars it read, including lookups that found no
+declaration. An edit only invalidates a file if its lookups could
+change. A wildcard refer depends on the namespace's exports as a
+whole. Queries that read all the tables depend on all of them.
 Rebuilt models publish their new interfaces before this comparison,
 so a re-exported alias invalidates consumers of the alias as well.
 
@@ -1088,8 +1089,9 @@ from `int?` to `string?`. Only one consumer uses the contract. The
 checker keeps all 16,354 bodies in scope, with identical diagnostics
 to the earlier cache and to a fresh check. The edit rechecks 34
 bodies instead of 16,354 and still reports the new argument error
-at the consumer. Reuse is per file and namespace, not per function
-or Var.
+at the consumer. Add `--shared-provider` to make all 511 consumers
+use the same provider. The cache keeps checks for the 510 files
+that only read its unchanged Var. Results are cached per file.
 
 ## Destructuring after narrowing a sibling field
 

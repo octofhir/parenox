@@ -97,6 +97,66 @@ fn a_changed_provider_invalidates_even_a_consumer_not_checked_in_that_snapshot()
 }
 
 #[test]
+fn changing_one_export_reuses_bodies_that_read_another_export() {
+    let provider = Source {
+        source: "(ns provider) (def stable 11) (def setting 7)",
+        ..PROVIDER
+    };
+    let other = Source {
+        path: "other.clj",
+        source: "(ns other (:require [provider :as p]))
+                 (defn read-stable [] (inc p/stable))",
+    };
+    let mut incremental = session();
+    let initial = incremental.check_project(&[provider, CONSUMER, other], None);
+    assert!(!has_error(&initial, CONSUMER.path));
+    assert!(!has_error(&initial, other.path));
+
+    let edited = Source {
+        source: r#"(ns provider) (def stable 11) (def setting "wrong")"#,
+        ..provider
+    };
+    let changed = [edited, CONSUMER, other];
+    let report = incremental.check_project(&changed, None);
+    assert!(has_error(&report, CONSUMER.path));
+    assert!(!has_error(&report, other.path));
+    assert_eq!(report.stats.checked_functions, 1);
+    assert_eq!(report.stats.reused_functions, 1);
+    assert_eq!(
+        findings(&report),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
+fn wildcard_refers_recheck_when_a_previously_unbound_name_becomes_visible() {
+    let provider = Source {
+        source: "(ns provider) (def stable 11)",
+        ..PROVIDER
+    };
+    let consumer = Source {
+        source: "(ns consumer (:require [provider :refer :all]))
+                 (defn read-setting [] (inc setting))",
+        ..CONSUMER
+    };
+    let mut incremental = session();
+    let initial = incremental.check_project(&[provider, consumer], None);
+    assert!(!has_error(&initial, consumer.path));
+
+    let edited = Source {
+        source: r#"(ns provider) (def stable 11) (def setting "wrong")"#,
+        ..provider
+    };
+    let changed = [edited, consumer];
+    let report = incremental.check_project(&changed, None);
+    assert!(has_error(&report, consumer.path));
+    assert_eq!(
+        findings(&report),
+        findings(&session().check_project(&changed, None))
+    );
+}
+
+#[test]
 fn an_edited_source_contract_rechecks_consumers_of_a_republished_alias() {
     let provider = Source {
         source: "(ns provider) (defn setting {:t/sig '[:-> int?]} [] 7)",

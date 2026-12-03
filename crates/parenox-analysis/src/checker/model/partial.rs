@@ -50,6 +50,10 @@ impl Declarations {
         source: &str,
         checked_methods: &BTreeSet<usize>,
     ) -> CheckedMethodBodies {
+        // New public Vars can change how an existing unqualified name resolves.
+        for namespace in &self.all_refers {
+            globals.exports.get(namespace);
+        }
         let mut checked = CheckedMethodBodies::default();
         let mut first_method = None;
         let mut method_count = 0;
@@ -307,7 +311,7 @@ impl Model {
         // An extern alone cannot make a known macro's arguments eager.
         let Some(arities) = globals
             .exports
-            .get(namespace)
+            .get_var(namespace, &origin.name)
             .filter(|_| origin.kind == ContractKind::Extern)
             .and_then(|exports| exports.unchecked_arities(&origin.name))
         else {
