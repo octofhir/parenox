@@ -1347,3 +1347,17 @@ Replacing the second nil with `:inserted` in the buffer adds
 Both pinned projects retained the same findings and coverage. Over 40
 alternating release runs, median analyzer time moved from 153.47 to
 153.96 ms on Clojure LSP and from 64.16 to 63.86 ms on Malli.
+
+### Ordering bounded integers
+
+The four core ordering operators compare closed bounds when both operands
+are JVM fixed-precision integers. For an index in `[0, 2)`,
+`(< index 2)` is true and `(> index 1)` is false. When the bounds allow
+both outcomes, the result remains Boolean. Direct calls and known
+`apply` spreads share the same inference. Operands still evaluate eagerly,
+and the comparison itself stops after the first false pair.
+
+The expected values in the bounded-ordering fixture agree with Clojure
+1.13.0-alpha11. Both pinned projects produced the same findings and
+coverage in 40 alternating release runs. Median analyzer time moved from
+162.08 to 161.51 ms on Clojure LSP and from 63.80 to 63.74 ms on Malli.

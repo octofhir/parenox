@@ -100,6 +100,45 @@ fn a_failed_direct_comparison_stops_before_later_forms() {
 }
 
 #[test]
+fn integer_intervals_prove_ordering_for_direct_and_prepared_calls() {
+    let report = check(
+        r#"
+(defn below {:t/sig '[(s/int-in 0 2) :-> #{true}]} [index]
+  (< index 2 3))
+(defn above {:t/sig '[(s/int-in 0 2) :-> #{false}]} [index]
+  (> index 1))
+(defn ordered {:t/sig '[(s/int-in 2 4) (s/int-in 4 7) :-> #{true}]} [a b]
+  (<= a b))
+(defn applied {:t/sig '[(s/int-in 0 2) :-> #{true}]} [index]
+  (apply >= [1 index]))
+(defn wide {:t/sig '[(s/int-in 0 2) :-> #{true}]} [index]
+  (< -9223372036854775808 index 9223372036854775807))
+(defn impossible-comparison {:t/sig '[(s/int-in 0 2) :-> #{false}]} [index]
+  (apply < [index 0 "unreached comparison"]))
+(defn eager-operands {:t/sig '[(s/int-in 0 2) :-> #{:operand}]} [index]
+  (try (< index 0 (throw (ex-info "operand" {})))
+       (catch ExceptionInfo _ :operand)))
+"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn overlapping_integer_intervals_still_allow_both_results() {
+    let report = check(
+        r#"
+(defn overlap {:t/sig '[(s/int-in 0 2) (s/int-in 1 3) :-> #{true}]} [left right]
+  (< left right))
+"#,
+    );
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("Boolean"));
+}
+
+#[test]
 fn unary_numeric_failures_preserve_only_the_actual_exception_path() {
     let report = check(
         r#"

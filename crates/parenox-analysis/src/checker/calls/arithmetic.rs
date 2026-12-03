@@ -155,6 +155,29 @@ pub(super) fn integer_comparison(name: &str) -> Option<fn(i64, i64) -> bool> {
     }
 }
 
+fn fixed_comparison_result(
+    left: &Type,
+    right: &Type,
+    compare: fn(i64, i64) -> bool,
+) -> Option<bool> {
+    let left_exact = left.exact_long_value();
+    let right_exact = right.exact_long_value();
+    if let (Some(left), Some(right)) = (left_exact, right_exact) {
+        return Some(compare(left, right));
+    }
+    let bounds = |ty: &Type, exact: Option<i64>| {
+        exact.map(|value| (value, value)).or_else(|| {
+            let (min, max) = ty.integer_i32_bounds()?;
+            Some((i64::from(min), i64::from(max)))
+        })
+    };
+    let (left_min, left_max) = bounds(left, left_exact)?;
+    let (right_min, right_max) = bounds(right, right_exact)?;
+    // Each supported ordering is monotone in both integer operands.
+    let result = compare(left_min, right_max);
+    (result == compare(left_max, right_min)).then_some(result)
+}
+
 impl Checker<'_> {
     pub(super) fn numeric_arithmetic(&mut self, name: &str, args: &[(Value, Span)]) -> Value {
         if matches!(name, "clojure.core/+" | "clojure.core/*")
@@ -228,14 +251,10 @@ impl Checker<'_> {
         let mut may_short_circuit = false;
         for pair in args.windows(2) {
             if pair.iter().all(|(value, _)| value.known.subtype_of(&fixed)) {
-                if let (Some(left), Some(right)) = (
-                    pair[0].0.known.exact_long_value(),
-                    pair[1].0.known.exact_long_value(),
-                ) {
-                    if !compare(left, right) {
-                        return Value::new(Type::Bool(false));
-                    }
-                    continue;
+                match fixed_comparison_result(&pair[0].0.known, &pair[1].0.known, compare) {
+                    Some(true) => continue,
+                    Some(false) => return Value::new(Type::Bool(false)),
+                    None => {}
                 }
             } else {
                 let mut invalid = false;
