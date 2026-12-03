@@ -20,9 +20,21 @@ const MAX_VECTOR_TRANSFORM_STEPS: usize = 128;
 #[derive(Clone, Copy)]
 pub(super) enum VectorOperation<'form> {
     Map,
+    MapIndexed,
     Filter(&'form Form),
     Keep,
+    KeepIndexed,
     MapEntries,
+}
+
+impl VectorOperation<'_> {
+    fn indexed(self) -> bool {
+        matches!(self, Self::MapIndexed | Self::KeepIndexed)
+    }
+
+    fn removes_nil(self) -> bool {
+        matches!(self, Self::Keep | Self::KeepIndexed)
+    }
 }
 
 struct FixedVector<'a> {
@@ -593,10 +605,16 @@ impl Checker<'_> {
                 return Some(self.collect_vector_slice(&name, target, callback, source, env));
             }
             (Kind::Vector(items), "clojure.core/map") if items.is_empty() => VectorOperation::Map,
+            (Kind::Vector(items), "clojure.core/map-indexed") if items.is_empty() => {
+                VectorOperation::MapIndexed
+            }
             (Kind::Vector(items), "clojure.core/filter") if items.is_empty() => {
                 VectorOperation::Filter(callback)
             }
             (Kind::Vector(items), "clojure.core/keep") if items.is_empty() => VectorOperation::Keep,
+            (Kind::Vector(items), "clojure.core/keep-indexed") if items.is_empty() => {
+                VectorOperation::KeepIndexed
+            }
             (_, "clojure.core/map") if empty_map_destination(target) => VectorOperation::MapEntries,
             _ => return None,
         };
@@ -910,7 +928,8 @@ impl Checker<'_> {
         let check_arguments = matches!(&callable.kind, Callable::Value(value)
             if matches!(value.known, Type::Function(_) | Type::Union(_)))
             && vectors.iter().any(|vector| vector.literal.is_some());
-        let mut projected = check_arguments.then(|| Vec::with_capacity(vectors.len()));
+        let argument_count = vectors.len() + usize::from(operation.indexed());
+        let mut projected = check_arguments.then(|| Vec::with_capacity(argument_count));
         let mut output = Vec::with_capacity(count);
         let mut map = matches!(operation, VectorOperation::MapEntries).then(empty_map_value);
         let mut exact_positions = true;
@@ -927,20 +946,25 @@ impl Checker<'_> {
             if let Some(projected) = &mut projected {
                 projected.clear();
             }
-            let args: Vec<_> = vectors
-                .iter()
-                .map(|vector| {
-                    let mut value =
-                        Value::with_notes(vector.items[index].clone(), vector.notes.to_vec());
-                    value.literal_container = vector.container.position_child(index).cloned();
-                    let form = vector.literal.map(|forms| &forms[index]);
-                    if let Some(projected) = &mut projected {
-                        projected.push(form);
-                    }
-                    let span = form.map_or(vector.span, |form| form.span);
-                    (value, span)
-                })
-                .collect();
+            let mut args = Vec::with_capacity(argument_count);
+            if operation.indexed() {
+                let ordinal = i32::try_from(index).expect("vector callback step limit");
+                args.push((Value::new(Type::Integer(ordinal)), callable.span));
+                if let Some(projected) = &mut projected {
+                    projected.push(None);
+                }
+            }
+            args.extend(vectors.iter().map(|vector| {
+                let mut value =
+                    Value::with_notes(vector.items[index].clone(), vector.notes.to_vec());
+                value.literal_container = vector.container.position_child(index).cloned();
+                let form = vector.literal.map(|forms| &forms[index]);
+                if let Some(projected) = &mut projected {
+                    projected.push(form);
+                }
+                let span = form.map_or(vector.span, |form| form.span);
+                (value, span)
+            }));
             let selection = match operation {
                 VectorOperation::Filter(form) => Some((form, args[0].0.clone())),
                 _ => None,
@@ -969,9 +993,7 @@ impl Checker<'_> {
                 item.narrow(kept);
                 output.push(item);
             } else {
-                if matches!(operation, VectorOperation::Keep)
-                    && nil_part(&result.known) != Type::Never
-                {
+                if operation.removes_nil() && nil_part(&result.known) != Type::Never {
                     let kept = narrow_by_type(&result.known, &Type::Nil, false);
                     if kept == Type::Never {
                         continue;

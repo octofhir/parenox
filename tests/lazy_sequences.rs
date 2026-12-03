@@ -188,6 +188,14 @@ fn indexed_lazy_callbacks_receive_the_index_before_the_item() {
             "(map-indexed vector [\"a\" \"b\"])",
             "(s/coll-of (s/tuple int? string?) :kind seq? :min-count 2 :max-count 2)",
         ),
+        (
+            "(first (map-indexed vector [:first :second]))",
+            "(s/tuple #{0} #{:first})",
+        ),
+        (
+            "(nth (keep-indexed vector [nil false]) 1)",
+            "(s/tuple #{1} #{false})",
+        ),
         ("(first (map-indexed (fn [index _] index) [:item]))", "#{0}"),
         (
             "(first (map-indexed (fn [index _] (nth [\"a\" \"b\"] index)) [:a :b]))",

@@ -416,6 +416,43 @@ fn into_keep_retains_false_and_narrows_optional_results() {
 }
 
 #[test]
+fn into_indexed_transducers_use_input_ordinals_and_evaluate_callbacks_eagerly() {
+    let report = check(
+        r#"
+(defn mapped {:t/sig '[:-> (s/tuple (s/tuple #{0} #{:a}) (s/tuple #{1} #{:b}))]} []
+  (into [] (map-indexed vector) [:a :b]))
+(defn kept {:t/sig '[:-> (s/tuple #{false} #{:tail})]} []
+  (into [] (keep-indexed (fn [index item] (when (odd? index) item))) [:skip false nil :tail]))
+(defn empty-source {:t/sig '[:-> #{:empty}]} []
+  (when (empty? (into [] (map-indexed (fn [index _] (subs index 1))) nil)) :empty))
+(defn thrown {:t/sig '[:-> #{:caught}]} []
+  (try (into [] (map-indexed (fn [_ _] (throw (ex-info "now" {})))) [:item])
+       (catch Exception _ :caught)))
+(defn reduced-value {:t/sig '[:-> #{true}]} []
+  (reduced? (first (into [] (keep-indexed (fn [_ item] (reduced item))) [:item]))))
+"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn indexed_transducer_argument_errors_point_to_the_written_element() {
+    let source = r#"(ns demo)
+(defn label {:t/sig '[int? string? :-> string?]} [index item] item)
+(defn example {:t/sig '[:-> t/any]} []
+  (into [] (map-indexed label) [:row]))"#;
+    let report = Session::default().check("demo.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        ":row"
+    );
+}
+
+#[test]
 fn repeated_conj_and_peek_keep_the_actual_reduction_positions() {
     let report = check(
         r#"

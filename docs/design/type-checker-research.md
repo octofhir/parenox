@@ -1182,10 +1182,19 @@ and its length can shrink. Construction checks operand evaluation separately
 from traversal. The single-argument calls report an analysis gap for the
 stateful transducer.
 
-`just pilot-diff-full` found identical diagnostics and coverage on Clojure
-LSP `1e93ac5` and Malli `91d3c1b`. Over 20 alternating runs per build and
-project, median analyzer time moved from 170.82 to 172.20 ms on Clojure LSP
-and from 75.04 to 75.15 ms on Malli.
+On a fixed ordinary vector, the stock `vector` callback gives the lazy
+result an exact index and value at each position. `into []` also checks a
+single `map-indexed` or `keep-indexed` transducer over a fixed ordinary
+vector or nil. Callback invocations run eagerly in this context. Filtering
+keeps the original input ordinals, and element errors point to the written
+element after the synthesized index.
+
+`just pilot-diff-full` found identical diagnostics and coverage for both
+changes on Clojure LSP `1e93ac5` and Malli `91d3c1b`. The direct-call
+support moved median analyzer time from 170.82 to 172.20 ms on Clojure LSP
+and from 75.04 to 75.15 ms on Malli over 20 alternating runs per project
+and build. The transducer and fixed-position changes moved those medians
+from 148.58 to 148.50 ms and from 62.97 to 62.52 ms over 40 runs each.
 The [pinned Clojure implementation](https://github.com/clojure/clojure/blob/clojure-1.13.0-alpha11/src/clj/clojure/core.clj#L7187-L7282)
 defines the callback order and nil filtering.
 

@@ -125,11 +125,6 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Option<Value> {
-        let operation = match operation {
-            LazyTransform::Map => VectorOperation::Map,
-            LazyTransform::Keep => VectorOperation::Keep,
-            LazyTransform::MapIndexed | LazyTransform::KeepIndexed => return None,
-        };
         let name = match &callable.kind {
             Callable::Builtin(name) => name.as_str(),
             Callable::Value(value) if matches!(value.known, Type::Function(_)) => value
@@ -142,9 +137,17 @@ impl Checker<'_> {
         };
         // These callbacks perform no user code when given the selected
         // arguments. Their fixed results can describe a deferred traversal.
-        if name != CORE_VECTOR && !(name == CORE_IDENTITY && inputs.len() == 1) {
+        if name != CORE_VECTOR
+            && !(name == CORE_IDENTITY && !operation.indexed() && inputs.len() == 1)
+        {
             return None;
         }
+        let operation = match operation {
+            LazyTransform::Map => VectorOperation::Map,
+            LazyTransform::MapIndexed => VectorOperation::MapIndexed,
+            LazyTransform::Keep => VectorOperation::Keep,
+            LazyTransform::KeepIndexed => VectorOperation::KeepIndexed,
+        };
         let result =
             self.transform_fixed_vectors(callable, inputs, sources, operation, span, env)?;
         let Type::Tuple(items) = result.known else {
