@@ -182,6 +182,57 @@ fn lazy_keep_checks_callback_inputs_and_reports_unsupported_standalone_transduce
 }
 
 #[test]
+fn indexed_lazy_callbacks_receive_the_index_before_the_item() {
+    for (expression, result) in [
+        (
+            "(map-indexed vector [\"a\" \"b\"])",
+            "(s/coll-of (s/tuple int? string?) :kind seq? :min-count 2 :max-count 2)",
+        ),
+        ("(first (map-indexed (fn [index _] index) [:item]))", "#{0}"),
+        (
+            "(first (map-indexed (fn [index _] (nth [\"a\" \"b\"] index)) [:a :b]))",
+            "string?",
+        ),
+        (
+            "(keep-indexed (fn [index item] (when (= index 1) item)) [nil false])",
+            "(s/coll-of #{false} :kind seq? :max-count 2)",
+        ),
+        ("(empty? (keep-indexed (fn [_ _] nil) [:item]))", "#{true}"),
+        (
+            "(empty? (map-indexed (fn [index _] (subs index 1)) nil))",
+            "#{true}",
+        ),
+        (
+            "(try (map-indexed (fn [_ _] (throw (ex-info \"late\" {}))) [:item])
+               (catch Exception _ :caught))",
+            "(s/coll-of int? :kind seq?)",
+        ),
+    ] {
+        let report = check(expression, result);
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn indexed_lazy_calls_check_invalid_arguments_and_report_transducer_gaps() {
+    for (expression, code) in [
+        (
+            "(map-indexed (fn [index _] (subs index 1)) [:item])",
+            "PNX2322",
+        ),
+        ("(keep-indexed vector [] [])", "PNX2554"),
+        ("(map-indexed vector)", "PNX9001"),
+        ("(keep-indexed vector)", "PNX9001"),
+    ] {
+        let report = check(expression, "t/any");
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{expression}: {report:#?}");
+        };
+        assert_eq!(finding.code, code, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
 fn keeps_only_strings_in_the_clojure_lsp_source_path_pipeline() {
     let report = Session::default().check("lazy_keep.clj", include_str!("fixtures/lazy_keep.clj"));
     assert!(report.ok && report.complete, "{report:#?}");

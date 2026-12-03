@@ -3,12 +3,12 @@ use parenox::{Session, Source};
 #[test]
 fn known_core_vars_without_a_model_report_a_coverage_gap() {
     let source = r#"
-        (ns demo (:refer-clojure :exclude [find-keyword] :rename {map-indexed indexed}))
+        (ns demo (:refer-clojure :exclude [find-keyword] :rename {rand-int random-int}))
         (defn use-core {:t/sig '[:-> any?]} []
-          [clojure.core/find-keyword (indexed :x [{:x 1}])])
+          [clojure.core/find-keyword (random-int 20)])
         (defn excluded {:t/sig '[:-> any?]} [] (find-keyword "a"))
         (defn shadowed {:t/sig '[:-> number?]} []
-          (let [indexed (fn [x] (inc x))] (indexed 10)))
+          (let [random-int (fn [x] (inc x))] (random-int 10)))
     "#;
     let report = Session::default().check("core.clj", source);
     assert!(!report.complete);
@@ -27,7 +27,7 @@ fn known_core_vars_without_a_model_report_a_coverage_gap() {
         findings,
         [
             ("PNX9001", "clojure.core/find-keyword"),
-            ("PNX9001", "indexed"),
+            ("PNX9001", "random-int"),
             ("PNX2304", "find-keyword"),
         ],
         "{report:#?}"

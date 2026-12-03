@@ -1171,3 +1171,20 @@ check 1,124 functions across 70 files, with 425 warnings. The
 [pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/jvm_time_projections.clj)
 also covers a nullable receiver, an interface implementation returning nil,
 and a conversion that throws on overflow.
+
+## Indexed lazy callbacks
+
+Direct `map-indexed` and `keep-indexed` calls check the callback with a
+zero-based JVM index followed by the source element. A bounded source gives
+the checker an upper limit for the index. Mapping preserves the source
+length on a normal traversal. Keeping drops nil results and retains false,
+and its length can shrink. Construction checks operand evaluation separately
+from traversal. The single-argument calls report an analysis gap for the
+stateful transducer.
+
+`just pilot-diff-full` found identical diagnostics and coverage on Clojure
+LSP `1e93ac5` and Malli `91d3c1b`. Over 20 alternating runs per build and
+project, median analyzer time moved from 170.82 to 172.20 ms on Clojure LSP
+and from 75.04 to 75.15 ms on Malli.
+The [pinned Clojure implementation](https://github.com/clojure/clojure/blob/clojure-1.13.0-alpha11/src/clj/clojure/core.clj#L7187-L7282)
+defines the callback order and nil filtering.

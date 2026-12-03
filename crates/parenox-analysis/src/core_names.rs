@@ -91,6 +91,7 @@ pub(crate) fn known_core_function(name: &str) -> bool {
             | "integer?"
             | "into"
             | "keep"
+            | "keep-indexed"
             | "key"
             | "keys"
             | "keyword"

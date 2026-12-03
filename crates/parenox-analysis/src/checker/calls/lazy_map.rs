@@ -1,4 +1,4 @@
-//! Deferred callbacks for clojure.core/map and clojure.core/keep.
+//! Deferred callbacks for map, keep and their indexed variants.
 use super::{
     CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
     call_returns, nil_part,
@@ -7,21 +7,47 @@ use super::{
 };
 use crate::ContractKind;
 use crate::reader::{Form, Span};
-use crate::types::{LengthBounds, Type};
+use crate::types::{IntegerClass, IntegerRange, IntegerType, LengthBounds, Type};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LazyTransform {
     Map,
+    MapIndexed,
     Keep,
+    KeepIndexed,
 }
 
 impl LazyTransform {
     fn name(self) -> &'static str {
         match self {
             Self::Map => "map",
+            Self::MapIndexed => "map-indexed",
             Self::Keep => "keep",
+            Self::KeepIndexed => "keep-indexed",
         }
     }
+
+    fn indexed(self) -> bool {
+        matches!(self, Self::MapIndexed | Self::KeepIndexed)
+    }
+
+    fn removes_nil(self) -> bool {
+        matches!(self, Self::Keep | Self::KeepIndexed)
+    }
+}
+
+fn callback_index(max_length: Option<usize>) -> Type {
+    let last = max_length
+        .and_then(|max| max.checked_sub(1))
+        .and_then(|last| i32::try_from(last).ok());
+    Type::Integral(IntegerType {
+        class: IntegerClass::IntOrLong,
+        range: match last {
+            Some(0) => IntegerRange::Exact(0),
+            Some(last) => IntegerRange::Interval(0, last),
+            None => IntegerRange::Any,
+        },
+    })
 }
 
 impl Checker<'_> {
@@ -60,12 +86,12 @@ impl Checker<'_> {
                 checker.call_prepared(&callable, Vec::new(), span, scope, false);
                 return Value::new(Type::Never);
             }
-            if operation == LazyTransform::Keep && inputs.len() > 1 {
+            if operation != LazyTransform::Map && inputs.len() > 1 {
                 checker.call_prepared(&callable, Vec::new(), span, scope, false);
                 checker.error(
                     "PNX2554",
                     span,
-                    "keep expects a callback and at most one collection",
+                    format!("{name} expects a callback and at most one collection"),
                 );
                 checker.arity_error();
                 return Value::new(Type::Never);
@@ -99,6 +125,11 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Option<Value> {
+        let operation = match operation {
+            LazyTransform::Map => VectorOperation::Map,
+            LazyTransform::Keep => VectorOperation::Keep,
+            LazyTransform::MapIndexed | LazyTransform::KeepIndexed => return None,
+        };
         let name = match &callable.kind {
             Callable::Builtin(name) => name.as_str(),
             Callable::Value(value) if matches!(value.known, Type::Function(_)) => value
@@ -114,10 +145,6 @@ impl Checker<'_> {
         if name != CORE_VECTOR && !(name == CORE_IDENTITY && inputs.len() == 1) {
             return None;
         }
-        let operation = match operation {
-            LazyTransform::Map => VectorOperation::Map,
-            LazyTransform::Keep => VectorOperation::Keep,
-        };
         let result =
             self.transform_fixed_vectors(callable, inputs, sources, operation, span, env)?;
         let Type::Tuple(items) = result.known else {
@@ -148,7 +175,7 @@ impl Checker<'_> {
         };
         let mut lengths_known = true;
         let mut unsupported = false;
-        let args = inputs
+        let mut args = inputs
             .into_iter()
             .map(|(input, source)| {
                 if input.unproven_tuple_traversal() {
@@ -180,6 +207,11 @@ impl Checker<'_> {
         if unsupported {
             self.withhold_callback_facts(callable, env);
         }
+        if operation.indexed() && can_invoke {
+            let source = args[0].1;
+            let max_length = if lengths_known { lengths.max } else { None };
+            args.insert(0, (Value::new(callback_index(max_length)), source));
+        }
         let item = self.call_prepared(callable, args, span, env, can_invoke);
         if lengths_known && !unsupported && lengths.max == Some(0) {
             return Value::new(Type::empty_seq());
@@ -192,7 +224,7 @@ impl Checker<'_> {
         if !lengths_known || unsupported || element == Type::Never {
             lengths = LengthBounds::UNBOUNDED;
         }
-        let element = if operation == LazyTransform::Keep && nil_part(&element) != Type::Never {
+        let element = if operation.removes_nil() && nil_part(&element) != Type::Never {
             let kept = element.without_nil();
             lengths.min = 0;
             if kept == Type::Never {
