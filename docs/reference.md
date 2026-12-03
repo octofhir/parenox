@@ -1683,7 +1683,8 @@ checker leaves `*assert*`, `*unchecked-math*`, and computed or unresolved
 assignments as coverage gaps.
 
 Source checking analyzes standard `clojure.test/deftest` bodies containing
-`is` assertions and nested `testing` groups with literal string descriptions.
+`is` assertions, nested `testing` groups with literal string descriptions,
+and lexical `let` bindings around those forms.
 Modeled assertions include scalar literals and selected core predicates.
 Operands use the same contracts and source diagnostics as checked function
 bodies. The runtime test command reports assertion outcomes. Computed

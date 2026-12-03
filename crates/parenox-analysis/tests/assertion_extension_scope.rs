@@ -79,6 +79,74 @@ fn inert_assertion_extension_spellings_preserve_standard_dispatch() {
     }
 }
 
+#[test]
+fn deftest_checks_assertions_in_sequential_lexical_bindings() {
+    let source = r#"
+(ns demo.bindings (:require [clojure.test :as t] [clojure.string :as str]))
+(t/deftest bound-assertions
+  (let [text "  ok  "
+        trimmed (str/trim text)
+        {:keys [index]} {:index 7}]
+    (t/testing "bindings"
+      (let [index (inc index)]
+        (t/is (= "ok" trimmed))
+        (t/is (= "" (str/trim index)))))))
+"#;
+    let report = Session::default().check("bindings_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "index"
+    );
+}
+
+#[test]
+fn an_initializer_can_stop_a_test_body_but_is_catches_its_operand_failure() {
+    let source = r#"
+(ns demo.bindings (:require [clojure.test :as t] [clojure.string :as str]))
+(t/deftest stopped
+  (t/testing "outside the assertion"
+    (let [ignored (throw (ex-info "stop" {}))]
+      (t/is (= "" (str/trim :unreachable)))))
+  (t/is (= "" (str/trim :also-unreachable))))
+(t/deftest continues
+  (t/is (= "" (throw (ex-info "caught by is" {}))))
+  (let [value 7]
+    (t/is (= "" (str/trim value)))))
+"#;
+    let report = Session::default().check("bindings_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "value"
+    );
+}
+
+#[test]
+fn nested_test_bindings_fit_on_a_checker_thread() {
+    let nested = 120;
+    let source = format!(
+        "(ns demo.deep (:require [clojure.test :as t]))\n(t/deftest deep {}(t/is true){})",
+        "(let [] ".repeat(nested),
+        ")".repeat(nested)
+    );
+    let report = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || Session::default().check("deep_test.clj", &source))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
 fn app_report(report: &ProjectReport) -> &Report {
     report
         .files

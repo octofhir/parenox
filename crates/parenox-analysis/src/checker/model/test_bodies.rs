@@ -8,10 +8,16 @@ use super::{
 };
 use crate::Diagnostic;
 use crate::checker::{
-    Checker, Env,
+    Checker, Env, Value,
     calls::{call_returns, is_modeled_call},
 };
 use crate::reader::{Form, Kind};
+use crate::types::Type;
+
+struct TestBody {
+    covered: bool,
+    reaches_next: bool,
+}
 
 impl Declarations {
     pub(crate) fn check_test_bodies(
@@ -109,7 +115,7 @@ impl Declarations {
             }
             let mut checker = Checker::new(model, globals, source);
             let env = Env::new();
-            let covered = checker.check_assertions(body, &env, &shadowed)
+            let covered = checker.check_assertions(body, &env, &shadowed).covered
                 && !checker.has_unproven_expectation
                 && !checker
                     .diagnostics
@@ -133,30 +139,81 @@ impl Declarations {
 }
 
 impl Checker<'_> {
-    fn check_assertions(&mut self, body: &[Form], env: &Env, shadowed: &BTreeSet<&str>) -> bool {
-        let mut covered = !body.is_empty();
+    fn check_assertions(
+        &mut self,
+        body: &[Form],
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+    ) -> TestBody {
+        let mut result = TestBody {
+            covered: !body.is_empty(),
+            reaches_next: true,
+        };
         for form in body {
-            let Kind::List(items) = &form.kind else {
-                covered = false;
-                continue;
-            };
-            let [head, operand, rest @ ..] = items.as_slice() else {
-                covered = false;
-                continue;
-            };
-            covered &= match trusted_name(self.model, shadowed, head) {
-                Some(("clojure.test", "testing")) if operand.is_string() => {
-                    self.check_assertions(rest, env, shadowed)
-                }
-                Some(("clojure.test", "is"))
-                    if rest.is_empty() || matches!(rest, [message] if message.is_string()) =>
-                {
-                    self.check_assertion(operand, env, shadowed)
-                }
-                _ => false,
-            };
+            let statement = self.inspect_path(result.reaches_next, |checker| {
+                checker.check_test_statement(form, env, shadowed)
+            });
+            result.covered &= statement.covered;
+            result.reaches_next &= statement.reaches_next;
         }
-        covered
+        result
+    }
+
+    fn check_test_statement(
+        &mut self,
+        form: &Form,
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+    ) -> TestBody {
+        let unsupported = TestBody {
+            covered: false,
+            reaches_next: true,
+        };
+        let Kind::List(items) = &form.kind else {
+            return unsupported;
+        };
+        let [head, operand, rest @ ..] = items.as_slice() else {
+            return unsupported;
+        };
+        if head.symbol().is_some_and(|name| env.contains_key(name)) {
+            return unsupported;
+        }
+        match trusted_name(self.model, shadowed, head) {
+            Some(("clojure.test", "testing")) if operand.is_string() => {
+                self.check_assertions(rest, env, shadowed)
+            }
+            Some(("clojure.test", "is"))
+                if rest.is_empty() || matches!(rest, [message] if message.is_string()) =>
+            {
+                TestBody {
+                    covered: self.check_assertion(operand, env, shadowed),
+                    // Standard is reports an exception and continues the test.
+                    reaches_next: true,
+                }
+            }
+            Some(("clojure.core", "let"))
+                if self.standard_core_name(head, env).is_some()
+                    && !self.globals.has_root_write("clojure.core", "let")
+                    && !self.globals.has_root_write("clojure.core", "destructure") =>
+            {
+                let mut covered = false;
+                let value =
+                    self.check_let_body(items, form.span, env, false, |checker, body, env| {
+                        let body = checker.check_assertions(body, env, shadowed);
+                        covered = body.covered;
+                        Value::new(if body.reaches_next {
+                            Type::Nil
+                        } else {
+                            Type::Never
+                        })
+                    });
+                TestBody {
+                    covered,
+                    reaches_next: !value.stops_evaluation(),
+                }
+            }
+            _ => unsupported,
+        }
     }
 
     fn check_assertion(&mut self, form: &Form, env: &Env, shadowed: &BTreeSet<&str>) -> bool {
@@ -177,6 +234,9 @@ impl Checker<'_> {
         let Some((head, args)) = items.split_first() else {
             return false;
         };
+        if head.symbol().is_some_and(|name| env.contains_key(name)) {
+            return false;
+        }
         if !matches!(
             trusted_name(self.model, shadowed, head),
             Some((

@@ -1399,3 +1399,17 @@ Clojure 1.13.0-alpha11.
 Both pinned projects kept the same findings and coverage in 40 alternating
 release runs. Median analyzer time moved from 158.59 to 158.16 ms on
 Clojure LSP and from 65.10 to 65.17 ms on Malli.
+
+## Lexical bindings in test bodies
+
+Assertions inside ordinary `let` use the same sequential bindings
+and destructuring as function bodies. A throwing initializer can stop
+the rest of a test, including statements after a nested `testing`.
+An exception raised by an `is` operand is reported by the test runtime
+and the next assertion remains reachable.
+
+The lexical binding fixture reports the invalid argument at its
+local use. Both pinned projects kept the same findings and function
+coverage in 40 alternating release runs. Median analyzer time moved
+from 157.94 to 161.20 ms on Clojure LSP and from 111.79 to 112.66 ms
+on Malli.
