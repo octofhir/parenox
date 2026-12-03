@@ -1155,3 +1155,19 @@ whose earlier dereference does not currently narrow the callback's receiver.
 Across ten alternating release runs per build and project, median analyzer
 time for full body checks moved from 149.17 to 151.45 ms on Clojure LSP and
 from 66.70 to 66.11 ms on Malli.
+
+## Java time projections
+
+On a successful call, `LocalDateTime.toLocalDate` and
+`LocalDateTime.toLocalTime` return a date and a time, respectively.
+`OffsetDateTime.toInstant` and `ZonedDateTime.toInstant` return an
+`Instant`. The checker uses these guarantees for the matching descriptors
+on the final JDK classes. A call through an overridable interface can still
+return nil.
+
+On Malli `91d3c1b` with `--check-unannotated`, this removes three false
+receiver errors in `malli/experimental/time/generator.cljc`. Both versions
+check 1,124 functions across 70 files, with 425 warnings. The
+[pinned JVM fixture](../../crates/parenox-analysis/tests/fixtures/jvm_time_projections.clj)
+also covers a nullable receiver, an interface implementation returning nil,
+and a conversion that throws on overflow.

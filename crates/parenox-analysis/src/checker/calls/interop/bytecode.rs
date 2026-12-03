@@ -308,23 +308,11 @@ impl Checker<'_> {
                     .split_once(')')
                     .is_some_and(|(_, suffix)| suffix == result))
             .then(|| JvmResult::new(method.descriptor.clone(), span)),
-            ..Value::new(
-                if instance
-                    && method.descriptor.as_ref() == "()Ljava/lang/String;"
-                    && match (class, method.name.as_str()) {
-                        ("java.net.URI", "toString") => true,
-                        // Reflective dispatch on a subclass is not tied to this descriptor.
-                        ("java.nio.charset.Charset", "name") => site.compiler_class || exact_class,
-                        _ => false,
-                    }
-                {
-                    // URI is final, and Charset.name is final even on custom providers.
-                    // Both methods return non-nil text on a normal return.
-                    Type::String
-                } else {
-                    method_result_type(static_class, method, result)
-                },
-            )
+            ..Value::new(if instance {
+                instance_result_type(class, method, result, site.compiler_class || exact_class)
+            } else {
+                method_result_type(static_class, method, result)
+            })
         }
     }
 
@@ -811,6 +799,33 @@ fn method_result_type(static_class: Option<&str>, method: &JavaMember, result: &
         }
     }
     result_type(result)
+}
+
+fn instance_result_type(
+    class: &str,
+    method: &JavaMember,
+    result: &str,
+    direct_dispatch: bool,
+) -> Type {
+    // Exact signatures on final JDK receivers describe normal returns.
+    match (class, method.name.as_str(), method.descriptor.as_ref()) {
+        ("java.net.URI", "toString", "()Ljava/lang/String;") => Type::String,
+        ("java.nio.charset.Charset", "name", "()Ljava/lang/String;") if direct_dispatch => {
+            Type::String
+        }
+        ("java.time.LocalDateTime", "toLocalDate", "()Ljava/time/LocalDate;") => {
+            constructed_type("java.time.LocalDate")
+        }
+        ("java.time.LocalDateTime", "toLocalTime", "()Ljava/time/LocalTime;") => {
+            constructed_type("java.time.LocalTime")
+        }
+        (
+            "java.time.OffsetDateTime" | "java.time.ZonedDateTime",
+            "toInstant",
+            "()Ljava/time/Instant;",
+        ) => constructed_type("java.time.Instant"),
+        _ => result_type(result),
+    }
 }
 
 pub(in crate::checker::calls) fn result_type(descriptor: &str) -> Type {
