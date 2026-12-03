@@ -41,6 +41,44 @@ fn symbol_distinguishes_interning_from_name_to_namespace_assembly() {
 }
 
 #[test]
+fn names_of_constructed_symbols_are_strings_but_open_symbols_remain_nullable() {
+    let source = r#"
+(ns labels)
+(defn from-text {:t/sig '[string? :-> string?]} [text]
+  (let [label (symbol text)] (name label)))
+(defn from-parts {:t/sig '[string? :-> string?]} [text]
+  (name (symbol "stage" text)))
+(defn from-keyword {:t/sig '[keyword? :-> string?]} [label]
+  (name (symbol label)))
+(defn either {:t/sig '[boolean? string? :-> string?]} [qualified? text]
+  (name (if qualified? (symbol "stage" text) (symbol text))))
+(defn roundtrip {:t/sig '[string? :-> string?]} [text]
+  (name (symbol (symbol text))))
+(defn open {:t/sig '[symbol? :-> string?]} [label]
+  (name (symbol label)))
+(defn mixed {:t/sig '[boolean? string? symbol? :-> string?]} [fresh? text existing]
+  (name (if fresh? (symbol text) existing)))
+"#;
+    let report = Session::default().check("symbols.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let errors: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                finding.contract.as_ref().unwrap().name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [("PNX2322", "labels/open"), ("PNX2322", "labels/mixed")],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn keyword_constructor_preserves_runtime_keys_and_nullable_conversion() {
     let source = r#"(ns labels (:require [clojure.spec.alpha :as s]))
 (defn literal {:t/sig '[:-> #{:found}]} []

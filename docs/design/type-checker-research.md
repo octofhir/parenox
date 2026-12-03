@@ -1188,3 +1188,17 @@ project, median analyzer time moved from 170.82 to 172.20 ms on Clojure LSP
 and from 75.04 to 75.15 ms on Malli.
 The [pinned Clojure implementation](https://github.com/clojure/clojure/blob/clojure-1.13.0-alpha11/src/clj/clojure/core.clj#L7187-L7282)
 defines the callback order and nil filtering.
+
+## Names of constructed symbols
+
+`symbol` preserves the name supplied as a string or keyword. The checker
+carries that evidence through local bindings, compatible branches and
+repeated calls to `symbol`. This gives `name` a string result on those
+values. A symbol from an open input still has a nullable name. On the
+pinned JVM, even `(qualified-symbol? (symbol "scope" nil))` returns
+true, and `name` on that value returns nil.
+
+The comparison on pinned Clojure LSP and Malli found identical diagnostics
+and coverage. In 20 alternating runs per project and build, median analyzer
+time moved from 148.49 to 147.97 ms on Clojure LSP and from 62.63 to
+62.30 ms on Malli.

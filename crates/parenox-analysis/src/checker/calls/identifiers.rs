@@ -8,6 +8,7 @@ use crate::{ContractOrigin, Diagnostic};
 struct IdentifierCheck {
     rejected: bool,
     unchecked: bool,
+    unknown_symbol_name: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -260,13 +261,17 @@ impl Checker<'_> {
                 }
                 return Value::new(Type::Unknown);
             }
-            return Value::new(match (&namespace.0.known, &name.0.known) {
+            let result = match (&namespace.0.known, &name.0.known) {
                 (Type::Nil, Type::Str(name)) => symbol_literal(None, name),
                 (Type::Str(namespace), Type::Str(name)) => symbol_literal(Some(namespace), name),
                 (Type::Nil, _) => Type::SimpleSymbol,
                 (Type::Str(_) | Type::String, _) => Type::QualifiedSymbol,
                 _ => Type::Symbol,
-            });
+            };
+            return Value {
+                symbol_name_known: true,
+                ..Value::new(result)
+            };
         };
         let mut check = IdentifierCheck::default();
         let result =
@@ -287,7 +292,12 @@ impl Checker<'_> {
                 "Cannot verify the input can be converted to a symbol",
             );
         }
-        Value::new(result)
+        Value {
+            symbol_name_known: result != Type::Never
+                && !check.unchecked
+                && (input.symbol_name_known || !check.unknown_symbol_name),
+            ..Value::new(result)
+        }
     }
 
     fn symbol_gap(&mut self, span: Span, message: &str) {
@@ -303,11 +313,11 @@ impl Checker<'_> {
         check: &mut IdentifierCheck,
     ) -> Type {
         match input {
-            Type::Never
-            | Type::Sym(_)
-            | Type::Symbol
-            | Type::SimpleSymbol
-            | Type::QualifiedSymbol => input.clone(),
+            Type::Never | Type::Sym(_) => input.clone(),
+            Type::Symbol | Type::SimpleSymbol | Type::QualifiedSymbol => {
+                check.unknown_symbol_name = true;
+                input.clone()
+            }
             Type::String | Type::Keyword | Type::SpecKeyword => Type::Symbol,
             Type::Key(text) => {
                 let (namespace, name) = identifier_parts(text);
@@ -379,7 +389,13 @@ impl Checker<'_> {
             diagnostic.help = Some(part.help().into());
             self.diagnostics.push(diagnostic);
         }
-        Value::new(result)
+        Value::new(
+            if matches!(part, IdentifierPart::Name) && input.symbol_name_known {
+                result.without_nil()
+            } else {
+                result
+            },
+        )
     }
 
     pub(in crate::checker) fn name_result(&mut self, input: &Type) -> Type {

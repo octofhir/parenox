@@ -262,6 +262,8 @@ struct Value {
     literal_container: Option<LiteralContainer>,
     pattern_captures: Option<PatternCaptures>,
     rejection: Option<CallRejection>,
+    // Every possible Symbol in this value has a non-null name.
+    symbol_name_known: bool,
     jvm_result: Option<Arc<JvmResult>>,
 }
 
@@ -301,6 +303,7 @@ impl Value {
     fn new(known: Type) -> Self {
         Self {
             ty: known.inferred(),
+            symbol_name_known: matches!(known, Type::Sym(_)),
             known,
             notes: Vec::new(),
             contract: None,
@@ -546,6 +549,7 @@ impl Value {
         let mut notes = Vec::new();
         let mut origin: Option<LiteralContainer> = None;
         let mut have_value = false;
+        let mut symbol_name_known = true;
         for branch in branches {
             if branch.stops_evaluation() {
                 notes.extend(branch.notes);
@@ -560,12 +564,14 @@ impl Value {
                     branch.literal_container
                 };
                 have_value = true;
+                symbol_name_known &= branch.symbol_name_known;
             }
             types.push(branch.known);
             notes.extend(branch.notes);
         }
         let mut result = Self::with_notes(Type::union(types), notes);
         result.literal_container = origin.filter(|proof| proof.matches_type(&result.known));
+        result.symbol_name_known |= have_value && symbol_name_known;
         result
     }
 
@@ -601,12 +607,18 @@ impl Value {
                         required: left.required & right.required,
                     })
                 });
+        let symbol_name_known = match (&self.known, &other.known) {
+            (Type::Nil, _) => other.symbol_name_known,
+            (_, Type::Nil) => self.symbol_name_known,
+            _ => self.symbol_name_known && other.symbol_name_known,
+        };
         let known = self.known.join_values(other.known);
         Self {
             contract,
             guard,
             literal_container: literal_container.filter(|proof| proof.matches_type(&known)),
             pattern_captures,
+            symbol_name_known: symbol_name_known || matches!(known, Type::Sym(_)),
             ..Self::with_notes(known, self.notes)
         }
     }
