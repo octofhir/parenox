@@ -2,7 +2,8 @@
 use super::contracts::function_parts;
 use super::declarations::symbols_match;
 use super::externs::ExternalDeclaration;
-use super::multimethods::{CheckedMethodBodies, method_scope};
+use super::multimethods::method_scope;
+use super::source_exports::{BodyInputChanges, SourceReads};
 use super::{Declarations, DeclaredValue, Globals, Model};
 use crate::checker::calls::{CORE_FORMAT, is_modeled_string_member};
 use crate::checker::{
@@ -13,7 +14,8 @@ use crate::reader::{Form, Kind};
 use crate::types::{Arity, Signature, Type};
 use crate::{ContractKind, ContractOrigin, Diagnostic};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::Arc;
 
 const STRING_OPERATORS: &[&str] = &[
     "upper-case",
@@ -41,26 +43,80 @@ const CORE_METHOD_OPERATORS: &[&str] = &[
     "reset!",
 ];
 
-impl Declarations {
-    pub(crate) fn check_unannotated_bodies(
-        &self,
+struct CheckedBody {
+    diagnostics: Box<[Diagnostic]>,
+    published_sources: Arc<SourceReads>,
+}
+
+/// Body results for one unchanged model and source, indexed in report order.
+pub(crate) struct UnannotatedBodies {
+    bodies: BTreeMap<(bool, usize), CheckedBody>,
+    wildcard_sources: SourceReads,
+    published_sources: SourceReads,
+    method_gap: Option<Diagnostic>,
+    needs_check: bool,
+}
+
+impl UnannotatedBodies {
+    pub(crate) fn new(declarations: &Declarations, globals: &mut Globals) -> Self {
+        // A new public Var can change an unqualified name's resolution in
+        // this file even when a previous body check did not read that Var.
+        let ((), wildcard_sources) = globals.record_source_reads(|globals| {
+            for namespace in &declarations.all_refers {
+                globals.exports.get(namespace);
+            }
+        });
+        Self {
+            bodies: BTreeMap::new(),
+            wildcard_sources,
+            published_sources: SourceReads::default(),
+            method_gap: None,
+            needs_check: true,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, changes: &BodyInputChanges) {
+        let count = self.bodies.len();
+        if changes.invalidates(&self.wildcard_sources) {
+            self.bodies.clear();
+        } else if changes.invalidates(&self.published_sources) {
+            self.bodies
+                .retain(|_, body| !changes.invalidates(&body.published_sources));
+        }
+        self.needs_check |= count != self.bodies.len();
+    }
+
+    pub(crate) fn covers(&self, offset: usize) -> bool {
+        self.bodies.contains_key(&(false, offset)) || self.bodies.contains_key(&(true, offset))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub(crate) fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.bodies
+            .values()
+            .flat_map(|body| body.diagnostics.iter())
+            .chain(self.method_gap.iter())
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        declarations: &Declarations,
         forms: &[Form],
         model: &Model,
-        globals: &Globals,
+        globals: &mut Globals,
         source: &str,
         checked_methods: &BTreeSet<usize>,
-    ) -> CheckedMethodBodies {
-        // New public Vars can change how an existing unqualified name resolves.
-        for namespace in &self.all_refers {
-            globals.exports.get(namespace);
+    ) -> usize {
+        if !self.needs_check {
+            return 0;
         }
-        let mut checked = CheckedMethodBodies::default();
-        let mut first_method = None;
-        let mut method_count = 0;
-        let functions = self
+        let functions = declarations
             .unchecked_definitions(forms, model)
             .map(|form| (form.span.start.offset, form, false));
-        let methods = self.method_forms.iter().filter_map(|&index| {
+        let methods = declarations.method_forms.iter().filter_map(|&index| {
             let form = &forms[index];
             let Kind::List(items) = &form.without_metadata().kind else {
                 return None;
@@ -68,54 +124,98 @@ impl Declarations {
             let offset = items.first()?.span.start.offset;
             (!checked_methods.contains(&offset)).then_some((offset, form, true))
         });
+        let mut rechecked = 0;
+        let mut first_method = None;
+        let mut method_count = 0;
+        // Bodies often read the same few Vars. Share complete read sets
+        // within a file and combine only distinct sets for invalidation.
+        let mut reads: BTreeSet<_> = self
+            .bodies
+            .values()
+            .map(|body| body.published_sources.clone())
+            .collect();
         for (offset, form, method) in functions.chain(methods) {
-            let Some(clauses) = untyped_clauses(form, method) else {
-                continue;
-            };
-            checked.offsets.insert(offset);
-            let mut checker = Checker::new(model, globals, source);
-            let env = if method {
-                untyped_method_scope(form, &clauses)
-            } else {
-                Env::new()
-            };
-            for clause in clauses.values() {
-                checker.check_untyped_clause(clause, &env, true);
+            if let Entry::Vacant(entry) = self.bodies.entry((method, offset)) {
+                let Some(clauses) = untyped_clauses(form, method) else {
+                    continue;
+                };
+                let (diagnostics, published_sources) = globals.record_source_reads(|globals| {
+                    check_unannotated_body(form, method, &clauses, model, globals, source)
+                });
+                let published_sources =
+                    reads.get(&published_sources).cloned().unwrap_or_else(|| {
+                        let shared = Arc::new(published_sources);
+                        reads.insert(shared.clone());
+                        shared
+                    });
+                entry.insert(CheckedBody {
+                    diagnostics,
+                    published_sources,
+                });
+                rechecked += 1;
             }
-            checked
-                .diagnostics
-                .extend(checker.diagnostics.into_iter().filter(|diagnostic| {
-                    matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
-                        || (method && diagnostic.code == "PNX2554")
-                        || (diagnostic.code == "PNX2554"
-                            && diagnostic.contract.as_ref().is_some_and(|origin| {
-                                origin.kind == ContractKind::Builtin && origin.name == CORE_FORMAT
-                            }))
-                        || retained_java_finding(diagnostic)
-                        || retained_body_coverage(diagnostic)
-                }));
             if method && let Kind::List(items) = &form.without_metadata().kind {
                 first_method.get_or_insert(items[0].span);
                 method_count += 1;
             }
         }
-        if let Some(span) = first_method {
+        self.method_gap = first_method.map(|span| {
             let noun = if method_count == 1 {
                 "method"
             } else {
                 "methods"
             };
-            checked.diagnostics.push(Diagnostic::analysis_gap(
+            Diagnostic::analysis_gap(
                 "PNX9001",
                 span,
                 format!(
                     "Dispatch and parameter types are unchecked for {method_count} unannotated {noun} in this file"
                 ),
-            ));
+            )
+        });
+        self.published_sources = SourceReads::default();
+        for read_set in reads {
+            self.published_sources.merge(&read_set);
         }
-        checked
+        self.needs_check = false;
+        rechecked
     }
+}
 
+fn check_unannotated_body(
+    form: &Form,
+    method: bool,
+    clauses: &BTreeMap<Arity, Clause<'_>>,
+    model: &Model,
+    globals: &Globals,
+    source: &str,
+) -> Box<[Diagnostic]> {
+    let mut checker = Checker::new(model, globals, source);
+    let env = if method {
+        untyped_method_scope(form, clauses)
+    } else {
+        Env::new()
+    };
+    for clause in clauses.values() {
+        checker.check_untyped_clause(clause, &env, true);
+    }
+    checker
+        .diagnostics
+        .into_iter()
+        .filter(|diagnostic| {
+            matches!(diagnostic.code.as_str(), "PNX2322" | "PNX2801")
+                || (method && diagnostic.code == "PNX2554")
+                || (diagnostic.code == "PNX2554"
+                    && diagnostic.contract.as_ref().is_some_and(|origin| {
+                        origin.kind == ContractKind::Builtin && origin.name == CORE_FORMAT
+                    }))
+                || retained_java_finding(diagnostic)
+                || retained_body_coverage(diagnostic)
+        })
+        .collect()
+}
+
+impl Declarations {
     pub(crate) fn check_untyped_calls(
         &self,
         forms: &[Form],

@@ -20,11 +20,44 @@ impl Clone for SourceExports {
     }
 }
 
-pub(crate) struct SourceReads(Option<BTreeMap<String, NamespaceReads>>);
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SourceReads(Option<BTreeMap<String, NamespaceReads>>);
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum NamespaceReads {
     All,
     Vars(BTreeSet<String>),
+}
+
+impl Default for SourceReads {
+    fn default() -> Self {
+        Self(Some(BTreeMap::new()))
+    }
+}
+
+impl SourceReads {
+    pub(super) fn merge(&mut self, other: &Self) {
+        let (Some(current), Some(other)) = (&mut self.0, &other.0) else {
+            self.0 = None;
+            return;
+        };
+        for (namespace, reads) in other {
+            match (current.get_mut(namespace), reads) {
+                (None, _) => {
+                    current.insert(namespace.clone(), reads.clone());
+                }
+                (Some(current), NamespaceReads::All) => *current = NamespaceReads::All,
+                (Some(NamespaceReads::Vars(current)), NamespaceReads::Vars(names)) => {
+                    for name in names {
+                        if !current.contains(name) {
+                            current.insert(name.clone());
+                        }
+                    }
+                }
+                (Some(NamespaceReads::All), NamespaceReads::Vars(_)) => {}
+            }
+        }
+    }
 }
 
 pub(crate) struct BodyInputChanges(Option<BTreeMap<String, NamespaceChange>>);
@@ -42,7 +75,11 @@ impl BodyInputChanges {
         Self(None)
     }
 
-    pub(crate) fn invalidates(&self, reads: &SourceReads) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_some_and(BTreeMap::is_empty)
+    }
+
+    pub(super) fn invalidates(&self, reads: &SourceReads) -> bool {
         let Some(changes) = &self.0 else {
             return true;
         };
@@ -117,7 +154,7 @@ impl SourceExports {
 
     pub(super) fn begin_recording(&mut self) {
         debug_assert!(self.recorder.is_none());
-        self.recorder = Some(Mutex::new(SourceReads(Some(BTreeMap::new()))));
+        self.recorder = Some(Mutex::default());
     }
 
     pub(super) fn end_recording(&mut self) -> SourceReads {

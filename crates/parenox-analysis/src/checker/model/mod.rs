@@ -35,11 +35,11 @@ pub(crate) use interfaces::InterfaceKey;
 use interfaces::{
     Exports, LocalInterface, VarInventory, proves_missing_var, source_macro_value, visible_value,
 };
-pub(crate) use multimethods::CheckedMethodBodies;
+pub(crate) use partial::UnannotatedBodies;
 pub(crate) use references::{DocumentReferences, ProjectCall, ScopedReference};
 pub(crate) use require::RuntimeLoads;
-use source_exports::SourceExports;
-pub(crate) use source_exports::{BodyInputChanges, SourceReads};
+pub(crate) use source_exports::BodyInputChanges;
+use source_exports::{SourceExports, SourceReads};
 pub(crate) use specs::{
     GuardedMapProjection, MapFieldConversion, SpecCache, SpecConversion, SpecFingerprint,
     SpecProvider, SpecSource, StructuredConversion,
@@ -192,10 +192,7 @@ impl Globals {
         }
     }
 
-    pub(crate) fn record_source_reads<T>(
-        &mut self,
-        check: impl FnOnce(&Self) -> T,
-    ) -> (T, SourceReads) {
+    fn record_source_reads<T>(&mut self, check: impl FnOnce(&Self) -> T) -> (T, SourceReads) {
         self.exports.begin_recording();
         let result = check(self);
         (result, self.exports.end_recording())

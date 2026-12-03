@@ -30,6 +30,9 @@ struct Options {
     /// Let the other generated namespaces read a separate contract from the same provider.
     #[arg(long, requires = "contract_edit")]
     shared_provider: bool,
+    /// Add this many unchanged functions to the file that reads the edited contract.
+    #[arg(long, requires = "contract_edit", default_value_t = 0)]
+    extra_consumer_functions: usize,
     /// Alternate a real split limit edit and its restoration in one Session.
     #[arg(long, requires = "pilot_report", conflicts_with = "reports")]
     soak: bool,
@@ -75,10 +78,10 @@ fn generated(typed: bool) -> Sources {
 
 const SETTING: &str = "(defn setting {:t/sig '[:-> int?]} [] 7)";
 
-fn with_provider(sources: &mut [(String, String)], shared: bool) {
+fn with_provider(sources: &mut [(String, String)], shared: bool, extra_consumer_functions: usize) {
     let (_, provider) = &mut sources[0];
     *provider = "(ns calls-0)\n".into();
-    if shared {
+    if shared || extra_consumer_functions > 0 {
         provider.push_str("(defn stable {:t/sig '[:-> int?]} [] 11)\n");
     }
     writeln!(provider, "{SETTING}").unwrap();
@@ -97,6 +100,14 @@ fn with_provider(sources: &mut [(String, String)], shared: bool) {
         );
         let accessed = if index == 0 { "setting" } else { "stable" };
         writeln!(source, "(defn read-{accessed} [] (inc (p/{accessed})))").unwrap();
+    }
+    let source = &mut sources[1].1;
+    for index in 0..extra_consumer_functions {
+        writeln!(
+            source,
+            "(defn stable-{index} [] (Math/abs (aget (long-array [(p/stable)]) 0)))"
+        )
+        .unwrap();
     }
 }
 
@@ -424,7 +435,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         None => (generated(options.typed_arrays), 0),
     };
     if options.contract_edit {
-        with_provider(&mut sources, options.shared_provider);
+        with_provider(
+            &mut sources,
+            options.shared_provider,
+            options.extra_consumer_functions,
+        );
     }
     let input: Vec<_> = sources
         .iter()

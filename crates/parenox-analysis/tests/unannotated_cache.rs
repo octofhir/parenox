@@ -129,6 +129,45 @@ fn changing_one_export_reuses_bodies_that_read_another_export() {
 }
 
 #[test]
+fn an_export_edit_rechecks_only_its_consumers_within_an_unchanged_file() {
+    let provider = Source {
+        source: "(ns provider) (def stable 11) (def setting 7)",
+        ..PROVIDER
+    };
+    let consumer = Source {
+        source: r#"(ns consumer (:require [provider :as p]))
+                   (defn read-setting [] (inc p/setting))
+                   (defn existing-error [] (inc :invalid))
+                   (defmulti read-stable identity)
+                   (defmethod read-stable :number [_] (inc p/stable))"#,
+        ..CONSUMER
+    };
+    let mut incremental = session();
+    let initial = incremental.check_project(&[provider, consumer], None);
+    assert_eq!(initial.stats.checked_functions, 3);
+    assert!(has_error(&initial, consumer.path));
+    let edited = Source {
+        source: r#"(ns provider) (def stable 11) (def setting "wrong")"#,
+        ..provider
+    };
+    let changed = [edited, consumer];
+    incremental.check_project_documents(&changed, &[], &BTreeSet::from([provider.path]));
+    let report = incremental.check_project(&changed, None);
+    assert_eq!(report.stats.checked_functions, 1);
+    assert_eq!(report.stats.reused_functions, 2);
+    assert_ne!(findings(&report), findings(&initial));
+    assert_eq!(
+        findings(&report),
+        findings(&session().check_project(&changed, None))
+    );
+
+    let restored = incremental.check_project(&[provider, consumer], None);
+    assert_eq!(restored.stats.checked_functions, 1);
+    assert_eq!(restored.stats.reused_functions, 2);
+    assert_eq!(findings(&restored), findings(&initial));
+}
+
+#[test]
 fn wildcard_refers_recheck_when_a_previously_unbound_name_becomes_visible() {
     let provider = Source {
         source: "(ns provider) (def stable 11)",

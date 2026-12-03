@@ -1077,8 +1077,8 @@ and coverage. An EDN extern, spec, runtime load graph, modeled root
 write, or classpath change still invalidates all cached unannotated
 bodies. For changes to published source interfaces alone, the body
 pass records which Vars it read, including lookups that found no
-declaration. An edit only invalidates a file if its lookups could
-change. A wildcard refer depends on the namespace's exports as a
+declaration. An export edit refreshes the dependent bodies in an
+unchanged file. A wildcard refer depends on the namespace's exports as a
 whole. Queries that read all the tables depend on all of them.
 Rebuilt models publish their new interfaces before this comparison,
 so a re-exported alias invalidates consumers of the alias as well.

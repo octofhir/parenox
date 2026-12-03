@@ -25,9 +25,8 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::checker::{
-    BodyInputChanges, CheckedCall, CheckedMethodBodies, Declarations, ExternCache, FunctionCheck,
-    Globals, InterfaceKey, Model, ProjectCall, RuntimeLoads, SourceReads, SpecCache,
-    SpecFingerprint, SpecSource,
+    BodyInputChanges, CheckedCall, Declarations, ExternCache, FunctionCheck, Globals, InterfaceKey,
+    Model, ProjectCall, RuntimeLoads, SpecCache, SpecFingerprint, SpecSource, UnannotatedBodies,
 };
 use crate::reader::{self, Form, Position, Span};
 use crate::suppressions::{MARKER, Suppressions, apply_project};
@@ -150,11 +149,6 @@ type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
 struct CheckedFunction {
     ranges: Vec<Span>,
     result: FunctionCheck,
-}
-
-struct UnannotatedBodies {
-    result: CheckedMethodBodies,
-    published_sources: SourceReads,
 }
 
 struct NavigationFallback {
@@ -1184,19 +1178,16 @@ impl Session {
                 .map_or_else(BodyInputChanges::all, |before| {
                     globals.body_input_changes(before)
                 });
-            // Invalidate even files not reported by this check and files
-            // currently absent from the snapshot that may later reappear.
-            for cache in self
-                .files
-                .values_mut()
-                .chain(entries.iter_mut().map(|(_, cache)| cache))
-            {
-                if cache
-                    .unannotated_bodies
-                    .as_ref()
-                    .is_some_and(|checked| changes.invalidates(&checked.published_sources))
+            if !changes.is_empty() {
+                // Invalidate even files not reported by this check and files
+                // currently absent from the snapshot that may later reappear.
+                for checked in self
+                    .files
+                    .values_mut()
+                    .chain(entries.iter_mut().map(|(_, cache)| cache))
+                    .filter_map(|cache| cache.unannotated_bodies.as_mut())
                 {
-                    cache.unannotated_bodies = None;
+                    checked.invalidate(&changes);
                 }
             }
         }
@@ -1241,36 +1232,25 @@ impl Session {
                 } else {
                     None
                 };
-                let mut reused_unannotated = false;
                 let unannotated = if self.check_unannotated
                     && let Some(methods) = &methods
                     && let Some(declarations) = &cache.declarations
                 {
-                    reused_unannotated = cache.unannotated_bodies.is_some();
                     // The contracted method offsets are selected from this
                     // model's local contracts and syntax, not from Globals.
                     // A change to either replaces the model and this cache.
-                    Some(
-                        &cache
-                            .unannotated_bodies
-                            .get_or_insert_with(|| {
-                                let (result, published_sources) =
-                                    globals.record_source_reads(|globals| {
-                                        declarations.check_unannotated_bodies(
-                                            &cache.forms,
-                                            model,
-                                            globals,
-                                            source.source,
-                                            &methods.offsets,
-                                        )
-                                    });
-                                UnannotatedBodies {
-                                    result,
-                                    published_sources,
-                                }
-                            })
-                            .result,
-                    )
+                    let checked = cache
+                        .unannotated_bodies
+                        .get_or_insert_with(|| UnannotatedBodies::new(declarations, &mut globals));
+                    let rechecked = checked.refresh(
+                        declarations,
+                        &cache.forms,
+                        model,
+                        &mut globals,
+                        source.source,
+                        &methods.offsets,
+                    );
+                    Some((&*checked, rechecked))
                 } else {
                     None
                 };
@@ -1280,7 +1260,7 @@ impl Session {
                     .extend(model.diagnostics.iter().filter_map(|diagnostic| {
                         let offset = diagnostic.span.start.offset;
                         if matches!(diagnostic.code.as_str(), "PNX9001" | "PNX9002")
-                            && unannotated.is_some_and(|checked| checked.offsets.contains(&offset))
+                            && unannotated.is_some_and(|(checked, _)| checked.covers(offset))
                         {
                             return None;
                         }
@@ -1425,17 +1405,12 @@ impl Session {
                     report.stats.checked_functions += methods.offsets.len();
                     report.diagnostics.extend(methods.diagnostics);
                 }
-                if let Some(checked) = unannotated {
-                    let count = checked.offsets.len();
+                if let Some((checked, rechecked)) = unannotated {
+                    let count = checked.len();
                     if count > 0 {
-                        if reused_unannotated {
-                            report.stats.reused_functions += count;
-                        } else {
-                            report.stats.checked_functions += count;
-                        }
-                        report
-                            .diagnostics
-                            .extend(checked.diagnostics.iter().cloned());
+                        report.stats.checked_functions += rechecked;
+                        report.stats.reused_functions += count - rechecked;
+                        report.diagnostics.extend(checked.diagnostics().cloned());
                         report.diagnostics.push(Diagnostic::analysis_gap(
                             "PNX9002",
                             cache.start_span(),

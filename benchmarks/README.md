@@ -652,6 +652,31 @@ per-run medians was 135.41 → 138.58 ms cold, 11.69 → 11.74 ms warm,
 and 101.13 → 12.20 ms after the edit. All three pairs produced
 identical findings and coverage, including the new argument error.
 
+### Individual bodies in an unchanged consumer file
+
+`--contract-edit --extra-consumer-functions 4096` adds 4,096 functions
+to the same file as the edited contract's consumer. The extra functions
+read a stable Var from the same provider. The incremental session keeps
+each body's findings and records the published Vars it reads. A provider
+edit refreshes the bodies that read its changed export. Changes to a
+wildcard import still invalidate the dependent file, and changes to a
+file's source or declaration model still rebuild its body checks.
+
+Across three alternating pairs of 10 checks on macOS arm64 with Corretto
+22.0.1 class metadata, the median of the run medians was:
+
+| Workload | Cold before → after | Warm before → after | Edit before → after |
+|---|---:|---:|---:|
+| 4,096 extra functions in the consumer | 208.21 → 224.69 ms | 16.19 → 16.65 ms | 38.69 → 18.71 ms |
+| Shared provider without extra functions | 161.15 → 180.00 ms | 13.59 → 14.26 ms | 14.23 → 14.63 ms |
+
+The larger edit rechecks 2 of 20,961 bodies instead of 4,130. The
+control rechecks 2 of 16,865 instead of 34. All paired reports matched
+including diagnostics and coverage. The body cache shares identical
+read sets within each file. Peak RSS on the larger workload was
+219.3 MiB before and 234.9 MiB after, measured with three iterations
+per process.
+
 ### CLI diagnostic baselines
 
 On the pinned Clojure LSP and Malli projects, baseline generation
