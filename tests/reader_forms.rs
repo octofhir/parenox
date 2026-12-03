@@ -366,11 +366,7 @@ fn syntax_quote_leaves_macro_coverage_open_and_checks_later_functions() {
         .collect();
     assert_eq!(
         findings,
-        [
-            ("PNX9001", "warning", 3),
-            ("PNX9001", "warning", 4),
-            ("PNX2322", "error", 5),
-        ],
+        [("PNX9001", "warning", 3), ("PNX2322", "error", 5),],
         "{report:#?}"
     );
 }

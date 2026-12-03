@@ -1,6 +1,50 @@
 use parenox::{DocumentHover, Session, Source};
 
 #[test]
+fn a_syntax_quoted_symbol_keeps_its_name_through_a_private_call() {
+    let source = r#"(ns quote-demo (:require [clojure.string :as string]))
+      (defn- qualify-in-ns [q]
+        {:pre [(qualified-symbol? q)]}
+        (let [uq (symbol (name q))]
+          (when-not (re-matches #"recur\d+" (name uq)) uq)))
+      (defn call-qualified {:t/sig '[:-> t/any]} []
+        (qualify-in-ns `string/join))
+      (defn bare-name {:t/sig '[:-> string?]} [] (name `ordinary))
+      (defn generated-name {:t/sig '[:-> string?]} [] (name `temporary#))
+      (defn qualified-name {:t/sig '[:-> qualified-symbol?]} [] `String/.valueOf)"#;
+    let report = Session::default().check("quote_demo.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn syntax_quoted_templates_still_report_the_expansion_gap() {
+    let source = r#"(ns quote-demo)
+      (defn list-template {:t/sig '[:-> t/any]} [] `(f x))
+      (defn unquote {:t/sig '[t/any :-> t/any]} [x] `~x)"#;
+    let report = Session::default().check("quote_demo.clj", source);
+    assert_eq!(report.diagnostics.len(), 2, "{report:#?}");
+    assert!(report.diagnostics.iter().all(|finding| {
+        finding.code == "PNX9001" && finding.message.contains("Syntax quote and unquote")
+    }));
+}
+
+#[test]
+fn recurring_with_an_open_symbol_can_lose_the_name_proof() {
+    let source = r#"(ns quote-demo (:require [clojure.spec.alpha :as s]))
+      (defn read-name
+        {:t/sig '[qualified-symbol? (s/fspec :args (s/cat) :ret boolean?) :-> string?]}
+        [input again?]
+        (loop [candidate `source/start]
+          (if (again?) (recur input) (name candidate))))"#;
+    let report = Session::default().check("quote_demo.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322", "{report:#?}");
+    assert_eq!(finding.actual.as_deref(), Some("Nil | String"));
+}
+
+#[test]
 fn checks_quoted_data_as_values_without_resolving_or_calling_their_symbols() {
     let report = Session::default().check("quoted.clj", include_str!("../examples/quoted.clj"));
     assert!(report.ok && report.complete, "{report:#?}");

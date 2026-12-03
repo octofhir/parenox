@@ -1290,3 +1290,24 @@ In seven alternating pairs of 100,000 stdio definition requests, the
 median whole-process time was 0.71 s with null results and 0.80 s when
 each request returned the resource binding. Both measurements include
 startup, the initial document check and response serialization.
+
+## Single-symbol syntax quotes
+
+A syntax quote containing just a symbol produces a symbol with a
+non-nil name. A written qualifier also proves that the result is
+qualified. This covers syntax-quoted aliases and auto-gensyms.
+The checker keeps this fact through private calls and checks for
+its loss when a later loop iteration supplies a different value.
+Collection templates and unquoted expressions retain their expansion
+diagnostics.
+
+On Malli `91d3c1b`, specializing `qualify-in-ns` for syntax-quoted
+arguments removes six false `re-matches` argument errors and 30
+warnings in `test/malli/generator_ast.clj`. The generic call can
+still receive a qualified symbol with a nil name. Malli still
+covers 1,124 functions. The Clojure LSP findings and coverage
+remain the same.
+
+Across 40 alternating release runs per build, median analyzer time
+moved from 190.50 to 189.90 ms on Clojure LSP and from 81.42 to
+81.14 ms on Malli.

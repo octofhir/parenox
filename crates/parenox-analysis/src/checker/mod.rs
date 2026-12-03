@@ -642,6 +642,7 @@ impl Value {
         self.known == other.known
             && self.literal_container == other.literal_container
             && self.pattern_captures == other.pattern_captures
+            && self.symbol_name_known == other.symbol_name_known
     }
 }
 
@@ -1084,6 +1085,7 @@ impl Checker<'_> {
                     | Kind::SyntaxQuote(_)
                     | Kind::Unquote { .. }
             )
+            && !matches!(&form.kind, Kind::SyntaxQuote(inner) if matches!(inner.kind, Kind::Symbol(_)))
         {
             self.partial_method_opaque = true;
             return Value::new(Type::Unknown);
@@ -1167,6 +1169,14 @@ impl Checker<'_> {
             },
             Kind::AnonymousFunction(function) => self.anonymous_fn_value(function, form.span, env),
             Kind::Quote(inner) => self.quoted_data(inner),
+            Kind::SyntaxQuote(inner) if matches!(inner.kind, Kind::Symbol(_)) => {
+                // The JVM can resolve an alias, qualify a bare name, or create
+                // an auto-gensym. Each of those results is a named Symbol.
+                let name = inner.symbol().unwrap();
+                let qualified = name.split_once('/').is_some_and(|(ns, _)| !ns.is_empty());
+                let ty = if qualified { Type::QualifiedSymbol } else { Type::Symbol };
+                Value { symbol_name_known: true, ..Value::new(ty) }
+            }
             Kind::SyntaxQuote(_) | Kind::Unquote { .. } => {
                 self.withhold_literals_after_opaque_form();
                 self.unchecked_form(form.span, "Syntax quote and unquote expansion is not supported")
