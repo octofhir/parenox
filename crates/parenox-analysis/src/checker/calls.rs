@@ -733,32 +733,12 @@ impl<'model> Checker<'model> {
                         return self.core_form(form, &resolved, xs, span, env, tail);
                     }
                     if self.is_available_builtin(name, &resolved) {
-                        if matches!(resolved.as_str(), "clojure.core/min" | "clojure.core/max")
-                            || (xs.len() > 3
-                                && matches!(
-                                    resolved.as_str(),
-                                    "clojure.core/+" | "clojure.core/-" | "clojure.core/*"
-                                ))
-                        {
-                            return self.direct_numeric_fold(&resolved, &xs[1..], span, env);
-                        }
                         let written = WrittenBuiltin {
                             operator: name,
                             operands: &xs[1..],
                             env,
                         };
-                        if resolved == "clojure.core/nth" && written.operands.len() == 3 {
-                            return self.direct_nth_with_fallback(written, span);
-                        }
-                        let args = self.typed_args(written.operands, env);
-                        let mut result = self.builtin(&resolved, &args, span, Some(written));
-                        if result.known == Type::Boolean
-                            && let Some(truth) =
-                                self.count_comparison_result(name, &resolved, &xs[1..], env)
-                        {
-                            result.narrow(Type::Bool(truth));
-                        }
-                        return result;
+                        return self.call_written_builtin(&resolved, written, span);
                     }
                     if self
                         .model
@@ -797,6 +777,41 @@ impl<'model> Checker<'model> {
             }
         }
         self.call_inferred_operator(xs, span, env)
+    }
+
+    // Keep builtin argument and result temporaries out of the recursive
+    // dispatch frame used by control forms.
+    fn call_written_builtin(
+        &mut self,
+        resolved: &str,
+        written: WrittenBuiltin<'_>,
+        span: Span,
+    ) -> Value {
+        if matches!(resolved, "clojure.core/min" | "clojure.core/max")
+            || (written.operands.len() > 2
+                && matches!(
+                    resolved,
+                    "clojure.core/+" | "clojure.core/-" | "clojure.core/*"
+                ))
+        {
+            return self.direct_numeric_fold(resolved, written.operands, span, written.env);
+        }
+        if resolved == "clojure.core/nth" && written.operands.len() == 3 {
+            return self.direct_nth_with_fallback(written, span);
+        }
+        let args = self.typed_args(written.operands, written.env);
+        let mut result = self.builtin(resolved, &args, span, Some(written));
+        if result.known == Type::Boolean
+            && let Some(truth) = self.count_comparison_result(
+                written.operator,
+                resolved,
+                written.operands,
+                written.env,
+            )
+        {
+            result.narrow(Type::Bool(truth));
+        }
+        result
     }
 
     fn call_inferred_function(
