@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -20,6 +20,99 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn a_check_baseline_keeps_known_findings_visible_and_flags_new_ones() {
+    let dir = TestDir::new("check-baseline");
+    let source = r#"(ns app)
+      (defn- broken [] (inc "old"))
+      (defn first-use {:t/sig '[:-> t/any]} [] (broken))"#;
+    let path = dir.0.join("app.clj");
+    fs::write(&path, source).unwrap();
+    let check = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_parenox"))
+            .current_dir(&dir.0)
+            .args(["check", "."])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let emitted = check(&["--emit-baseline"]);
+    assert!(emitted.status.success(), "{emitted:?}");
+    let baseline: Value = serde_json::from_slice(&emitted.stdout).unwrap();
+    assert_eq!(baseline["version"], 1);
+    assert_eq!(baseline["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(baseline["entries"][0]["count"], 1);
+    assert_eq!(baseline["entries"][0]["finding"]["path"], "app.clj");
+    fs::write(dir.0.join("baseline.json"), emitted.stdout).unwrap();
+
+    fs::write(&path, format!("; Move the checked definitions.\n{source}")).unwrap();
+    let known = check(&["--baseline", "baseline.json", "--json"]);
+    assert!(known.status.success(), "{known:?}");
+    let report: Value = serde_json::from_slice(&known.stdout).unwrap();
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    assert_eq!(report["baselined"][0]["code"], "PNX2322");
+    assert!(report["baselined"][0]["id"].is_string());
+
+    let sarif = check(&["--baseline", "baseline.json", "--format", "sarif"]);
+    assert!(sarif.status.success(), "{sarif:?}");
+    let report: Value = serde_json::from_slice(&sarif.stdout).unwrap();
+    assert_eq!(
+        report["runs"][0]["results"][0]["baselineState"],
+        "unchanged"
+    );
+
+    fs::write(
+        &path,
+        format!("{source}\n(defn second-use {{:t/sig '[:-> t/any]}} [] (broken))"),
+    )
+    .unwrap();
+    fs::write(dir.0.join("syntax_error.clj"), "(ns syntax-error) (").unwrap();
+    let new = check(&[
+        "--baseline",
+        "baseline.json",
+        "--allow-incomplete",
+        "--json",
+    ]);
+    assert_eq!(new.status.code(), Some(1), "{new:?}");
+    let report: Value = serde_json::from_slice(&new.stdout).unwrap();
+    let files = report["files"].as_array().unwrap();
+    let find = |name| {
+        files
+            .iter()
+            .find(|file| Path::new(file["path"].as_str().unwrap()).ends_with(name))
+            .unwrap()
+    };
+    let app = find("app.clj");
+    assert_eq!(app["baselined"].as_array().unwrap().len(), 1);
+    assert_eq!(app["diagnostics"][0]["code"], "PNX2322");
+    let bad = find("syntax_error.clj");
+    assert_eq!(bad["diagnostics"][0]["code"], "PNX9000");
+    assert_eq!(report["complete"], false);
+}
+
+#[test]
+fn an_unknown_baseline_version_fails_as_a_cli_error() {
+    let dir = TestDir::new("check-baseline-version");
+    fs::write(dir.0.join("app.clj"), "(ns app)").unwrap();
+    fs::write(
+        dir.0.join("baseline.json"),
+        r#"{"version":99,"entries":[]}"#,
+    )
+    .unwrap();
+    let checked = Command::new(env!("CARGO_BIN_EXE_parenox"))
+        .current_dir(&dir.0)
+        .args(["check", "app.clj", "--baseline", "baseline.json"])
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&checked.stderr).contains("unsupported baseline version 99"),
+        "{checked:?}"
+    );
 }
 
 #[test]

@@ -111,6 +111,19 @@ impl Report {
         Ok(())
     }
 
+    pub(super) fn record_baselined(
+        &mut self,
+        path: ArtifactPath<'_>,
+        rule: &str,
+        level: &str,
+        message: &str,
+        span: Span,
+    ) -> Result<(), String> {
+        self.record(path, rule, level, message, span)?;
+        self.results.last_mut().unwrap()["baselineState"] = json!("unchanged");
+        Ok(())
+    }
+
     pub(super) fn write(
         self,
         output: &mut impl Write,

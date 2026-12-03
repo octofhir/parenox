@@ -44,6 +44,8 @@ project's source paths, report warnings and fail only on lint errors.
 
 `parenox check --allow-incomplete` accepts coverage warnings when adding
 contracts gradually. The report still shows which checks were incomplete.
+Use a diagnostic baseline to track new type findings in CI.
+[Create and apply a baseline](docs/reference.md#diagnostic-baselines)
 
 Evaluate forms with `parenox eval --expr '(+ 1 2)'` and launch an application
 with `parenox run --main my-app.main -- arg`. [Runtime reference](docs/reference.md#jvm-evaluation)

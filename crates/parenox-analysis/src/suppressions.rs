@@ -19,7 +19,7 @@ struct Rule {
     reason: String,
 }
 
-fn suppressible(code: &str) -> Option<&'static str> {
+pub(crate) fn suppressible(code: &str) -> Option<&'static str> {
     match code {
         "PNX2322" => Some("PNX2322"),
         "PNX2741" => Some("PNX2741"),

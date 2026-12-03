@@ -107,6 +107,15 @@ enum SourceTarget<'a> {
 }
 
 impl Session {
+    /// Returns the selected top-level source form containing the whole span.
+    pub fn containing_source_form(&self, path: &str, span: Span) -> Option<Span> {
+        let forms = &self.current_file(path)?.forms;
+        let index = forms.partition_point(|form| form.span.end.offset <= span.start.offset);
+        let source = forms.get(index)?.span;
+        (source.start.offset <= span.start.offset && span.end.offset <= source.end.offset)
+            .then_some(source)
+    }
+
     /// Find an active source contract in the provider's current snapshot.
     pub fn source_contract_declaration(
         &self,

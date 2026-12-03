@@ -1,3 +1,4 @@
+mod check_baseline;
 mod cli;
 mod config;
 mod deps_fetch;
@@ -22,6 +23,7 @@ use clap::{CommandFactory, Parser};
 use parenox::{Diagnostic, ProjectReport, Report, Session, Source, output, reader};
 use serde_json::json;
 
+use check_baseline::Baseline;
 use cli::{CheckOptions, Cli, Color, Command, DefinitionOptions, Format};
 use config::ProjectConfig;
 use workspace::{DiskProject, FileSnapshot};
@@ -43,6 +45,8 @@ fn run() -> Result<u8, String> {
             stdin_filename,
             allow_incomplete,
             check_unannotated,
+            baseline,
+            emit_baseline,
         }) => check(
             options,
             if allow_incomplete {
@@ -52,6 +56,7 @@ fn run() -> Result<u8, String> {
             },
             check_unannotated,
             stdin_filename.as_deref(),
+            Baseline::load(baseline.as_deref(), emit_baseline)?,
         ),
         Some(Command::Eval(options)) => runtime::eval(options),
         Some(Command::Run(options)) => runtime::run(options),
@@ -60,7 +65,7 @@ fn run() -> Result<u8, String> {
         Some(Command::Nrepl(options)) => nrepl::run(options),
         Some(Command::Definition(options)) => definition(options),
         Some(Command::ValidateExterns(options)) => {
-            check(options, CheckMode::ValidateExterns, false, None)
+            check(options, CheckMode::ValidateExterns, false, None, None)
         }
         Some(Command::ExportExterns(options)) => export_externs(options),
         Some(Command::ProposeContracts {
@@ -154,6 +159,7 @@ fn check(
     mode: CheckMode,
     check_unannotated: bool,
     stdin_filename: Option<&Path>,
+    mut baseline: Option<Baseline>,
 ) -> Result<u8, String> {
     let validate_externs = mode == CheckMode::ValidateExterns;
     let stdin = check_stdin_input(&options.project.paths, stdin_filename, validate_externs)?;
@@ -196,21 +202,31 @@ fn check(
     } = project;
     let format = options.format();
     let color = format == Format::Pretty && options.color.enabled();
+    let show_banner = format == Format::Pretty
+        && baseline
+            .as_ref()
+            .is_none_or(|baseline| !baseline.is_emitting());
     let mut session = Session::default().with_unannotated_bodies(check_unannotated);
     session.set_java_classpath(classpath);
     session.set_project_suppressions(suppressions);
     if files.len() == 1 && externs.is_empty() && dependencies.is_empty() {
         let (path, source) = files.first_key_value().unwrap();
-        if format == Format::Pretty {
+        if show_banner {
             eprint!("{}", output::checking(&format!("`{path}`"), color));
         }
         let mut report = session.check(path, source);
+        if let Some(baseline) = &mut baseline {
+            baseline.apply(&session, &mut report, source);
+        }
         mode.apply(&mut report);
+        if let Some(baseline) = &baseline
+            && baseline.emit()?
+        {
+            eprint!("{}", output::plain(&report));
+            return Ok(u8::from(!report.ok));
+        }
         match format {
-            Format::Json => println!(
-                "{}",
-                serde_json::to_string(&report).map_err(|e| e.to_string())?
-            ),
+            Format::Json => println!("{}", check_json(&report, baseline.as_ref())?),
             Format::Pretty => eprint!("{}", output::pretty(&report, source, color)),
             Format::Plain => print!("{}", output::plain(&report)),
             Format::Sarif => {
@@ -219,9 +235,11 @@ fn check(
                     std::slice::from_ref(&report),
                     report.complete,
                     stdin,
+                    baseline.as_ref(),
                 )?;
             }
         }
+        print_baseline_count(baseline.as_ref(), format);
         return Ok(u8::from(!report.ok));
     }
     let sources: Vec<_> = files
@@ -238,7 +256,7 @@ fn check(
         files.len(),
         if files.len() == 1 { "" } else { "s" }
     );
-    if format == Format::Pretty {
+    if show_banner {
         eprint!("{}", output::checking(&target, color));
     }
     let extern_sources: Vec<_> = externs
@@ -252,11 +270,24 @@ fn check(
     } else {
         session.check_project_with_externs(&sources, &extern_sources)
     };
-    if mode == CheckMode::AllowIncomplete {
+    if let Some(baseline) = &mut baseline {
+        for (report, source) in result.files.iter_mut().zip(&sources) {
+            baseline.apply(&session, report, source.source);
+        }
+    }
+    if mode == CheckMode::AllowIncomplete || baseline.is_some() {
         for report in &mut result.files {
             mode.apply(report);
         }
         result.ok = result.files.iter().all(|report| report.ok);
+    }
+    if let Some(baseline) = &baseline
+        && baseline.emit()?
+    {
+        for report in &result.files {
+            eprint!("{}", output::plain(report));
+        }
+        return Ok(u8::from(!result.ok));
     }
     if format == Format::Sarif {
         write_check_sarif(
@@ -264,12 +295,10 @@ fn check(
             &result.files,
             result.complete,
             stdin,
+            baseline.as_ref(),
         )?;
     } else if format == Format::Json {
-        println!(
-            "{}",
-            serde_json::to_string(&result).map_err(|e| e.to_string())?
-        );
+        println!("{}", check_json(&result, baseline.as_ref())?);
     } else {
         for (report, source) in result
             .files
@@ -301,9 +330,37 @@ fn check(
             );
         }
     }
+    print_baseline_count(baseline.as_ref(), format);
     Ok(u8::from(
         !result.ok || (validate_externs && !result.complete),
     ))
+}
+
+fn check_json(
+    report: &impl serde::Serialize,
+    baseline: Option<&Baseline>,
+) -> Result<String, String> {
+    match baseline {
+        Some(baseline) if baseline.count() > 0 => baseline.json(report),
+        _ => serde_json::to_string(report),
+    }
+    .map_err(|error| error.to_string())
+}
+
+fn print_baseline_count(baseline: Option<&Baseline>, format: Format) {
+    let count = baseline.map_or(0, Baseline::count);
+    if count == 0 {
+        return;
+    }
+    let summary = format!(
+        "Baseline matched {count} existing type finding{}",
+        if count == 1 { "" } else { "s" }
+    );
+    match format {
+        Format::Pretty => eprintln!("{summary}"),
+        Format::Plain => println!("{summary}"),
+        Format::Json | Format::Sarif => {}
+    }
 }
 
 fn check_stdin_input<'a>(
@@ -333,6 +390,7 @@ fn write_check_sarif(
     files: &[Report],
     complete: bool,
     stdin: Option<&str>,
+    baseline: Option<&Baseline>,
 ) -> Result<(), String> {
     let mut report = sarif::Report::new()?;
     for file in files {
@@ -350,6 +408,17 @@ fn write_check_sarif(
                 &finding.message,
                 finding.span,
             )?;
+        }
+        if let Some(baseline) = baseline {
+            for finding in baseline.matched(&file.path) {
+                report.record_baselined(
+                    artifact,
+                    &finding.code,
+                    finding.severity,
+                    &finding.message,
+                    finding.span,
+                )?;
+            }
         }
     }
     report.write(output, "Parenox Type Checker", Some(complete))
@@ -418,6 +487,7 @@ fn print_export_diagnostics(
                 &mut io::stderr().lock(),
                 &report.files,
                 report.complete,
+                None,
                 None,
             )?;
         }

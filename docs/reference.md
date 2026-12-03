@@ -20,7 +20,7 @@ are never applied automatically.
 
 | Check exit code | Meaning |
 |---|---|
-| 0 | No unsuppressed diagnostics, or only warnings with `--allow-incomplete` |
+| 0 | All findings are accepted by an explicit suppression, the baseline, or `--allow-incomplete` |
 | 1 | Diagnostics not accepted by the selected options |
 | 2 | Usage, configuration, or I/O error |
 
@@ -109,6 +109,30 @@ quoted data, discards, or inactive reader branches. Supported rules are
 do not change inferred types; JSON retains the original finding in
 `suppressed` and the report remains incomplete. Invalid directives and
 unmatched ones in fully checked code report `PNX9006` and `PNX9007`.
+
+### Diagnostic baselines
+
+Record existing type findings during adoption, then use the same source scope
+and checking flags in CI.
+
+```sh
+parenox check --allow-incomplete --emit-baseline > parenox-baseline.json
+parenox check --allow-incomplete --baseline parenox-baseline.json
+```
+
+Run both commands from the project root. The baseline stores the path,
+containing top-level form, range within that form, diagnostic code, message
+and occurrence count. Adding lines before a form preserves its matches.
+An edit to the containing form or an additional occurrence can report a new
+finding. The eligible codes are the four targeted type-suppression codes
+above. Reader failures, resolution errors and coverage diagnostics keep
+their regular status.
+
+Generation writes the baseline JSON to stdout and remaining diagnostics
+to stderr. Applying it keeps matched diagnostics under `baselined` in JSON,
+with their original IDs and spans. SARIF records them with
+`baselineState: "unchanged"`. The coverage status still describes the
+underlying analysis.
 
 ## A project-sized example
 

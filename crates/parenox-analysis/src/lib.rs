@@ -111,6 +111,11 @@ impl From<reader::ReadError> for Diagnostic {
 }
 
 impl Diagnostic {
+    /// Whether this is a type finding eligible for an explicit suppression.
+    pub fn is_suppressible_type_finding(&self) -> bool {
+        suppressions::suppressible(&self.code).is_some()
+    }
+
     pub fn title(&self) -> &str {
         self.headline.as_deref().unwrap_or(&self.message)
     }

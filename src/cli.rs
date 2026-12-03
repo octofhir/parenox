@@ -30,6 +30,12 @@ pub(crate) enum Command {
         /// Check recognized function and method bodies without a declared signature.
         #[arg(long)]
         check_unannotated: bool,
+        /// Accept matching source type findings from this baseline file.
+        #[arg(long, value_name = "FILE", conflicts_with = "emit_baseline")]
+        baseline: Option<PathBuf>,
+        /// Emit a JSON baseline of the current source type findings to stdout.
+        #[arg(long, conflicts_with_all = ["format", "json"])]
+        emit_baseline: bool,
     },
     /// Evaluate Clojure forms.
     Eval(EvalOptions),

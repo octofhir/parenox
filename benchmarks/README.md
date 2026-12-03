@@ -652,6 +652,19 @@ per-run medians was 135.41 → 138.58 ms cold, 11.69 → 11.74 ms warm,
 and 101.13 → 12.20 ms after the edit. All three pairs produced
 identical findings and coverage, including the new argument error.
 
+### CLI diagnostic baselines
+
+On the pinned Clojure LSP and Malli projects, baseline generation
+captured 61 and 2 existing type findings, respectively. Applying it
+retained those occurrences in the JSON audit fields. Clojure LSP still
+reported the unresolved spec and exited 1. With `--allow-incomplete`,
+Malli exited 0 and retained its coverage warnings.
+
+Across 30 alternating CLI runs per policy and project with full body
+checks enabled, median wall time moved from 174.00 to 175.95 ms on
+Clojure LSP and from 98.99 to 97.10 ms on Malli. Both modes covered
+the same 1,486 and 1,124 functions, respectively.
+
 ### Integrated revision against `f05e543`
 
 A clean build of `f05e543` and the integrated revision ran four alternating
