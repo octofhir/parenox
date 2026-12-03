@@ -343,6 +343,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "or"
                 | "when"
                 | "when-not"
+                | "with-open"
                 | "nil?"
                 | "some?"
                 | "map"

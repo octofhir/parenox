@@ -1252,3 +1252,23 @@ coverage of 1,124 functions.
 Over 40 alternating release runs per build and project, median analyzer
 time moved from 154.15 to 154.04 ms on Clojure LSP and from 63.62 to
 63.50 ms on Malli.
+
+## Resource scope in `with-open`
+
+The standard macro binds resources in order and closes them in reverse.
+The checker visits its initializers, body and implicit JVM calls to
+`close`. A failed later initializer still closes earlier resources.
+An exception from cleanup replaces a pending result or exception on that
+path. An empty binding vector preserves the ordinary body and permits
+tail `recur`. The lexical scope is shared with navigation.
+
+On Clojure LSP `1e93ac5`, this checks the implicit cleanup in
+`feature/java_interop.clj:67`. Full body checks report seven additional
+nullable receiver findings across two expressions at that site.
+Coverage remains 1,486 functions, and Malli's diagnostics and coverage
+are unchanged. The stdio language server shows a resource's inferred
+type on hover and updates it after an unsaved initializer edit.
+
+Over 40 alternating release runs per build and project, median analyzer
+time moved from 187.18 to 185.75 ms on Clojure LSP and from 82.83 to
+83.13 ms on Malli.

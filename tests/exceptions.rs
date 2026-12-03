@@ -6,6 +6,98 @@ fn check(expression: &str, expected: &str) -> Report {
 }
 
 #[test]
+fn with_open_runs_cleanup_after_a_failed_later_initializer() {
+    let report = check(
+        r#"(try
+              (with-open [resource nil
+                          resource (throw (ex-info "second initializer" {}))]
+                (inc "body unreachable"))
+              (catch NullPointerException _ :cleanup)
+              (catch clojure.lang.ExceptionInfo _ :initializer))"#,
+        "#{:cleanup}",
+    );
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.expected.as_deref(), Some("Non-nil JVM receiver"));
+    assert_eq!(finding.actual.as_deref(), Some("Nil"));
+}
+
+#[test]
+fn with_open_empty_bindings_preserve_tail_recur() {
+    let report = check(
+        "(loop [again true] (with-open [] (if again (recur false) :done)))",
+        "#{:done}",
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+
+    let blocked = check(
+        "(loop [again true] (with-open [resource nil] (if again (recur false) :done)))",
+        "#{:done}",
+    );
+    assert!(blocked.diagnostics.iter().any(|finding| {
+        finding.code == "PNX1001" && finding.message == "Cannot recur across try"
+    }));
+}
+
+#[test]
+fn with_open_uses_sequential_bindings_for_navigation() {
+    let source = r#"(ns demo)
+      (defn f {:t/sig '[:-> t/any]} []
+        (with-open [outer nil inner outer] inner))"#;
+    let mut session = Session::default();
+    session.check("scope.clj", source);
+    let outer_use = source.find("inner outer").unwrap() + "inner ".len();
+    let inner_use = source.rfind("inner").unwrap();
+    for (usage, pattern) in [(outer_use, "outer nil"), (inner_use, "inner outer")] {
+        let binding = session.definition("scope.clj", usage).unwrap();
+        assert_eq!(binding.span.start.offset, source.find(pattern).unwrap());
+    }
+}
+
+#[test]
+#[ignore = "requires local JDK metadata and the pinned Clojure CLI/JVM"]
+fn with_open_checks_jvm_members_and_matches_cleanup_order() {
+    let report = check(
+        r#"(with-open [reader (java.io.StringReader. "text")] (.read reader))"#,
+        "int?",
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+
+    let oracle = r#"(do
+      (assert (= "1.13.0-alpha11" (clojure-version)))
+      (assert (= (int \t)
+                 (with-open [reader (java.io.StringReader. "text")] (.read reader))))
+      (let [events (atom [])
+            closer (fn [name] (reify java.io.Closeable
+                                (close [_] (swap! events conj name))))]
+        (assert (= :body-result
+                   (with-open [x (closer :first) x (closer :second)]
+                     (swap! events conj :body)
+                     :body-result)))
+        (assert (= [:body :second :first] @events))
+        (reset! events [])
+        (assert (= :cleanup
+                   (try (with-open [a (closer :outer)
+                                     b nil
+                                     c (throw (ex-info "initializer" {}))]
+                          (swap! events conj :body))
+                        (catch NullPointerException _ :cleanup))))
+        (assert (= [:outer] @events))))"#;
+    let output = std::process::Command::new("clojure")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["-M", "-e", oracle])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn arithmetic_distinguishes_unary_casts_from_inlined_and_eager_evaluation() {
     let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
 (defn unary {:t/sig '[:-> (s/tuple nil? nil? #{true})]} [] [(+ nil) (* nil) (= 4 (+ 4))])

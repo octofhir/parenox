@@ -37,8 +37,8 @@ fn known_core_vars_without_a_model_report_a_coverage_gap() {
 #[test]
 fn the_core_catalog_distinguishes_opaque_macros_vars_and_missing_names() {
     let source = r#"(ns demo (:refer-clojure :exclude [rand-int gensym]))
-        (defn resource {:t/sig '[:-> t/any]} []
-          (with-open [input (java.io.StringReader. "text")] (slurp input)))
+        (defn capture {:t/sig '[:-> t/any]} []
+          (with-out-str (print "text")))
         (defn known {:t/sig '[:-> t/any]} [] (clojure.core/rand-int 10))
         (defn excluded {:t/sig '[:-> t/any]} [] (rand-int 10))
         (defn qualified-gensym {:t/sig '[:-> symbol?]} [] (clojure.core/gensym "text"))
@@ -62,7 +62,7 @@ fn the_core_catalog_distinguishes_opaque_macros_vars_and_missing_names() {
     assert_eq!(
         findings,
         [
-            ("PNX9001", "with-open"),
+            ("PNX9001", "with-out-str"),
             ("PNX9001", "clojure.core/rand-int"),
             ("PNX2304", "rand-int"),
             ("PNX2304", "gensym"),

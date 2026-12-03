@@ -1,6 +1,7 @@
 //! Explicit exceptional exits and Clojure's structured exception data.
 mod effects;
 mod handlers;
+mod resources;
 
 pub(super) use effects::Throws;
 

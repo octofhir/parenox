@@ -899,7 +899,7 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
                 return self.thread(args, thread);
             }
             match local {
-                "let" | "loop" => return self.bindings(args, local),
+                "let" | "loop" | "with-open" => return self.bindings(args, local),
                 "if-let" | "if-some" => return self.conditional_binding(args, true),
                 "when-let" | "when-some" | "when-first" => {
                     return self.conditional_binding(args, false);
@@ -1375,7 +1375,7 @@ impl<'a, F: FnMut(&str, &str, usize) -> ProjectCall> References<'a, '_, F> {
         if let Some((bindings, body)) = args.split_first()
             && let Some(bindings) = bindings.vector()
             && let (pairs, []) = bindings.as_chunks::<2>()
-            && (!matches!(operator, "let*" | "loop*")
+            && (!matches!(operator, "let*" | "loop*" | "with-open")
                 || pairs
                     .iter()
                     .all(|[pattern, _]| raw_local_symbol(pattern).is_some()))

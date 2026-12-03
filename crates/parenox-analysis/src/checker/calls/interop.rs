@@ -149,6 +149,30 @@ pub(in crate::checker) fn is_modeled_string_member(name: &str) -> bool {
 }
 
 impl Checker<'_> {
+    pub(in crate::checker) fn close_resource(&mut self, binding: &Form, scope: &Env) -> Value {
+        let span = binding.without_metadata().span;
+        if scope
+            .get(binding.symbol().unwrap())
+            .is_some_and(|value| value.known == Type::Nil)
+        {
+            self.diagnostics.push(crate::Diagnostic::type_mismatch(
+                span,
+                "with-open calls .close",
+                "Non-nil JVM receiver".into(),
+                Type::Nil.to_string(),
+            ));
+            self.null_pointer();
+            return Value::new(Type::Never);
+        }
+        self.jvm_instance_dot(
+            dot_member_site("close", span, "", true),
+            binding,
+            &[],
+            span,
+            scope,
+        )
+    }
+
     fn direct_java_result<'a>(&self, form: &Form, value: &'a Value) -> Option<&'a JvmResult> {
         let result = value.jvm_result.as_ref()?;
         let form = form.without_metadata();

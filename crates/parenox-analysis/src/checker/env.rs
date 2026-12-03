@@ -146,6 +146,18 @@ impl Env {
         self.bindings.contains_key(name)
     }
 
+    /// Capture the current resource before another binding can shadow it.
+    pub(super) fn resource_scope(&self, name: &str) -> Self {
+        let mut resource = Self::new();
+        if let Some(binding) = self.bindings.get(name) {
+            resource.bindings.insert(name.into(), binding.clone());
+        }
+        if let Some(hint) = self.java_hints.get(name) {
+            resource.java_hints.insert(name.into(), hint.clone());
+        }
+        resource
+    }
+
     pub(super) fn prove_qualified_identifier(&mut self, name: &str, wanted: Type) {
         if let Some(binding) = self.bindings.get_mut(name) {
             let known = &binding.value.known;

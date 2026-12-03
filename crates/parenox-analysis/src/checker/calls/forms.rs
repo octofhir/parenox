@@ -10,6 +10,7 @@ pub(super) enum CoreForm {
     NamedThread,
     Let,
     LetFn,
+    WithOpen,
     Loop,
     Comprehension { lazy: bool },
     Cond,
@@ -46,6 +47,7 @@ impl CoreForm {
             "as->" => Self::NamedThread,
             "let" => Self::Let,
             "letfn" => Self::LetFn,
+            "with-open" => Self::WithOpen,
             "loop" => Self::Loop,
             "for" => Self::Comprehension { lazy: true },
             "doseq" => Self::Comprehension { lazy: false },
@@ -138,6 +140,19 @@ impl Checker<'_> {
             CoreForm::Thread(threading) => self.thread_form(xs, span, env, threading, name, tail),
             CoreForm::NamedThread => self.named_thread(xs, span, env, tail),
             CoreForm::Let => self.let_form(xs, span, env, tail, false),
+            CoreForm::WithOpen => {
+                if self
+                    .model
+                    .can_use_standard_core(xs[0].symbol().unwrap(), self.globals)
+                {
+                    self.with_open_form(&xs[1..], span, env, tail)
+                } else {
+                    self.unchecked_form(
+                        xs[0].span,
+                        "Standard clojure.core/with-open is unconfirmed",
+                    )
+                }
+            }
             CoreForm::LetFn => {
                 if self
                     .model
