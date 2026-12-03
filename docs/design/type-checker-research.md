@@ -1381,3 +1381,21 @@ a coverage warning.
 With branch narrowing, 40 alternating release checks kept both pinned
 projects' findings and coverage. Median analyzer time moved from
 159.28 to 158.62 ms on Clojure LSP and from 67.22 to 67.67 ms on Malli.
+
+## JVM array index ranges
+
+Known array lengths and bounded integer indices determine whether an
+access is always in bounds, always out of bounds, or can do either.
+The same bounds inform `aget`, array stores, `nth`, `get`, and
+`contains?`. A three-argument `nth` keeps its fallback on the
+out-of-bounds path. When the entire range misses, the result also
+retains the fallback's literal collection shape. `alength` produces
+a nonnegative JVM int even when the exact length is unknown.
+
+The array fixture covers negative, valid, and too-large positions.
+Its read, store, fallback, and membership behavior agrees with
+Clojure 1.13.0-alpha11.
+
+Both pinned projects kept the same findings and coverage in 40 alternating
+release runs. Median analyzer time moved from 158.59 to 158.16 ms on
+Clojure LSP and from 65.10 to 65.17 ms on Malli.

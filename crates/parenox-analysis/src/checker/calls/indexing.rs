@@ -1,6 +1,6 @@
 //! Strict indexing through clojure.core/nth and vector invocation.
 use super::super::{Checker, Env, LiteralContainer, Value, literal_vector_value};
-use super::arrays::{array_index_in_bounds, boxed_array_element};
+use super::arrays::{array_indices_in_bounds, boxed_array_element, stable_array_index_bounds};
 use super::{WrittenBuiltin, call_returns};
 use crate::reader::{Form, Span};
 use crate::types::{IndexedItem, IndexedRange, IntegerRange, IntegerType, JvmArrayClass, Type};
@@ -346,22 +346,23 @@ impl Checker<'_> {
             fallback.map(|value| &value.known),
             IndexedAccess::Nth,
         ));
-        if let Some(index) = index {
-            let fallback_proof = || fallback.and_then(|value| value.literal_container.as_ref());
-            let selected = if collection.known == Type::Nil
-                || (array && array_index_in_bounds(index, length) == Some(false))
+        let fallback_proof = || fallback.and_then(|value| value.literal_container.as_ref());
+        let selected = match (index, proof) {
+            (Some(_), _) if collection.known == Type::Nil => fallback_proof(),
+            (Some(index), Some((items, vector))) => match usize::try_from(index) {
+                Ok(index) if index < items.len() => vector.position_child(index),
+                _ => fallback_proof(),
+            },
+            _ if array
+                && stable_array_index_bounds(key_type).is_some_and(|bounds| {
+                    array_indices_in_bounds(Some(bounds), length) == Some(false)
+                }) =>
             {
                 fallback_proof()
-            } else if let Some((items, vector)) = proof {
-                match usize::try_from(index) {
-                    Ok(index) if index < items.len() => vector.position_child(index),
-                    _ => fallback_proof(),
-                }
-            } else {
-                None
-            };
-            result.literal_container = selected.cloned();
-        }
+            }
+            _ => None,
+        };
+        result.literal_container = selected.cloned();
         result
     }
 
@@ -497,6 +498,18 @@ impl Checker<'_> {
                     return Type::union(parts.iter().map(|part| {
                         self.nth_value((part, collection.1, collection.2), key, fallback, access)
                     }));
+                }
+                Type::JvmArray(class)
+                    if matches!(access, IndexedAccess::Nth)
+                        && key.0.has_stable_integer_conversion() =>
+                {
+                    return self.read_array_at(
+                        *class,
+                        collection.2,
+                        Some((min, max)),
+                        key.1,
+                        fallback,
+                    );
                 }
                 vector => {
                     if let Some(item) = vector.vector_range(min, max) {
@@ -639,7 +652,13 @@ impl Checker<'_> {
                 );
             }
             Type::JvmArray(class) if matches!(access, IndexedAccess::Nth) => {
-                return self.read_array_at(*class, length, Some(index.0), index.1, fallback);
+                return self.read_array_at(
+                    *class,
+                    length,
+                    Some((index.0, index.0)),
+                    index.1,
+                    fallback,
+                );
             }
             _ => {}
         }
@@ -691,23 +710,31 @@ impl Checker<'_> {
         &mut self,
         class: JvmArrayClass,
         length: Option<usize>,
-        index: Option<i32>,
+        indices: Option<(i32, i32)>,
         span: Span,
         fallback: Option<&Type>,
     ) -> Type {
-        let in_bounds = index
-            .and_then(|index| array_index_in_bounds(index, length))
-            .or_else(|| (length == Some(0)).then_some(false));
+        let in_bounds = array_indices_in_bounds(indices, length);
         if in_bounds == Some(false) {
             if let Some(default) = fallback {
                 return default.clone();
             }
             self.array_index_out_of_bounds();
-            let message = match (index, length) {
-                (Some(index), Some(length)) => {
+            let message = match (indices, length) {
+                (Some((index, last)), Some(length)) if index == last => {
                     format!("Index {index} is out of bounds for a JVM array of length {length}")
                 }
-                (Some(index), None) => format!("Index {index} is out of bounds for a JVM array"),
+                (Some((index, last)), None) if index == last => {
+                    format!("Index {index} is out of bounds for a JVM array")
+                }
+                (Some((min, max)), Some(length)) => {
+                    format!(
+                        "Indices {min}..={max} are out of bounds for a JVM array of length {length}"
+                    )
+                }
+                (Some((min, max)), None) => {
+                    format!("Indices {min}..={max} are out of bounds for a JVM array")
+                }
                 (None, _) => "Cannot index an empty JVM array".into(),
             };
             self.error("PNX2801", span, message);

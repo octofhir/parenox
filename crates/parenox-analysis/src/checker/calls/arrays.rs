@@ -64,11 +64,37 @@ pub(in crate::checker) fn boxed_array_element(class: JvmArrayClass) -> Type {
     }
 }
 
-pub(super) fn array_index_in_bounds(index: i32, length: Option<usize>) -> Option<bool> {
+fn array_index_in_bounds(index: i32, length: Option<usize>) -> Option<bool> {
     if index < 0 || index == i32::MAX {
         return Some(false);
     }
     length.map(|length| (index as usize) < length)
+}
+
+pub(super) fn array_indices_in_bounds(
+    indices: Option<(i32, i32)>,
+    length: Option<usize>,
+) -> Option<bool> {
+    if length == Some(0) {
+        return Some(false);
+    }
+    let (min, max) = indices?;
+    if min == max {
+        return array_index_in_bounds(min, length);
+    }
+    if max < 0 || (min >= 0 && array_index_in_bounds(min, length) == Some(false)) {
+        Some(false)
+    } else if min >= 0 && array_index_in_bounds(max, length) == Some(true) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+pub(super) fn stable_array_index_bounds(key: &Type) -> Option<(i32, i32)> {
+    key.has_stable_integer_conversion()
+        .then(|| key.integer_i32_bounds())
+        .flatten()
 }
 
 pub(in crate::checker) fn array_key_is_nonnumeric(key: &Type) -> bool {
@@ -155,8 +181,11 @@ impl Checker<'_> {
             && let Some(index) = key.exact_long_value()
         {
             // RT.get uses Number.intValue(), which can wrap an integral key.
-            return array_index_in_bounds(index as i32, length)
-                .or_else(|| (length == Some(0)).then_some(false));
+            let index = index as i32;
+            return array_indices_in_bounds(Some((index, index)), length);
+        }
+        if let Some(indices) = stable_array_index_bounds(key) {
+            return array_indices_in_bounds(Some(indices), length);
         }
         if array_key_is_nonnumeric(key) {
             return Some(false);
@@ -241,7 +270,11 @@ impl Checker<'_> {
         let length = receiver
             .known_array_length()
             .and_then(|size| i32::try_from(size).ok());
-        Value::new(length.map_or(Type::Integral(IntegerType::FIXED_INT32), Type::Integer))
+        let lengths = Type::Integral(IntegerType {
+            range: IntegerRange::Interval(0, i32::MAX),
+            ..IntegerType::FIXED
+        });
+        Value::new(length.map_or(lengths, Type::Integer))
     }
 
     pub(super) fn array_get(
@@ -551,7 +584,7 @@ impl Checker<'_> {
                     .iter()
                     .map(|part| self.access_array_index(class, length, part, span)),
             ),
-            _ => self.read_array_at(class, length, index.exact_integer_value(), span, None),
+            _ => self.read_array_at(class, length, index.integer_i32_bounds(), span, None),
         }
     }
 
@@ -598,6 +631,10 @@ impl Checker<'_> {
                 Type::Character => return Type::Integral(IntegerType::FIXED_INT32),
                 _ => {}
             }
+        }
+        if let Some((min, max)) = stable_array_index_bounds(index) {
+            return Type::fixed_int_range(i64::from(min), i64::from(max) + 1)
+                .expect("bounded JVM int interval");
         }
         if array_key_is_nonnumeric(index) {
             if *index == Type::Nil {

@@ -520,6 +520,50 @@ fn nth_on_arrays_checks_element_type_fallbacks_and_jvm_index_bounds() {
 }
 
 #[test]
+fn bounded_array_indices_preserve_possible_reads_and_fallbacks() {
+    let source = r#"
+(ns demo (:require [clojure.spec.alpha :as s]))
+(defn direct-read {:t/sig '[(s/int-in 0 2) :-> int?]} [index]
+  (try (aget (int-array [4 5]) index)
+       (catch ArrayIndexOutOfBoundsException _ :unreachable)))
+(defn applied-read {:t/sig '[(s/int-in 0 2) :-> boolean?]} [index]
+  (apply nth [(boolean-array 2) index nil]))
+(defn lookup {:t/sig '[(s/int-in 0 2) :-> int?]} [index]
+  (get (int-array 2) index :missing))
+(defn present {:t/sig '[(s/int-in 0 2) :-> #{true}]} [index]
+  (contains? (int-array 2) index))
+(defn misses {:t/sig '[(s/int-in -3 0) :-> #{:missing}]} [index]
+  (first (nth (int-array 2) index [:missing])))
+(defn mixed {:t/sig '[(s/int-in -1 3) :-> (s/or :value int? :bounds #{:bounds})]} [index]
+  (try (aget (int-array 2) index)
+       (catch ArrayIndexOutOfBoundsException _ :bounds)))
+(defn guard {:t/sig '[(s/int-in 0 4) :-> int?]} [index]
+  (if (< index 2) (nth (byte-array 2) index :missing) 0))
+(defn write {:t/sig '[(s/int-in 0 2) :-> int?]} [index]
+  (try (aset-int (int-array 2) index 7)
+       (catch ArrayIndexOutOfBoundsException _ :unreachable)))
+(defn nonnegative-length {:t/sig '[bytes? :-> #{true}]} [buffer]
+  (<= 0 (alength buffer)))
+"#;
+    let report = Session::default().check("arrays.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn after-end {:t/sig '[(s/int-in 2 4) :-> #{:caught}]} [index]
+  (try (aget (int-array 2) index)
+       (catch ArrayIndexOutOfBoundsException _ :caught)))"#;
+    let report = Session::default().check("arrays.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2801", "{report:#?}");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "index"
+    );
+}
+
+#[test]
 fn array_sequence_reads_preserve_boxed_types_and_possible_emptiness() {
     let source = r#"
 (ns demo (:require [clojure.spec.alpha :as s]))
