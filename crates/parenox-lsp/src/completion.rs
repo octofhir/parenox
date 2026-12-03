@@ -132,6 +132,7 @@ struct Site {
     range: Range<usize>,
     kind: SyntaxKind,
     empty_call: Option<bool>, // Some(true) if the head is followed by a closing paren.
+    written_arity: Option<usize>,
     require: Option<require::Target>,
     import: Option<import::Target>,
 }
@@ -153,33 +154,77 @@ impl Site {
         }) {
             return None;
         }
-        let empty_call = if matches!(parent.kind(), List | Error) {
+        let (empty_call, written_arity) = if matches!(parent.kind(), List | Error) {
             let mut forms = parent
                 .children_with_tokens()
                 .filter(|node| !node.kind().is_trivia());
             if forms.next().is_some_and(|node| node.kind() == OpenParen)
                 && forms.next().and_then(|node| node.into_token()).as_ref() == Some(&token)
             {
-                match forms.next().map(|node| node.kind()) {
-                    None => Some(false),
-                    Some(CloseParen) => Some(true),
-                    _ => None,
+                match forms.next() {
+                    None => (Some(false), None),
+                    Some(next) if next.kind() == CloseParen => (Some(true), None),
+                    Some(first)
+                        if kind == Symbol
+                            && token.text().contains('/')
+                            && parent.kind() == List
+                            && !threading_parent(&parent) =>
+                    {
+                        let operands = std::iter::once(first).chain(forms).map(|form| form.kind());
+                        (None, written_call_arity(operands))
+                    }
+                    _ => (None, None),
                 }
             } else {
-                None
+                (None, None)
             }
         } else {
-            None
+            (None, None)
         };
         let bytes = token.text_range();
         Some(Self {
             range: usize::from(bytes.start())..usize::from(bytes.end()),
             kind,
             empty_call,
+            written_arity,
             require: require::target(&token),
             import: import::target(&token),
         })
     }
+}
+
+fn written_call_arity(operands: impl Iterator<Item = SyntaxKind>) -> Option<usize> {
+    use SyntaxKind::*;
+    let mut arity = 0;
+    for operand in operands {
+        match operand {
+            Discard => {}
+            CloseParen => return (arity > 0).then_some(arity),
+            Conditional | UnquoteSplicing | Error | ErrorToken => return None,
+            _ => arity += 1,
+        }
+    }
+    None
+}
+
+fn threading_parent(list: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    list.parent()
+        .filter(|parent| parent.kind() == List)
+        .and_then(|parent| {
+            parent
+                .children_with_tokens()
+                .filter(|form| !form.kind().is_trivia() && form.kind() != Discard)
+                .nth(1)?
+                .into_token()
+        })
+        .is_some_and(|head| {
+            let name = head.text();
+            matches!(
+                name.strip_prefix("clojure.core/").unwrap_or(name),
+                "->" | "->>" | "some->" | "some->>" | "cond->" | "cond->>" | "doto" | ".."
+            )
+        })
 }
 
 fn gap_at(node: &SyntaxNode, offset: usize) -> bool {
@@ -318,15 +363,19 @@ pub fn complete(
         && prefix != "/"
     {
         let require_alias = session.completion_require_alias(path, qualifier, offset);
+        let instance = member.starts_with('.');
+        let java_arity = site
+            .written_arity
+            .and_then(|count| count.checked_sub(usize::from(instance)));
         let java = if require_alias.is_none() {
             session
                 .completion_java_class(path, qualifier)
-                .and_then(|class| dependencies.matching_java(class, member, LIMIT + 1))
+                .and_then(|class| dependencies.matching_java(class, member, java_arity, LIMIT + 1))
         } else {
             None
         };
         if let Some(members) = java {
-            let dot = if member.starts_with('.') { "." } else { "" };
+            let dot = if instance { "." } else { "" };
             members
                 .into_iter()
                 .map(|member| {
@@ -336,8 +385,13 @@ pub fn complete(
                         JavaMemberKind::Field => 5,
                         JavaMemberKind::Constant => 21,
                     };
-                    json!({"label":label,"kind":kind,"detail":member.detail(),
-                    "textEdit":{"range":range,"newText":label}})
+                    let mut item = json!({"label":label,"kind":kind,"detail":member.detail(),
+                    "textEdit":{"range":range,"newText":label}});
+                    if let Some(arity) = java_arity {
+                        let rank = u8::from(member.arity() != Some(arity));
+                        item["sortText"] = json!(format!("{rank}{label}"));
+                    }
+                    item
                 })
                 .collect()
         } else if let Some(namespace) =

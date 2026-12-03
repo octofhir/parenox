@@ -63,6 +63,12 @@ declaration to recognize that call. The nested argument `arglist-str` moved
 from missing to first, bringing top-three coverage to all eight tasks and mean
 reciprocal rank to 0.875.
 
+JVM call completion uses the number of written operands to prioritize methods
+with the matching descriptor arity. The `System/getProperty` completion in
+Clojure LSP's `shared.clj` moved from second to first in reply order and by
+sort key. Seven of the eight tasks now rank first, with a mean reciprocal rank
+of 0.9375.
+
 ## Linting with the same two rules
 
 On Clojure LSP `1e93ac5`, both tools checked the same 127 `.clj` files with

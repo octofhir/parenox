@@ -36,7 +36,8 @@ impl JavaMember {
         !self.synthetic && !self.object_fallback
     }
 
-    pub(super) fn arity(&self) -> Option<usize> {
+    /// Number of parameters in a method descriptor, excluding the receiver.
+    pub fn arity(&self) -> Option<usize> {
         self.arity
     }
 

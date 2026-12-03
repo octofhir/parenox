@@ -186,6 +186,7 @@ impl DependencyCompletions {
         &self,
         class: &str,
         prefix: &str,
+        arity: Option<usize>,
         limit: usize,
     ) -> Option<Vec<JavaMember>> {
         let instance = prefix.strip_prefix('.');
@@ -202,15 +203,18 @@ impl DependencyCompletions {
             }
         });
         let prefix = instance.unwrap_or(prefix);
-        Some(
-            members
-                .as_ref()?
-                .iter()
-                .filter(|member| member.name.starts_with(prefix))
-                .take(limit)
-                .cloned()
-                .collect(),
-        )
+        let matching = members
+            .as_ref()?
+            .iter()
+            .filter(|member| member.name.starts_with(prefix));
+        if let Some(arity) = arity {
+            let preferred = matching
+                .clone()
+                .filter(|member| member.arity() == Some(arity));
+            let other = matching.filter(|member| member.arity() != Some(arity));
+            return Some(preferred.chain(other).take(limit).cloned().collect());
+        }
+        Some(matching.take(limit).cloned().collect())
     }
 
     pub(super) fn matching_java_classes(

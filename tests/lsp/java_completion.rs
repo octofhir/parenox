@@ -299,7 +299,8 @@ fn completes_static_java_members_from_jars_and_class_directories() {
                    (defn g [] fixture.jvm.Widget/v)\n\
                    (defn h [] (Widget/.incomplete nil))\n\
                    (defn i [] Widget/.visit)\n\
-                   (defn j [] Widget/.secret)";
+                   (defn j [] Widget/.secret)\n\
+                   (defn k [] (Widget/vi #_unused 7))";
     let row = source.lines().nth(1).unwrap();
     let start = row[..row.find("Widget/").unwrap()].encode_utf16().count();
     let requests = [
@@ -324,7 +325,12 @@ fn completes_static_java_members_from_jars_and_class_directories() {
         json!({"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{
             "textDocument":{"uri":file},"position":{"line":5,"character":25}
         }}),
-        json!({"jsonrpc":"2.0","id":7,"method":"shutdown"}),
+        json!({"jsonrpc":"2.0","id":7,"method":"textDocument/completion","params":{
+            "textDocument":{"uri":file},"position":{
+                "line":6,"character":source.lines().nth(6).unwrap().find("Widget/vi").unwrap() + "Widget/vi".len()
+            }
+        }}),
+        json!({"jsonrpc":"2.0","id":8,"method":"shutdown"}),
         json!({"jsonrpc":"2.0","method":"exit"}),
     ];
     let classpath = fixture.0.join("classpath.txt");
@@ -396,6 +402,12 @@ fn completes_static_java_members_from_jars_and_class_directories() {
         );
         assert!(items(5).is_empty(), "static method in instance context");
         assert!(items(6).is_empty(), "private method in instance context");
+        let [matching, other] = items(7).as_slice() else {
+            panic!("expected both visit overloads: {:?}", items(7));
+        };
+        assert_eq!(matching["detail"], "void (int)");
+        assert_eq!(other["detail"], "void ()");
+        assert!(matching["sortText"].as_str().unwrap() < other["sortText"].as_str().unwrap());
     }
 }
 
