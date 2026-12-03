@@ -1367,3 +1367,17 @@ The expected values in the bounded-ordering fixture agree with Clojure
 1.13.0-alpha11. Both pinned projects produced the same findings and
 coverage in 40 alternating release runs. Median analyzer time moved from
 162.08 to 161.51 ms on Clojure LSP and from 63.80 to 63.74 ms on Malli.
+
+An ordering test against an integer literal narrows a bounded fixed
+integer in the selected branch. The same rule works for a field of a
+known map. A true comparison chain applies the constraints of every
+adjacent pair. A false binary comparison applies the opposite bound.
+
+Clojure 1.13.0-alpha11 inlines the direct two-operand comparison. An
+explicit root write leaves this compiled comparison intact. Calls
+through the changed Var, including `apply` and variadic calls, report
+a coverage warning.
+
+With branch narrowing, 40 alternating release checks kept both pinned
+projects' findings and coverage. Median analyzer time moved from
+159.28 to 158.62 ms on Clojure LSP and from 67.22 to 67.67 ms on Malli.

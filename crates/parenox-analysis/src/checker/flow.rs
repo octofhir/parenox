@@ -1,5 +1,5 @@
 //! Control flow, type narrowing and core threading forms.
-mod counts;
+mod comparisons;
 mod selectors;
 mod spec_guards;
 
@@ -1387,6 +1387,9 @@ impl Checker<'_> {
         }
         match (op.as_str(), args) {
             (op, _) if is_string_search(op) => self.narrow_completed_string_search(test, env),
+            ("clojure.core/<" | "clojure.core/<=" | "clojure.core/>" | "clojure.core/>=", _) => {
+                self.narrow_integer_order(head, &op, args, truth, env);
+            }
             ("clojure.core/contains?", _) => {
                 if let Some(guard @ ResultGuard::VectorMembership { .. }) =
                     self.presence_result_guard(test, env)

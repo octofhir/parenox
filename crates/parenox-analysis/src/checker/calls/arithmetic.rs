@@ -44,7 +44,7 @@ pub(super) fn is_inlined_arithmetic(name: &str, arity: usize) -> bool {
     match name {
         "clojure.core/+" | "clojure.core/*" => arity >= 2,
         "clojure.core/-" => arity >= 1,
-        _ => false,
+        _ => arity == 2 && integer_comparison(name).is_some(),
     }
 }
 

@@ -1,7 +1,7 @@
-//! Flow through comparisons of a collection's count with an integer literal.
+//! Flow through ordered comparisons and tests of collection lengths.
 use crate::checker::{Checker, Env, calls::counted_type};
 use crate::reader::{Form, Kind, NumericLiteral, classify_number};
-use crate::types::{LengthBounds, Type};
+use crate::types::{IntegerType, LengthBounds, Type};
 
 #[derive(Clone, Copy)]
 enum Comparison {
@@ -22,11 +22,22 @@ struct CountTest<'form> {
 impl CountTest<'_> {
     fn refine(&self, ty: &Type, truth: bool) -> Type {
         self.comparison
-            .refine(ty, self.number, truth != self.negated)
+            .refine_count(ty, self.number, truth != self.negated)
     }
 }
 
 impl Comparison {
+    fn core(operation: &str) -> Option<Self> {
+        match operation {
+            "clojure.core/=" | "clojure.core/not=" => Some(Self::Equal),
+            "clojure.core/<" => Some(Self::Less),
+            "clojure.core/<=" => Some(Self::AtMost),
+            "clojure.core/>" => Some(Self::Greater),
+            "clojure.core/>=" => Some(Self::AtLeast),
+            _ => None,
+        }
+    }
+
     fn accepts(self, min: i64, max: i64, literal: i64, truth: bool) -> bool {
         match (self, truth) {
             (Self::Equal, true) => (min..=max).contains(&literal),
@@ -64,9 +75,13 @@ impl Comparison {
         })
     }
 
-    fn refine(self, ty: &Type, literal: i64, truth: bool) -> Type {
+    fn refine_count(self, ty: &Type, literal: i64, truth: bool) -> Type {
         if let Type::Union(parts) = ty {
-            return Type::union(parts.iter().map(|part| self.refine(part, literal, truth)));
+            return Type::union(
+                parts
+                    .iter()
+                    .map(|part| self.refine_count(part, literal, truth)),
+            );
         }
         let bounds = match ty {
             Type::String => Some((ty, 0, i64::from(i32::MAX))),
@@ -111,6 +126,35 @@ impl Comparison {
         }
         ty.clone()
     }
+
+    fn refine_integer(self, ty: &Type, literal: i64, truth: bool) -> Type {
+        if let Type::Union(parts) = ty {
+            return Type::union(
+                parts
+                    .iter()
+                    .map(|part| self.refine_integer(part, literal, truth)),
+            );
+        }
+        if !matches!(ty, Type::Integer(_) | Type::Integral(_))
+            || !ty.subtype_of(&Type::Integral(IntegerType::FIXED))
+        {
+            return ty.clone();
+        }
+        let Some((lower, upper)) = ty.integer_i32_bounds() else {
+            return ty.clone();
+        };
+        let lower = i64::from(lower);
+        let upper = i64::from(upper);
+        let Some((min, max)) = self.intersect(lower, upper, literal, truth) else {
+            return Type::Never;
+        };
+        if (min, max) == (lower, upper) {
+            return ty.clone();
+        }
+        let bounds = Type::fixed_int_range(min, max + 1).expect("bounded JVM int interval");
+        ty.integer_intersection(&bounds)
+            .expect("overlapping fixed integer ranges")
+    }
 }
 
 impl Checker<'_> {
@@ -146,6 +190,41 @@ impl Checker<'_> {
             .find(|truth| test.refine(known, !truth) == Type::Never)
     }
 
+    pub(super) fn narrow_integer_order(
+        &self,
+        head: &Form,
+        operation: &str,
+        operands: &[Form],
+        truth: bool,
+        env: &mut Env,
+    ) {
+        let Some(comparison) = Comparison::core(operation) else {
+            return;
+        };
+        if (!truth && operands.len() != 2)
+            || !head
+                .symbol()
+                .is_some_and(|name| self.model.can_use_standard_core(name, self.globals))
+        {
+            return;
+        }
+        // A true comparison chain proves each adjacent pair. A false chain
+        // with more than two operands doesn't identify the failing pair.
+        for [left, right] in operands.array_windows() {
+            let test = Type::written_long(right, self.source)
+                .map(|literal| (left, literal, comparison))
+                .or_else(|| {
+                    Type::written_long(left, self.source)
+                        .map(|literal| (right, literal, comparison.reversed()))
+                });
+            if let Some((subject, literal, comparison)) = test {
+                self.narrow_subject(subject, env, |ty| {
+                    comparison.refine_integer(ty, literal, truth)
+                });
+            }
+        }
+    }
+
     fn count_test<'form>(
         &self,
         spelling: &str,
@@ -153,14 +232,7 @@ impl Checker<'_> {
         operands: &'form [Form],
         env: &Env,
     ) -> Option<CountTest<'form>> {
-        let comparison = match operation {
-            "clojure.core/=" | "clojure.core/not=" => Comparison::Equal,
-            "clojure.core/<" => Comparison::Less,
-            "clojure.core/<=" => Comparison::AtMost,
-            "clojure.core/>" => Comparison::Greater,
-            "clojure.core/>=" => Comparison::AtLeast,
-            _ => return None,
-        };
+        let comparison = Comparison::core(operation)?;
         let [left, right] = operands else {
             return None;
         };

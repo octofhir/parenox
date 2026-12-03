@@ -1,4 +1,4 @@
-use parenox_analysis::{Report, Session};
+use parenox_analysis::{Report, Session, Source};
 
 fn check(body: &str) -> Report {
     let source =
@@ -136,6 +136,72 @@ fn overlapping_integer_intervals_still_allow_both_results() {
     };
     assert_eq!(finding.code, "PNX2322");
     assert_eq!(finding.actual.as_deref(), Some("Boolean"));
+}
+
+#[test]
+fn ordering_branches_narrow_fixed_integers_and_their_map_fields() {
+    let body = r#"
+(defn nonnegative {:t/sig '[(s/int-in 0 3) :-> #{:nonnegative}]} [_] :nonnegative)
+(defn negative {:t/sig '[(s/int-in -2 0) :-> #{:negative}]} [_] :negative)
+(defn branch {:t/sig '[(s/int-in -2 3) :-> keyword?]} [index]
+  (if (<= 0 index) (nonnegative index) (negative index)))
+(defn map-field {:t/sig '[{:index (s/int-in -2 3)} :-> keyword?]} [entry]
+  (if (< (:index entry) 0) (negative (:index entry)) (nonnegative (:index entry))))
+(defn compound {:t/sig '[(s/int-in -2 3) :-> #{true}]} [index]
+  (if (<= -1 index 1) (and (>= index -1) (< index 2)) true))
+"#;
+    let report = check(body);
+    assert!(report.ok && report.complete, "{report:#?}");
+
+    let shadowed = check(&format!(
+        r#"{body}
+(defn shadowed {{:t/sig '[(s/int-in 0 3) :-> keyword?]}} [index]
+  (let [< (constantly true)] (if (< index 0) (negative index) :skipped)))
+"#
+    ));
+    let [finding] = shadowed.diagnostics.as_slice() else {
+        panic!("{shadowed:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        finding.contract.as_ref().unwrap().name,
+        "demo.fixed-arithmetic/negative"
+    );
+}
+
+#[test]
+fn a_comparison_root_write_leaves_only_binary_inline_calls_proven() {
+    let caller = Source {
+        path: "caller.clj",
+        source: r#"(ns caller)
+(defn direct {:t/sig '[:-> #{false}]} [] (< 2 1))
+(defn longer {:t/sig '[:-> #{false}]} [] (< 2 1 3))
+(defn applied {:t/sig '[:-> #{false}]} [] (apply < [2 1]))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/< (constantly (constantly true)))",
+    };
+    let mut session = Session::default();
+    assert!(session.check_project(&[caller], None).complete);
+    let changed = session.check_project(&[caller, writer], None);
+    let report = &changed.files[0];
+    let spans: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code == "PNX9001" && finding.message.contains("clojure.core/<"))
+        .map(|finding| finding.span.start.line)
+        .collect();
+    assert_eq!(spans, [3, 4], "{report:#?}");
+    assert!(
+        !report.complete
+            && report
+                .diagnostics
+                .iter()
+                .all(|finding| finding.severity != "error"),
+        "{report:#?}"
+    );
+    assert_eq!(report.stats.reused_functions, 0);
 }
 
 #[test]
