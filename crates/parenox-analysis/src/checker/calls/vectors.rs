@@ -603,7 +603,7 @@ impl Checker<'_> {
         };
         let name = self.standard_core_name(operator, env)?;
         if name == "clojure.core/comp" {
-            return self.collect_composed_mappings(target, operands, source, span, env);
+            return self.collect_composed_transducers(target, operands, source, span, env);
         }
         let [callback] = operands else {
             return None;
@@ -1061,28 +1061,16 @@ impl Checker<'_> {
     }
 
     fn filtered_element(&self, element: Type, callback: &Form, env: &Env) -> Type {
-        let Some(name) = callback.symbol() else {
+        let Some(name) = self.standard_core_name(callback, env) else {
             return element;
         };
-        if env.contains_key(name)
-            || self.model.local_function(name).is_some()
-            || self
-                .model
-                .declared_value(name, self.globals, callback.span.start.offset)
-                .is_some()
-        {
-            return element;
-        }
-        let name = self.model.resolve(name);
         match name.as_str() {
             "clojure.core/some?" => element.without_nil(),
             "clojure.core/nil?" => nil_part(&element),
             "clojure.core/empty?" => narrow_emptiness(&element, true),
             "clojure.core/not-empty" => narrow_seq_emptiness(&element, false),
             "clojure.core/identity" => element.truthy(),
-            "clojure.core/vector?" if !self.globals.project_namespaces.contains("clojure.core") => {
-                narrow_vector_predicate(&element, true)
-            }
+            "clojure.core/vector?" => narrow_vector_predicate(&element, true),
             _ => match predicate_type(&name) {
                 Some(wanted) => narrow_by_type(&element, &wanted, true),
                 None => element,

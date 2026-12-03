@@ -1330,3 +1330,20 @@ Full body checks on the two pinned projects produced the same findings
 and coverage. In 40 alternating release runs per build, median analyzer
 time moved from 196.07 to 192.47 ms on Clojure LSP and from 79.00
 to 78.12 ms on Malli.
+
+### Filtering before indexing
+
+For vector results, composed stages can also use `filter`, `keep`
+and `keep-indexed`. Each indexed stage counts the values that reach
+that stage. A conditional filter gives subsequent ordinals an interval
+and bounds the output length. `keep` and `keep-indexed` drop nil
+and preserve false.
+
+For `(into [] (comp (filter some?) (map-indexed vector))
+[nil false nil :tag])` the editor shows `[[0 false] [1 :tag]]`.
+Replacing the second nil with `:inserted` in the buffer adds
+`[1 :inserted]` and shifts `:tag` to index 2.
+
+Both pinned projects retained the same findings and coverage. Over 40
+alternating release runs, median analyzer time moved from 153.47 to
+153.96 ms on Clojure LSP and from 64.16 to 63.86 ms on Malli.

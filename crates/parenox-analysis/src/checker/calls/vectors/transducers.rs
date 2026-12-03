@@ -1,12 +1,34 @@
-//! Composition of stock mapping transducers over fixed, ordinary sources.
+//! Composition of stock transducers over fixed, ordinary sources.
 use super::{
-    ArgumentForms, Checker, Env, Form, Kind, MAX_VECTOR_TRANSFORM_STEPS, PreparedCallable, Span,
-    Type, Value, VectorOperation, eager_into_items, empty_map_destination, empty_map_value,
-    literal_vector_value,
+    ArgumentForms, Checker, Env, Form, Kind, LengthBounds, MAX_VECTOR_TRANSFORM_STEPS,
+    PreparedCallable, Span, Type, Value, VectorOperation, eager_into_items, empty_map_destination,
+    empty_map_value, literal_vector_value, narrow_by_type, nil_part,
 };
+use crate::types::{IntegerClass, IntegerRange, IntegerType};
+
+struct Stage<'form, 'model> {
+    operation: VectorOperation<'form>,
+    callable: PreparedCallable<'form, 'model>,
+    min_calls: i32,
+    max_calls: i32,
+    checked: bool,
+}
+
+impl Stage<'_, '_> {
+    fn index(&self) -> Type {
+        if self.min_calls == self.max_calls {
+            Type::Integer(self.min_calls)
+        } else {
+            Type::Integral(IntegerType {
+                class: IntegerClass::IntOrLong,
+                range: IntegerRange::Interval(self.min_calls, self.max_calls),
+            })
+        }
+    }
+}
 
 impl<'model> Checker<'model> {
-    pub(super) fn collect_composed_mappings(
+    pub(super) fn collect_composed_transducers(
         &mut self,
         target: &Form,
         forms: &[Form],
@@ -32,19 +54,22 @@ impl<'model> Checker<'model> {
                 let operation = match self.standard_core_name(operator, env)?.as_str() {
                     "clojure.core/map" => VectorOperation::Map,
                     "clojure.core/map-indexed" => VectorOperation::MapIndexed,
+                    "clojure.core/filter" if !map => VectorOperation::Filter(callback),
+                    "clojure.core/keep" if !map => VectorOperation::Keep,
+                    "clojure.core/keep-indexed" if !map => VectorOperation::KeepIndexed,
                     _ => return None,
                 };
                 Some((operation, callback))
             })
             .collect::<Option<Vec<_>>>()?;
         let start = self.diagnostics.len();
-        let result = self.run_composed_mappings(&stages, map, source, span, env);
+        let result = self.run_composed_transducers(&stages, map, source, span, env);
         self.explain_projected_arguments(start, std::slice::from_ref(source));
         self.dedup_diagnostics(start);
         Some(result)
     }
 
-    fn run_composed_mappings<'form>(
+    fn run_composed_transducers<'form>(
         &mut self,
         stages: &[(VectorOperation<'form>, &'form Form)],
         map: bool,
@@ -58,40 +83,45 @@ impl<'model> Checker<'model> {
             let callable =
                 self.inspect_path(reachable, |checker| checker.prepare_callable(callback, env));
             reachable &= callable.returns();
-            prepared.push((operation, callable));
+            prepared.push(Stage {
+                operation,
+                callable,
+                min_calls: 0,
+                max_calls: 0,
+                checked: false,
+            });
         }
         let input = self.infer_path(source, env, reachable, false);
         if input.stops_evaluation() {
-            self.compile_unused_mappings(&prepared, span, env);
+            self.compile_unvisited_stages(&prepared, span, env);
             return input;
         }
         let Some(items) = eager_into_items(&input) else {
-            for (_, callable) in &prepared {
-                self.withhold_callback_facts(callable, env);
+            for stage in &prepared {
+                self.withhold_callback_facts(&stage.callable, env);
             }
-            self.compile_unused_mappings(&prepared, span, env);
+            self.compile_unvisited_stages(&prepared, span, env);
             return self.unchecked_form(
                 source.span,
-                "Composed mapping transducers need a fixed ordinary vector, list or Nil source",
+                "Composed transducers need a fixed ordinary vector, list or Nil source",
             );
         };
-        if items.is_empty() {
-            self.compile_unused_mappings(&prepared, span, env);
-        }
 
         let written = source.vector().filter(|forms| forms.len() == items.len());
         let mut destination = map.then(empty_map_value);
         let mut values = Vec::with_capacity(if map { 0 } else { items.len() });
-        for (index, ty) in items.iter().enumerate() {
+        let mut minimum = 0;
+        'items: for (index, ty) in items.iter().enumerate() {
             let mut written_item = written.map(|forms| &forms[index]);
             let mut item_span = written_item.map_or(source.span, |form| form.span);
             let mut item = input.position_value(ty.clone(), index);
+            let mut optional = false;
             // Each element runs through the entire pipeline before the next
             // element arrives, so later stages observe earlier callback effects.
-            for (stage, (operation, callable)) in prepared.iter().enumerate() {
+            for stage in &mut prepared {
                 if self.vector_transform_steps >= MAX_VECTOR_TRANSFORM_STEPS {
                     self.type_query = None;
-                    self.compile_unused_mappings(&prepared[stage..], span, env);
+                    self.compile_unvisited_stages(&prepared, span, env);
                     return self.unchecked_form(
                         span,
                         &format!(
@@ -100,11 +130,13 @@ impl<'model> Checker<'model> {
                     );
                 }
                 self.vector_transform_steps += 1;
-                let indexed = operation.indexed();
+                let indexed = stage.operation.indexed();
+                let filtered =
+                    matches!(stage.operation, VectorOperation::Filter(_)).then(|| item.clone());
+                let callable = &stage.callable;
                 let arguments = if indexed {
-                    let ordinal = i32::try_from(index).expect("vector callback step limit");
                     vec![
-                        (Value::new(Type::Integer(ordinal)), callable.span),
+                        (Value::new(stage.index()), callable.span),
                         (item, item_span),
                     ]
                 } else {
@@ -116,12 +148,40 @@ impl<'model> Checker<'model> {
                 } else {
                     ArgumentForms::Unavailable
                 };
-                item = self.call_prepared_with_forms(callable, arguments, forms, span, env, true);
-                if item.stops_evaluation() {
-                    if index == 0 {
-                        self.compile_unused_mappings(&prepared[stage + 1..], span, env);
+                let result =
+                    self.call_prepared_with_forms(callable, arguments, forms, span, env, true);
+                stage.checked = true;
+                if result.stops_evaluation() {
+                    if optional {
+                        // The item can be absent on a path that reaches the
+                        // next source item. A call that throws cannot add to
+                        // the index on that path.
+                        continue 'items;
                     }
-                    return item;
+                    self.compile_unvisited_stages(&prepared, span, env);
+                    return result;
+                }
+                stage.min_calls += i32::from(!optional);
+                stage.max_calls += 1;
+                if let (VectorOperation::Filter(predicate), Some(mut retained)) =
+                    (stage.operation, filtered)
+                {
+                    if result.known.truthy() == Type::Never {
+                        continue 'items;
+                    }
+                    optional |= result.known.falsey() != Type::Never;
+                    retained.narrow(self.filtered_element(retained.known.clone(), predicate, env));
+                    item = retained;
+                    continue;
+                }
+                item = result;
+                if stage.operation.removes_nil() && nil_part(&item.known) != Type::Never {
+                    let retained = narrow_by_type(&item.known, &Type::Nil, false);
+                    if retained == Type::Never {
+                        continue 'items;
+                    }
+                    optional = true;
+                    item.narrow(retained);
                 }
                 item_span = callable.span;
                 written_item = None;
@@ -133,23 +193,32 @@ impl<'model> Checker<'model> {
                 }
                 *map = updated;
             } else {
+                minimum += usize::from(!optional);
                 values.push(item);
             }
         }
+        self.compile_unvisited_stages(&prepared, span, env);
         destination.unwrap_or_else(|| {
             let len = values.len();
-            literal_vector_value(values.into_iter(), len, true)
+            if minimum == len {
+                literal_vector_value(values.into_iter(), len, true)
+            } else {
+                let element = Type::union(values.into_iter().map(|value| value.known));
+                let bounds = LengthBounds {
+                    min: minimum,
+                    max: Some(len),
+                };
+                Value::new(Type::BoundedCollection(
+                    Box::new(Type::Vector(Box::new(element))),
+                    bounds,
+                ))
+            }
         })
     }
 
-    fn compile_unused_mappings(
-        &mut self,
-        prepared: &[(VectorOperation<'_>, PreparedCallable<'_, '_>)],
-        span: Span,
-        env: &Env,
-    ) {
-        for (_, callable) in prepared {
-            self.call_prepared(callable, Vec::new(), span, env, false);
+    fn compile_unvisited_stages(&mut self, prepared: &[Stage<'_, '_>], span: Span, env: &Env) {
+        for stage in prepared.iter().filter(|stage| !stage.checked) {
+            self.call_prepared(&stage.callable, Vec::new(), span, env, false);
         }
     }
 }

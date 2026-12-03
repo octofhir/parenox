@@ -200,6 +200,53 @@ fn deeply_nested_composed_mappings_fit_on_a_checker_thread() {
 }
 
 #[test]
+fn composed_filters_and_keeps_index_only_the_values_that_reach_the_stage() {
+    let report = check(
+        r#"(defn filtered
+             {:t/sig '[:-> (s/tuple (s/tuple #{0} #{false}) (s/tuple #{1} #{:last}))]}
+             []
+             (into [] (comp (filter some?) (map-indexed vector)) [nil false nil :last]))
+           (defn kept
+             {:t/sig '[:-> (s/tuple (s/tuple #{0} #{false}) (s/tuple #{1} #{:last}))]}
+             []
+             (into [] (comp (keep identity) (keep-indexed vector)) [nil false nil :last]))
+           (defn guaranteed-output {:t/sig '[boolean? :-> #{false}]} [accept?]
+             (empty? (into []
+                           (comp (filter (fn [x] (or (= x :always) accept?)))
+                                 (map-indexed vector))
+                           [:maybe :always])))
+           (defn optional-invocation-can-throw {:t/sig '[boolean? :-> #{0}]} [accept?]
+             (count (into []
+                          (comp (filter (fn [_] accept?))
+                                (map (fn [_] (throw (ex-info "chosen" {})))))
+                          [:maybe])))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_composed_callback_checks_the_full_range_of_possible_ordinals() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+      (defn bounded-index {:t/sig '[(s/int-in 0 2) :-> number?]} [index] index)
+      (defn bounds {:t/sig '[boolean? :-> t/any]} [accept?]
+        (into []
+              (comp (filter (fn [x] (or (= x :always) accept?)))
+                    (map-indexed (fn [index _]
+                                   (let [checked (bounded-index index)]
+                                     (if (= index 1) (inc "reachable") checked)))))
+              [:maybe :always]))"#;
+    let report = Session::default().check("vectors.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        r#""reachable""#
+    );
+}
+
+#[test]
 fn checks_vector_pipelines_and_narrows_elements_with_core_predicates() {
     let report = Session::default().check("vectors.clj", include_str!("../examples/vectors.clj"));
     assert!(report.ok && report.complete, "{report:#?}");
