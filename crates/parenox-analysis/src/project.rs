@@ -187,7 +187,10 @@ enum FileKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotMode<'a> {
-    Check(Option<&'a BTreeSet<&'a str>>),
+    Check {
+        paths: Option<&'a BTreeSet<&'a str>>,
+        prune_absent_files: bool,
+    },
     ValidateExterns,
     ExternSurface,
 }
@@ -195,7 +198,9 @@ enum SnapshotMode<'a> {
 impl SnapshotMode<'_> {
     fn reports(self, path: &str) -> bool {
         match self {
-            Self::Check(Some(paths)) => paths.contains(path),
+            Self::Check {
+                paths: Some(paths), ..
+            } => paths.contains(path),
             _ => true,
         }
     }
@@ -397,7 +402,7 @@ fn read_changed_files(
             FileKind::Externs
         };
         let capture_syntax = index < count
-            && matches!(mode, SnapshotMode::Check(Some(paths)) if paths.contains(source.path));
+            && matches!(mode, SnapshotMode::Check { paths: Some(paths), .. } if paths.contains(source.path));
         if !capture_syntax {
             cache.editor_syntax = None;
         }
@@ -546,7 +551,15 @@ impl Session {
         sources: &[Source<'_>],
         externs: &[Source<'_>],
     ) -> ProjectReport {
-        self.check_snapshot(sources, externs, &[], SnapshotMode::Check(None))
+        self.check_snapshot(
+            sources,
+            externs,
+            &[],
+            SnapshotMode::Check {
+                paths: None,
+                prune_absent_files: true,
+            },
+        )
     }
 
     /// Loads the complete snapshot for resolution and checks bodies for the selected paths.
@@ -557,7 +570,15 @@ impl Session {
         externs: &[Source<'_>],
         paths: &BTreeSet<&str>,
     ) -> ProjectReport {
-        self.check_snapshot(sources, externs, &[], SnapshotMode::Check(Some(paths)))
+        self.check_snapshot(
+            sources,
+            externs,
+            &[],
+            SnapshotMode::Check {
+                paths: Some(paths),
+                prune_absent_files: true,
+            },
+        )
     }
 
     /// Move a freshly read, editor-compatible tree out of a selected source.
@@ -667,7 +688,7 @@ impl Session {
         let previous = self
             .query_globals
             .take()
-            .filter(|_| self.check_unannotated && matches!(mode, SnapshotMode::Check(_)));
+            .filter(|_| self.check_unannotated && matches!(mode, SnapshotMode::Check { .. }));
         self.snapshot += 1;
         let count = sources.len();
         let checked_end = count + externs.len();
@@ -678,6 +699,16 @@ impl Session {
             .copied()
             .map(|source| (source, self.files.remove(source.path).unwrap_or_default()))
             .collect();
+        if matches!(
+            mode,
+            SnapshotMode::Check {
+                prune_absent_files: true,
+                ..
+            }
+        ) {
+            // The remaining entries are absent from the new project snapshot.
+            self.files.clear();
+        }
         let parsed = read_changed_files(&mut entries, count, mode);
         let mut reports = Vec::with_capacity(entries.len());
         let mut paths = BTreeSet::new();
@@ -984,7 +1015,7 @@ impl Session {
                 }
                 paths
             });
-        if matches!(mode, SnapshotMode::Check(_)) {
+        if matches!(mode, SnapshotMode::Check { .. }) {
             self.externs.publish_specs(&mut globals, None);
             self.externs.publish(&mut globals);
         } else if let Some(paths) = &trusted_paths {
@@ -1034,7 +1065,7 @@ impl Session {
             };
         let mut top_level_calls = BTreeMap::new();
         let mut checked_tests = BTreeMap::new();
-        if matches!(mode, SnapshotMode::Check(_)) {
+        if matches!(mode, SnapshotMode::Check { .. }) {
             let standard_test = !namespaces.contains_key("clojure.test");
             let standard_assertions = standard_test
                 && !namespaces.contains_key("clojure.core")
@@ -1201,7 +1232,7 @@ impl Session {
                 }
                 let calls = top_level_calls.get(&index);
                 let tests = checked_tests.get(&index);
-                let methods = if matches!(mode, SnapshotMode::Check(_)) && index < count {
+                let methods = if matches!(mode, SnapshotMode::Check { .. }) && index < count {
                     cache.declarations.as_ref().map(|declarations| {
                         model.check_method_bodies(declarations, source.source, &globals)
                     })
@@ -1310,7 +1341,7 @@ impl Session {
                 if !unchanged {
                     cache.partial_diagnostics = None;
                 }
-                if matches!(mode, SnapshotMode::Check(_))
+                if matches!(mode, SnapshotMode::Check { .. })
                     && index < count
                     && let Some(declarations) = &cache.declarations
                     && unannotated.is_none()
@@ -1434,7 +1465,7 @@ impl Session {
                 }
                 *ordinal += 1;
             }
-            if index < count && matches!(mode, SnapshotMode::Check(_)) {
+            if index < count && matches!(mode, SnapshotMode::Check { .. }) {
                 apply_project(&self.project_suppressions, report);
             }
             report.ok = report.diagnostics.is_empty();
@@ -1448,10 +1479,10 @@ impl Session {
             totals.reused_functions += report.stats.reused_functions;
             self.files.insert(source.path.into(), cache);
         }
-        if matches!(mode, SnapshotMode::Check(Some(_))) {
+        if matches!(mode, SnapshotMode::Check { paths: Some(_), .. }) {
             reports.retain(|report| mode.reports(&report.path));
         }
-        if matches!(mode, SnapshotMode::Check(_)) {
+        if matches!(mode, SnapshotMode::Check { .. }) {
             self.query_globals = Some(Arc::new(globals));
         }
         totals.elapsed_us = started.elapsed().as_micros() as u64;

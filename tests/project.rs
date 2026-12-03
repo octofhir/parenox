@@ -2824,6 +2824,33 @@ fn removed_sources_or_contracts_do_not_leave_stale_declarations() {
 }
 
 #[test]
+fn restoring_a_deleted_file_parses_it_again_and_reuses_active_files() {
+    let stable = Source {
+        path: "stable.clj",
+        source: "(ns stable) (defn value {:t/sig '[:-> int?]} [] 7)",
+    };
+    let temporary = Source {
+        path: "temporary.clj",
+        source: "(ns temporary (:require [stable :as s]))
+                 (defn value {:t/sig '[:-> int?]} [] (inc (s/value)))",
+    };
+    let mut session = Session::default();
+    let initial = session.check_project(&[stable, temporary], None);
+    assert!(initial.ok && initial.complete, "{initial:#?}");
+
+    let removed = session.check_project(&[stable], None);
+    assert!(removed.ok && removed.complete, "{removed:#?}");
+    assert_eq!(removed.stats.reused_functions, 1);
+
+    let restored = session.check_project(&[stable, temporary], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+    assert_eq!(restored.stats.parsed_files, 1);
+    assert_eq!(restored.stats.reused_parses, 1);
+    assert_eq!(restored.stats.checked_functions, 1);
+    assert_eq!(restored.stats.reused_functions, 1);
+}
+
+#[test]
 fn an_extern_file_preserves_the_interface_of_a_source_named_externs() {
     let mut files = BTreeMap::from([
         (

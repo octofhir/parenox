@@ -3,7 +3,8 @@ use std::fmt::Write;
 use std::time::Instant;
 
 use super::{
-    ExternExport, FileCache, FileKind, ProjectReport, Session, Source, identify_diagnostics,
+    ExternExport, FileCache, FileKind, ProjectReport, Session, SnapshotMode, Source,
+    identify_diagnostics,
 };
 use crate::Diagnostic;
 use crate::checker::{Contract, EncodeError, Globals, Model, SnapshotWriter};
@@ -21,7 +22,15 @@ impl Session {
         dependencies: &[Source<'_>],
     ) -> ExternExport {
         let started = Instant::now();
-        let mut report = self.check_project_with_externs(sources, dependencies);
+        let mut report = self.check_snapshot(
+            sources,
+            dependencies,
+            &[],
+            SnapshotMode::Check {
+                paths: None,
+                prune_absent_files: false,
+            },
+        );
         let mut edn = None;
         if report.ok && report.complete {
             let mut entries = Vec::new();

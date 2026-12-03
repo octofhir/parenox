@@ -138,6 +138,10 @@ bench iterations="100" functions="1000" binary="target/release/parenox": build
 bench-wide-project iterations="30" functions="4000" consumers="128":
     cargo run --locked --release --example agent_loop -- --wide-project {{quote(consumers)}} --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
+# Measure a session that repeatedly replaces a temporary source file.
+bench-file-churn iterations="1000" functions="40":
+    cargo run --locked --release --example file_churn -- --iterations {{quote(iterations)}} --functions {{quote(functions)}}
+
 # Measure class-file checks across 128 files with a local JDK.
 bench-java-project iterations="30" functions="2048":
     cargo run --locked --release --example agent_loop -- --java-project --iterations {{quote(iterations)}} --functions {{quote(functions)}}

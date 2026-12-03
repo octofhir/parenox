@@ -683,6 +683,24 @@ The checkout was unchanged. Observed p50/p95 were 11.22/13.21 ms for
 overflow and 11.23/13.23 ms for restore. This tests long-lived session
 correctness, not a before/after speedup.
 
+### Replacing project files
+
+`just bench-file-churn` checks one stable file and a different temporary
+file in each snapshot. The default workload replaces the temporary file
+1,000 times. Every snapshot checks its 40 functions and reuses the stable
+function. The files are generated in memory.
+
+On macOS arm64, the median of five paired peak resident memory measurements
+fell from 267.9 MiB to 6.1 MiB after releasing files absent from the
+current project check. Both builds checked all 40,000 temporary bodies
+without findings.
+Measure the release binary directly to exclude Cargo from the peak.
+
+```sh
+cargo build --locked --release --example file_churn
+/usr/bin/time -l target/release/examples/file_churn --iterations 1000 --functions 40
+```
+
 ### Narrowing and the URI factory
 
 Compared with `a794685` on macOS arm64, Rust 1.100.0 and JDK
