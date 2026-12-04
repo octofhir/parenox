@@ -1711,6 +1711,8 @@ With a literal search string, `starts-with?`, `ends-with?`, and `includes?`
 can narrow a receiver's set of possible string literals in both branches.
 The same refinement follows the predicate's Boolean result through local
 bindings. It applies to the receiver the search actually read.
+A saved `and` result can carry operand refinements when it is truthy.
+A saved `or` result can carry them when it is falsey.
 The checker accepts other JVM `CharSequence` values where the stock functions
 accept them and tracks the UTF-16 indices from `index-of` and `last-index-of`.
 After a successful direct search in an `if` test, `let` initializer, or

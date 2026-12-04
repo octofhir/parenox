@@ -549,6 +549,85 @@ fn a_saved_string_predicate_refines_its_original_receiver() {
 }
 
 #[test]
+fn saved_short_circuits_only_supply_facts_on_the_guaranteed_branch() {
+    let source = r#"
+(ns demo (:require [clojure.string :as str]))
+(defn dotted {:t/sig '[#{"foo.bar"} :-> #{:dotted}]} [text] :dotted)
+(defn plain {:t/sig '[#{"foo"} :-> #{:plain}]} [text] :plain)
+(defn detect {:t/sig '[#{"foo.bar" "foo"} boolean? :-> #{:dotted :absent}]} [text enabled]
+  (let [dot-call? (and (str/includes? text ".") enabled)]
+    (if dot-call? (dotted text) :absent)))
+(defn remove-dotted {:t/sig '[#{"foo.bar" "foo"} boolean? :-> #{:plain :filtered}]} [text check]
+  (let [should-skip? (or check (str/includes? text "."))]
+    (if should-skip? :filtered (plain text))))
+(defn unknown-and {:t/sig '[#{"foo.bar" "foo"} boolean? :-> t/any]} [maybe-dotted enabled]
+  (let [dot-call? (and (str/includes? maybe-dotted ".") enabled)]
+    (if dot-call? :dotted (plain maybe-dotted))))
+(defn unknown-or {:t/sig '[#{"foo.bar" "foo"} boolean? :-> t/any]} [maybe-plain check]
+  (let [should-skip? (or check (str/includes? maybe-plain "."))]
+    (if should-skip? (dotted maybe-plain) :plain)))
+(defn not-literally-true {:t/sig '[#{"foo.bar" "foo"} :-> t/any]} [never-checked-or]
+  (let [result (or :skip (str/includes? never-checked-or "."))]
+    (if (true? result) :dotted (plain never-checked-or))))
+(defn not-literally-false {:t/sig '[#{"foo.bar" "foo"} :-> t/any]} [never-checked-and]
+  (let [result (and nil (str/includes? never-checked-and "."))]
+    (if (false? result) :plain (dotted never-checked-and))))
+"#;
+    let report = Session::default().check("compound.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                &source[finding.span.start.offset..finding.span.end.offset],
+                finding.code.as_str(),
+            )
+        })
+        .collect();
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(
+        findings,
+        [
+            ("maybe-dotted", "PNX2322"),
+            ("maybe-plain", "PNX2322"),
+            ("never-checked-or", "PNX2322"),
+            ("never-checked-and", "PNX2322"),
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_short_circuit_macro_root_write_drops_a_saved_guard() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader (:require [clojure.string :as str]))
+          (defn dotted {:t/sig '[#{"foo.bar"} :-> #{:dotted}]} [name] :dotted)
+          (defn classify {:t/sig '[#{"foo.bar" "foo"} boolean? :-> t/any]} [path enabled]
+            (let [has-dot? (and (str/includes? path ".") enabled)]
+              (if has-dot? (dotted path) :plain)))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/and (constantly (constantly true)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[reader], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let changed = session.check_project(&[reader, writer], None);
+    assert!(
+        changed.files[0]
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX2322"
+                && &reader.source[finding.span.start.offset..finding.span.end.offset] == "path"),
+        "{changed:#?}"
+    );
+    let restored = session.check_project(&[reader], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
 fn includes_accepts_char_sequences_and_rejects_invalid_needles() {
     let source = r#"
 (ns demo (:require [clojure.string :as str]))

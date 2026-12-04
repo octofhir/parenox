@@ -95,6 +95,10 @@ pub(super) enum ResultGuard {
         needle: String,
         matches: fn(&str, &str) -> bool,
     },
+    ShortCircuit {
+        truth: bool,
+        operands: Box<[Arc<ResultGuard>]>,
+    },
     /// The initializer returns its first `or` operand when the gate
     /// selects that arm and the operand is truthy.
     GuardedOr {

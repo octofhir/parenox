@@ -26,6 +26,7 @@ use crate::types::Type;
 
 const MAX_THREAD_EXPANSION_DEPTH: usize = 32;
 const MAX_DISCARDED_VECTOR_ALTERNATIVES: usize = 16;
+const MAX_CAPTURED_SHORT_CIRCUIT_OPERANDS: usize = 8;
 
 fn compact_discarded_vectors(value: &mut Value) {
     let Type::Union(parts) = &value.known else {
@@ -1288,6 +1289,14 @@ impl Checker<'_> {
     }
 
     pub(super) fn capture_result_guard(&self, form: &Form, env: &Env) -> Option<Arc<ResultGuard>> {
+        self.capture_value_result_guard(form, env).or_else(|| {
+            self.capture_short_circuit_guard(form, env)
+                .or_else(|| self.capture_guarded_or(form, env))
+                .map(Arc::new)
+        })
+    }
+
+    fn capture_value_result_guard(&self, form: &Form, env: &Env) -> Option<Arc<ResultGuard>> {
         if let Some(name) = form.symbol() {
             return env
                 .result_guard(name)
@@ -1297,7 +1306,6 @@ impl Checker<'_> {
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
-            .or_else(|| self.capture_guarded_or(form, env))
         {
             return Some(Arc::new(guard));
         }
@@ -1306,6 +1314,32 @@ impl Checker<'_> {
             subject: self.selector(argument, env)?,
             ty: guard.ty.clone(),
         }))
+    }
+
+    fn capture_short_circuit_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.kind else {
+            return None;
+        };
+        let (head, args) = items.split_first()?;
+        if args.len() < 2 || !self.allows_partial_call(head, env) {
+            return None;
+        }
+        let op = self.standard_core_name(head, env)?;
+        let truth = match op.as_str() {
+            "clojure.core/and" => true,
+            "clojure.core/or" => false,
+            _ => return None,
+        };
+        if self.globals.has_root_write("clojure.core", "let") {
+            return None;
+        }
+        let operands: Box<[_]> = args
+            .iter()
+            .take(MAX_CAPTURED_SHORT_CIRCUIT_OPERANDS)
+            .filter_map(|form| self.capture_value_result_guard(form, env))
+            .filter(|guard| !matches!(guard.as_ref(), ResultGuard::ShortCircuit { .. }))
+            .collect();
+        (!operands.is_empty()).then_some(ResultGuard::ShortCircuit { truth, operands })
     }
 
     fn capture_guarded_or(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
@@ -1413,6 +1447,14 @@ impl Checker<'_> {
                     refine_owner(receiver, env, |ty| {
                         narrow_string_predicate(ty, needle, *matches, truth)
                     });
+                }
+            }
+            ResultGuard::ShortCircuit { truth, operands } if matches!(test, ResultTest::Truthy(actual) if actual == *truth) => {
+                for guard in operands.iter() {
+                    Self::apply_result_guard(guard, test, env);
+                    if !env.reachable() {
+                        break;
+                    }
                 }
             }
             _ => {}

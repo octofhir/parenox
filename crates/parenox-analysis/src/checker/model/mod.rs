@@ -354,6 +354,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "symbol"
                 | "gensym"
                 | "format"
+                | "and"
                 | "or"
                 | "when"
                 | "when-not"
