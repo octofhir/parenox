@@ -1602,6 +1602,11 @@ from the nested method list. Project reference checks in untyped bodies
 follow the receiver and evaluated operands of `.` and `new`.
 Known explicit throws can narrow the set of reachable handlers. Ordinary
 calls may throw.
+JVM class metadata can prove that a value is a `Throwable` for `throw` or
+an `ex-info` cause. A stock `(instance? Throwable value)` guard can supply
+the same proof in its true branch. For a thrown object with a known standard
+exception class, compatible `catch` clauses receive the object type. Open
+throws keep the possible handlers reachable.
 `ex-message` returns a nullable string. Ordinary non-exception values such
 as nil, scalar values, and literal collections produce nil. A known
 `ex-info` message retains its nullness through local bindings and reachable

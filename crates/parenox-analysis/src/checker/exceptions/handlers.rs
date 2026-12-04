@@ -29,6 +29,14 @@ pub(super) enum ExceptionClass {
 }
 
 impl ExceptionClass {
+    pub(super) fn known_jvm_class(name: &str) -> Option<Self> {
+        if name.contains('.') {
+            Self::resolve(name)
+        } else {
+            None
+        }
+    }
+
     fn resolve(name: &str) -> Option<Self> {
         match name {
             "ExceptionInfo" | "clojure.lang.ExceptionInfo" => return Some(Self::ExceptionInfo),

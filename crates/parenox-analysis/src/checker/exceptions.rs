@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use super::flow::has_closed_scalar_class;
 use super::{Checker, Env, LiteralContainer, Value};
 use crate::reader::{Form, Span};
-use crate::types::{ExtraFields, MapType, Type};
+use crate::types::{Compatibility, ExtraFields, MapType, Type};
+use handlers::ExceptionClass;
+
+pub(super) const THROWABLE_DESCRIPTOR: &str = "Ljava/lang/Throwable;";
 
 impl Checker<'_> {
     pub(super) fn throw_form(&mut self, args: &[Form], span: Span, env: &Env) -> Value {
@@ -20,14 +23,19 @@ impl Checker<'_> {
             return Value::new(Type::Unknown);
         };
         let value = self.infer(exception, env);
-        self.expect(&value, &Type::Throwable.nilable(), exception.span, "throw");
-        if let Some(throws) = &mut self.throws {
-            let message = match value.literal_container {
-                Some(LiteralContainer::ExceptionMessage(message)) => message,
-                _ => ExceptionMessage::Unknown,
-            };
-            throws.throw_value(&value.known, message);
-        }
+        let compatibility = self.throwable_operand(&value);
+        self.expect_compatibility(
+            &value,
+            &Type::Throwable.nilable(),
+            exception.span,
+            "throw",
+            compatibility,
+        );
+        let message = match value.literal_container {
+            Some(LiteralContainer::ExceptionMessage(message)) => message,
+            _ => ExceptionMessage::Unknown,
+        };
+        self.record_thrown_value(&value.known, message, ordinary_collection(&value));
         Value::new(Type::Never)
     }
 
@@ -37,19 +45,20 @@ impl Checker<'_> {
         let message_type = Type::String.nilable();
         let data_type = map(ExtraFields::Open).nilable();
         let cause_type = Type::Throwable.nilable();
+        let cause = args
+            .get(2)
+            .map(|(value, span)| (value, *span, self.throwable_operand(value)));
         if self.throws.is_some()
             && (!message.known.subtype_of(&message_type)
                 || !data.known.subtype_of(&data_type)
-                || args
-                    .get(2)
-                    .is_some_and(|(cause, _)| !cause.known.subtype_of(&cause_type)))
+                || cause.is_some_and(|(_, _, proof)| proof != Compatibility::Proven))
         {
             self.may_throw();
         }
         self.expect(message, &message_type, *message_span, "ex-info message");
         self.expect(data, &data_type, *data_span, "ex-info data");
-        if let Some((cause, span)) = args.get(2) {
-            self.expect(cause, &cause_type, *span, "ex-info cause");
+        if let Some((cause, span, proof)) = cause {
+            self.expect_compatibility(cause, &cause_type, span, "ex-info cause", proof);
         }
         let literal_container = if message.known == Type::Nil {
             Some(LiteralContainer::ExceptionMessage(ExceptionMessage::Nil))
@@ -64,6 +73,42 @@ impl Checker<'_> {
                 Type::ExceptionInfo(Box::new(exception_data(&data.known))),
                 data.notes.clone(),
             )
+        }
+    }
+
+    fn throwable_operand(&self, value: &Value) -> Compatibility {
+        if ordinary_collection(value) {
+            Compatibility::Mismatch
+        } else {
+            self.throwable_compatibility(&value.known)
+        }
+    }
+
+    pub(super) fn throwable_compatibility(&self, ty: &Type) -> Compatibility {
+        match ty {
+            Type::Never | Type::Nil | Type::Throwable | Type::ExceptionInfo(_) => {
+                Compatibility::Proven
+            }
+            Type::Union(parts) => {
+                Compatibility::all(parts.iter().map(|part| self.throwable_compatibility(part)))
+            }
+            Type::Parameter(parameter) => parameter
+                .upper
+                .as_ref()
+                .map_or(Compatibility::Unproven, |upper| {
+                    self.throwable_compatibility(upper)
+                }),
+            Type::JvmObject { class, .. } if ExceptionClass::known_jvm_class(class).is_some() => {
+                Compatibility::Proven
+            }
+            Type::JvmObject { .. } => self.java_reference_argument(ty, THROWABLE_DESCRIPTOR),
+            ty if has_closed_scalar_class(ty)
+                || ty.subtype_of(&Type::Number)
+                || matches!(ty, Type::Uuid | Type::JvmArray(_)) =>
+            {
+                Compatibility::Mismatch
+            }
+            _ => Compatibility::Unproven,
         }
     }
 
@@ -93,8 +138,8 @@ impl Checker<'_> {
     pub(super) fn ex_message(&mut self, value: &Value) -> Value {
         let ty = match value.literal_container {
             Some(LiteralContainer::ExceptionMessage(message)) => message.result_type(),
-            Some(ref proof) if proof.proves_ordinary_collection_class(&value.known) => Type::Nil,
-            _ => message_type(&value.known),
+            _ if ordinary_collection(value) => Type::Nil,
+            _ => self.exception_message_type(&value.known),
         };
         if self.throws.is_some()
             && ty != Type::Nil
@@ -108,24 +153,29 @@ impl Checker<'_> {
         }
         Value::with_notes(ty, value.notes.clone())
     }
+
+    fn exception_message_type(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Never => Type::Never,
+            Type::Nil => Type::Nil,
+            Type::Union(parts) => {
+                Type::union(parts.iter().map(|part| self.exception_message_type(part)))
+            }
+            Type::Parameter(parameter) => parameter.upper.as_ref().map_or_else(
+                || Type::String.nilable(),
+                |upper| self.exception_message_type(upper),
+            ),
+            ty if self.throwable_compatibility(ty) == Compatibility::Mismatch => Type::Nil,
+            _ => Type::String.nilable(),
+        }
+    }
 }
 
-fn message_type(ty: &Type) -> Type {
-    match ty {
-        Type::Never => Type::Never,
-        Type::Union(parts) => Type::union(parts.iter().map(message_type)),
-        Type::Parameter(parameter) => parameter
-            .upper
-            .as_ref()
-            .map_or_else(|| Type::String.nilable(), message_type),
-        ty if has_closed_scalar_class(ty)
-            || ty.subtype_of(&Type::Number)
-            || matches!(ty, Type::Uuid | Type::JvmArray(_)) =>
-        {
-            Type::Nil
-        }
-        _ => Type::String.nilable(),
-    }
+fn ordinary_collection(value: &Value) -> bool {
+    value
+        .literal_container
+        .as_ref()
+        .is_some_and(|proof| proof.proves_ordinary_collection_class(&value.known))
 }
 
 fn map(extra: ExtraFields) -> Type {

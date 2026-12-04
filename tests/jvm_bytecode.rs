@@ -199,6 +199,67 @@ fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str>
 }
 
 #[test]
+fn throw_checks_nominal_classes_and_keeps_unknown_exception_paths_reachable() {
+    let classes = Classpath::new("throwable-operands");
+    classes.write("java/lang/Throwable", Some("java/lang/Object"), &[], &[]);
+    classes.write(
+        "java/lang/IllegalArgumentException",
+        Some("java/lang/Throwable"),
+        &[],
+        &[(1, "<init>", "()V")],
+    );
+    classes.write(
+        "fixtures/VendorFailure",
+        Some("java/lang/Throwable"),
+        &[],
+        &[(1, "<init>", "()V")],
+    );
+    classes.write(
+        "fixtures/PlainObject",
+        Some("java/lang/Object"),
+        &[],
+        &[(1, "<init>", "()V")],
+    );
+    let source = r#"(ns demo (:import [fixtures VendorFailure PlainObject]))
+      (defn exact {:t/sig '[:-> #{:handled}]} []
+        (let [error (IllegalArgumentException.)]
+          (try (throw error)
+               (catch NullPointerException _ :unreachable)
+               (catch RuntimeException _ :handled))))
+      (defn guarded {:t/sig '[t/any :-> #{:handled}]} [value]
+        (if (instance? Throwable value)
+          (try (throw value) (catch Throwable _ :handled))
+          :handled))
+      (defn wrapped {:t/sig '[:-> t/any]} []
+        (let [error (VendorFailure.)]
+          [(ex-info "wrapper" {} error)
+           (try (throw error) (catch Throwable _ :handled))]))
+      (defn non-exception {:t/sig '[:-> nil?]} []
+        (let [plain (PlainObject.)]
+          (if (instance? Throwable plain) (inc "unreachable") (ex-message plain))))
+      (defn casts {:t/sig '[:-> #{:rejected}]} []
+        (let [not-an-error (PlainObject.)]
+          (try (throw not-an-error)
+               (catch ClassCastException _ :rejected)
+               (catch Error _ :unreachable))))
+      (defn unknown {:t/sig '[t/any :-> number?]} [value]
+        (try (throw value)
+             (catch Error _ (inc "invalid-handler"))))"#;
+    let report = classes.session().check("throw_contracts.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["not-an-error", "\"invalid-handler\""],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX9004"),
+        ["value"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 3, "{report:#?}");
+}
+
+#[test]
 fn field_nullness_uses_outer_annotations_and_all_visible_declarations() {
     const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
     const NON_NULL: &str = "Lorg/jspecify/annotations/NonNull;";

@@ -1,5 +1,6 @@
 //! Runtime Class checks for the stock clojure.core/instance? function.
 use super::{Checker, Env, Form, Span, Type, Value};
+use crate::checker::exceptions::THROWABLE_DESCRIPTOR;
 use crate::checker::nil_part;
 use crate::types::Compatibility;
 
@@ -98,6 +99,13 @@ impl Checker<'_> {
             ),
             ty if descriptor == Some("Ljava/lang/Object;") && nil_part(ty) == Type::Never => {
                 Type::Bool(true)
+            }
+            ty if descriptor == Some(THROWABLE_DESCRIPTOR) => {
+                match self.throwable_compatibility(ty) {
+                    Compatibility::Proven => Type::Bool(true),
+                    Compatibility::Mismatch => Type::Bool(false),
+                    Compatibility::Unproven => Type::Boolean,
+                }
             }
             _ => match descriptor.map(|descriptor| self.java_reference_argument(ty, descriptor)) {
                 Some(Compatibility::Proven) => Type::Bool(true),

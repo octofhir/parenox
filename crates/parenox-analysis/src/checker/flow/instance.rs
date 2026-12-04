@@ -1,5 +1,6 @@
 //! Narrow locals and map fields through standard JVM class tests.
 use super::{Checker, Env, Type, narrow_by_type, nil_part};
+use crate::checker::exceptions::THROWABLE_DESCRIPTOR;
 use crate::reader::Form;
 
 impl Checker<'_> {
@@ -19,6 +20,7 @@ impl Checker<'_> {
             "java.lang.Boolean" => (Type::Boolean, "Ljava/lang/Boolean;"),
             "java.lang.Class" => (Type::JvmClass, "Ljava/lang/Class;"),
             "java.lang.Number" => (Type::Number, "Ljava/lang/Number;"),
+            "java.lang.Throwable" => (Type::Throwable, THROWABLE_DESCRIPTOR),
             "java.lang.Object" => {
                 self.narrow_subject(object, env, |ty| {
                     if truth {
@@ -60,6 +62,13 @@ impl Checker<'_> {
                     ty.clone()
                 }
             }
+            ty if *wanted == Type::Throwable => match self.instance_result(ty, Some(descriptor)) {
+                Type::Never => Type::Never,
+                Type::Bool(result) if result != truth => Type::Never,
+                Type::Bool(_) => ty.clone(),
+                _ if truth => Type::Throwable,
+                _ => ty.clone(),
+            },
             Type::JvmObject { .. } => {
                 // A nominal upper bound can contain this class even when
                 // its assignability metadata is incomplete.

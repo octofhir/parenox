@@ -694,7 +694,11 @@ impl Checker<'_> {
         !cannot_call
     }
 
-    pub(super) fn java_reference_argument(&self, ty: &Type, descriptor: &str) -> Compatibility {
+    pub(in crate::checker) fn java_reference_argument(
+        &self,
+        ty: &Type,
+        descriptor: &str,
+    ) -> Compatibility {
         let actual = match ty {
             Type::Nil => return Compatibility::Proven,
             Type::Union(parts) => {

@@ -830,10 +830,26 @@ impl Checker<'_> {
     }
 
     fn expect(&mut self, actual: &Value, expected: &Type, span: Span, context: &str) {
+        self.expect_compatibility(
+            actual,
+            expected,
+            span,
+            context,
+            actual.known.compatibility(expected),
+        );
+    }
+
+    fn expect_compatibility(
+        &mut self,
+        actual: &Value,
+        expected: &Type,
+        span: Span,
+        context: &str,
+        compatibility: Compatibility,
+    ) {
         if self.partial_scope.is_some() && actual.known.contains_unknown() {
             return;
         }
-        let compatibility = actual.known.compatibility(expected);
         if compatibility == Compatibility::Unproven {
             self.unproven_expectation(actual, expected, span, context);
             return;

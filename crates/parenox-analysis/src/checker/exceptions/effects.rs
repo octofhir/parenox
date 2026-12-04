@@ -2,7 +2,7 @@
 use super::handlers::ExceptionClass;
 use super::{ExtraFields, map};
 use crate::checker::Checker;
-use crate::types::Type;
+use crate::types::{Compatibility, Type};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::checker) enum ExceptionMessage {
@@ -68,23 +68,6 @@ impl Throws {
                 value,
                 message,
             });
-        }
-    }
-
-    pub(super) fn throw_value(&mut self, ty: &Type, message: ExceptionMessage) {
-        match ty {
-            Type::Never => {}
-            Type::Throwable | Type::Unknown => self.unknown(),
-            Type::ExceptionInfo(_) => {
-                self.record_message(ExceptionClass::ExceptionInfo, ty.clone(), message);
-            }
-            Type::Nil => self.record(ExceptionClass::NullPointerException, Type::Throwable),
-            Type::Union(parts) => {
-                for part in parts {
-                    self.throw_value(part, message);
-                }
-            }
-            _ => self.record(ExceptionClass::ClassCastException, Type::Throwable),
         }
     }
 
@@ -156,6 +139,48 @@ impl Throws {
 }
 
 impl Checker<'_> {
+    pub(super) fn record_thrown_value(
+        &mut self,
+        ty: &Type,
+        message: ExceptionMessage,
+        ordinary_collection: bool,
+    ) {
+        let Some(throws) = &mut self.throws else {
+            return;
+        };
+        match ty {
+            Type::Never => {}
+            Type::Nil => self.null_pointer(),
+            Type::ExceptionInfo(_) => {
+                throws.record_message(ExceptionClass::ExceptionInfo, ty.clone(), message);
+            }
+            Type::JvmObject { class, exact: true }
+                if let Some(class) = ExceptionClass::known_jvm_class(class) =>
+            {
+                let value = if class == ExceptionClass::ExceptionInfo {
+                    Type::ExceptionInfo(Box::new(map(ExtraFields::Open)))
+                } else {
+                    ty.clone()
+                };
+                throws.record_message(class, value, message);
+            }
+            Type::Union(parts) => {
+                for part in parts {
+                    self.record_thrown_value(part, message, ordinary_collection);
+                }
+            }
+            Type::Parameter(parameter) if let Some(upper) = &parameter.upper => {
+                self.record_thrown_value(upper, message, ordinary_collection);
+            }
+            ty if ordinary_collection
+                || self.throwable_compatibility(ty) == Compatibility::Mismatch =>
+            {
+                self.class_cast();
+            }
+            _ => self.may_throw(),
+        }
+    }
+
     pub(in crate::checker) fn assertion_error(&mut self) {
         if let Some(throws) = &mut self.throws {
             throws.record(ExceptionClass::AssertionError, Type::Throwable);
