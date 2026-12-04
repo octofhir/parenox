@@ -214,6 +214,21 @@ impl SnapshotMode<'_> {
 }
 
 impl FileCache {
+    fn prepare_test_bodies(&mut self, globals: &mut Globals) {
+        if self.test_bodies.is_none()
+            && let (Some(declarations), Some(model)) = (&self.declarations, &self.model)
+            && declarations.has_test_declarations()
+        {
+            self.test_bodies = Some(CheckedTestBodies::new(
+                declarations,
+                &self.forms,
+                model,
+                globals,
+                &self.source,
+            ));
+        }
+    }
+
     fn update_runtime_loads(&mut self, loads: &RuntimeLoads) {
         let Some(declarations) = self
             .declarations
@@ -1259,11 +1274,19 @@ impl Session {
                 jobs.filter_map(check).for_each(append);
             }
         }
-        let mut prepared_bodies = if self.check_unannotated && check_sources {
-            body_checks::check_files(&mut entries[..count], &built, mode, &globals)
-        } else {
-            BTreeMap::new()
-        };
+        let mut prepared_bodies =
+            if check_sources && (self.check_unannotated || standard_assertions) {
+                body_checks::check_files(
+                    &mut entries[..count],
+                    &built,
+                    mode,
+                    &globals,
+                    self.check_unannotated,
+                    standard_assertions,
+                )
+            } else {
+                BTreeMap::new()
+            };
         let core_in_extern_surface =
             mode == SnapshotMode::ExternSurface && namespaces.contains_key("clojure.core");
         let mut totals = Stats::default();
@@ -1280,28 +1303,19 @@ impl Session {
             let (prepared_methods, prechecked_bodies, precheck_us) = prepared_bodies
                 .remove(&index)
                 .map_or((None, None, 0), |prepared| {
-                    (
-                        Some(prepared.methods),
-                        Some(prepared.rechecked),
-                        prepared.elapsed_us,
-                    )
+                    let (methods, rechecked) = prepared
+                        .unannotated
+                        .map_or((None, None), |(methods, rechecked)| {
+                            (Some(methods), Some(rechecked))
+                        });
+                    (methods, rechecked, prepared.elapsed_us)
                 });
-            let tests = if standard_assertions
-                && index < count
-                && let (Some(declarations), Some(model)) = (&cache.declarations, &cache.model)
-                && declarations.has_test_declarations()
-            {
-                let tests = cache.test_bodies.get_or_insert_with(|| {
-                    CheckedTestBodies::new(
-                        declarations,
-                        &cache.forms,
-                        model,
-                        &mut globals,
-                        source.source,
-                    )
-                });
-                tests.append_diagnostics(&mut report.diagnostics);
-                Some(&*tests)
+            let tests = if standard_assertions && index < count {
+                cache.prepare_test_bodies(&mut globals);
+                if let Some(tests) = &cache.test_bodies {
+                    tests.append_diagnostics(&mut report.diagnostics);
+                }
+                cache.test_bodies.as_ref()
             } else {
                 None
             };

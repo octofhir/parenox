@@ -1,4 +1,4 @@
-//! Prepare independent unannotated body checks for large snapshots.
+//! Prepare independent source body checks for large snapshots.
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -10,9 +10,13 @@ const MIN_BYTES: usize = 48 * 1024;
 const FILES_PER_WORKER: usize = 8;
 
 pub(super) struct CheckedBodies {
-    pub(super) methods: CheckedMethodBodies,
-    pub(super) rechecked: usize,
+    pub(super) unannotated: Option<(CheckedMethodBodies, usize)>,
     pub(super) elapsed_us: u64,
+}
+
+struct Pending {
+    unannotated: bool,
+    tests: bool,
 }
 
 pub(super) fn check_files(
@@ -20,24 +24,31 @@ pub(super) fn check_files(
     built: &[bool],
     mode: SnapshotMode<'_>,
     globals: &Globals,
+    check_unannotated: bool,
+    standard_assertions: bool,
 ) -> BTreeMap<usize, CheckedBodies> {
     if entries.len() < MIN_FILES {
         return BTreeMap::new();
     }
-    let needs_check = |index: usize, source: &Source<'_>, file: &FileCache| {
-        built[index]
-            && mode.reports(source.path)
-            && file.model.is_some()
-            && file.declarations.is_some()
+    let pending = |index: usize, source: &Source<'_>, file: &FileCache| {
+        if !built[index] || !mode.reports(source.path) || file.model.is_none() {
+            return None;
+        }
+        let declarations = file.declarations.as_ref()?;
+        let unannotated = check_unannotated
             && file
                 .unannotated_bodies
                 .as_ref()
-                .is_none_or(UnannotatedBodies::needs_check)
+                .is_none_or(UnannotatedBodies::needs_check);
+        let tests = standard_assertions
+            && file.test_bodies.is_none()
+            && declarations.has_test_declarations();
+        (unannotated || tests).then_some(Pending { unannotated, tests })
     };
     let (files, bytes) = entries
         .iter()
         .enumerate()
-        .filter(|(index, (source, file))| needs_check(*index, source, file))
+        .filter(|(index, (source, file))| pending(*index, source, file).is_some())
         .fold((0, 0), |(files, bytes), (_, (source, _))| {
             (files + 1, bytes + source.source.len())
         });
@@ -51,31 +62,39 @@ pub(super) fn check_files(
     let mut jobs: Vec<_> = entries
         .iter_mut()
         .enumerate()
-        .filter(|(index, (source, file))| needs_check(*index, source, file))
+        .filter_map(|(index, (source, file))| {
+            let pending = pending(index, source, file)?;
+            Some((index, source.source, pending, file))
+        })
         .collect();
-    jobs.sort_unstable_by_key(|(_, (source, _))| source.source.len());
+    jobs.sort_unstable_by_key(|(_, source, _, _)| source.len());
     check_batch::run(jobs, workers, || {
         // Each worker records its own source reads against the shared tables.
         let mut globals = globals.clone();
-        move |(index, (source, file)): (usize, &mut (Source<'_>, FileCache))| {
+        move |(index, source, pending, file): (usize, &str, Pending, &mut FileCache)| {
             let started = Instant::now();
-            let declarations = file.declarations.as_ref().unwrap();
-            let model = file.model.as_ref().unwrap();
-            let methods = model.check_method_bodies(declarations, source.source, &globals);
-            let rechecked = UnannotatedBodies::refresh_cached(
-                &mut file.unannotated_bodies,
-                declarations,
-                &file.forms,
-                model,
-                &mut globals,
-                &file.source,
-                &methods.offsets,
-            );
+            if pending.tests {
+                file.prepare_test_bodies(&mut globals);
+            }
+            let unannotated = pending.unannotated.then(|| {
+                let declarations = file.declarations.as_ref().unwrap();
+                let model = file.model.as_ref().unwrap();
+                let methods = model.check_method_bodies(declarations, source, &globals);
+                let rechecked = UnannotatedBodies::refresh_cached(
+                    &mut file.unannotated_bodies,
+                    declarations,
+                    &file.forms,
+                    model,
+                    &mut globals,
+                    &file.source,
+                    &methods.offsets,
+                );
+                (methods, rechecked)
+            });
             (
                 index,
                 CheckedBodies {
-                    methods,
-                    rechecked,
+                    unannotated,
                     elapsed_us: started.elapsed().as_micros() as u64,
                 },
             )

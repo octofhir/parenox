@@ -294,3 +294,71 @@ fn a_large_reference_batch_matches_a_selected_document_and_follows_provider_edit
         "{fixed:#?}"
     );
 }
+
+#[test]
+fn a_large_assertion_batch_keeps_source_reads_across_editor_selections() {
+    const FILES: usize = 32;
+    let tests: Vec<_> = (0..FILES)
+        .map(|index| {
+            let path = format!("suite_{index:02}_test.clj");
+            let mut source = format!(
+                "(ns suite-{index} (:require [clojure.test :as t] \
+                 [clojure.string :as s] [provider :as p]))\n"
+            );
+            for case in 0..20 {
+                let name = if index % 2 == 0 && case == 0 {
+                    "changing"
+                } else {
+                    "stable"
+                };
+                writeln!(
+                    source,
+                    "(t/deftest case-{case} \
+                     (t/testing \"trim the provider label\" \
+                     (t/is (= \"label\" (s/trim (p/{name}))))))"
+                )
+                .unwrap();
+            }
+            (path, source)
+        })
+        .collect();
+    let provider = r#"(ns provider)
+        (defn stable {:t/sig '[:-> string?]} [] "label")
+        (defn changing {:t/sig '[:-> string?]} [] "label")"#;
+    let mut sources: Vec<_> = std::iter::once(Source {
+        path: "provider.clj",
+        source: provider,
+    })
+    .chain(tests.iter().map(|(path, source)| Source { path, source }))
+    .collect();
+    let mut session = Session::default();
+    let initial = session.check_project(&sources, None);
+    assert!(initial.ok && initial.complete, "{initial:#?}");
+
+    let changed = provider.replace(
+        r#"changing {:t/sig '[:-> string?]} [] "label""#,
+        "changing {:t/sig '[:-> integer?]} [] 42",
+    );
+    sources[0].source = &changed;
+    let provider_only = BTreeSet::from([sources[0].path]);
+    let selected = session.check_project_documents(&sources, &[], &provider_only);
+    assert!(selected.ok && selected.complete, "{selected:#?}");
+
+    let updated = session.check_project(&sources, None);
+    assert!(updated.complete, "{updated:#?}");
+    let cold = Session::default().check_project(&sources, None);
+    for (index, (edited, fresh)) in updated.files[1..].iter().zip(&cold.files[1..]).enumerate() {
+        assert_eq!(edited.diagnostics.len(), usize::from(index % 2 == 0));
+        assert_eq!(
+            serde_json::to_value(&edited.diagnostics).unwrap(),
+            serde_json::to_value(&fresh.diagnostics).unwrap()
+        );
+    }
+    assert_eq!(updated.files[1].diagnostics[0].code, "PNX2322");
+    let first_test = BTreeSet::from([tests[0].0.as_str()]);
+    let serial = Session::default().check_project_documents(&sources, &[], &first_test);
+    assert_eq!(
+        serde_json::to_value(&updated.files[1].diagnostics).unwrap(),
+        serde_json::to_value(&serial.files[0].diagnostics).unwrap()
+    );
+}

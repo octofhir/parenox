@@ -1430,6 +1430,19 @@ Var took 40.39 and 6.91 ms. Changing a Var used by 16 test namespaces took
 of five alternating release runs of 21 snapshots per scenario. Diagnostic
 reports, including occurrence IDs, matched after removing timing and counters.
 
+Large snapshots run pending test files in the same worker pool as pending
+unannotated bodies. Each worker records the Vars read by its test files.
+Warm snapshots and small document selections reuse the existing serial path.
+The report still collects assertions and source references in file order.
+
+With 4,096 tests across 128 files, the median cold check fell from 47.08
+to 24.19 ms. An edit to a Var read by 16 test files took 7.87 and 7.95 ms.
+When all 128 files read the changed Var, the corresponding median fell from
+51.78 to 20.81 ms. Every paired diagnostic report matched after removing
+timing and counters. In 40 alternating default CLI runs, median analyzer
+time fell from 46.78 to 39.24 ms on pinned Clojure LSP and from 25.43 to
+20.59 ms on pinned Malli. Findings and coverage matched in both checker modes.
+
 ## Parallel checks for large batches of functions
 
 Checked function bodies read the same published model. When a file has a
