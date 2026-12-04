@@ -1396,6 +1396,8 @@ reaches the end. Its callback sees the inferred collection element type.
 `not-any?` returns false on the first truthy result and true at the end.
 `not-every?` returns true on the first falsey result and false at the end.
 Both use the original core functions captured at initialization.
+All four searches accept JVM arrays. Primitive arrays supply boxed elements
+to the predicate, and a known empty array skips predicate invocation.
 An inline `fn` saved in `let` can specialize in direct calls and supported
 collection operations, including a checked callback contract. It retains
 the lexical bindings from its definition. A named local `fn` can call itself

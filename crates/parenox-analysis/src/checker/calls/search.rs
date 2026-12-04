@@ -144,7 +144,7 @@ impl Checker<'_> {
         if iteration_may_throw(&collection.known) {
             self.may_throw();
         }
-        let sequence = self.seq_type(&collection.known, search.qualified(), source.span);
+        let sequence = self.seq_value_type(&collection, search.qualified(), source.span);
         self.note_builtin_contract(start, search.qualified());
 
         let shapes = match &sequence {

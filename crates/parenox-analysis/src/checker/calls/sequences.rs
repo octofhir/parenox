@@ -36,6 +36,10 @@ fn reads_array(name: &str) -> bool {
             | "clojure.core/rest"
             | "clojure.core/distinct"
             | "clojure.core/frequencies"
+            | "clojure.core/some"
+            | "clojure.core/every?"
+            | "clojure.core/not-any?"
+            | "clojure.core/not-every?"
     )
 }
 
@@ -1871,14 +1875,7 @@ impl Checker<'_> {
         if iteration_may_throw(&value.known) {
             self.may_throw();
         }
-        let result = match (&value.known, value.known_array_length()) {
-            (Type::JvmArray(class), Some(length)) if reads_array(name) => operation.bounded(
-                boxed_array_element(*class),
-                LengthBounds::exact(length),
-                true,
-            ),
-            _ => self.read_sequence(operation, &value.known, name, span, true),
-        };
+        let result = self.read_sequence_value(operation, value, name, span, true);
         if operation.reads_item() {
             if matches!(value.known, Type::Map(_)) {
                 return value.traversal_element(result);
@@ -1926,7 +1923,25 @@ impl Checker<'_> {
         if value.unproven_tuple_traversal() {
             return self.unchecked_tuple_traversal(name, span).known;
         }
-        self.seq_type(&value.known, name, span)
+        self.read_sequence_value(ReadSequence::Start, value, name, span, false)
+    }
+
+    fn read_sequence_value(
+        &mut self,
+        operation: ReadSequence,
+        value: &Value,
+        name: &str,
+        span: Span,
+        preserve_bounds: bool,
+    ) -> Type {
+        match (&value.known, value.known_array_length()) {
+            (Type::JvmArray(class), Some(length)) if reads_array(name) => operation.bounded(
+                boxed_array_element(*class),
+                LengthBounds::exact(length),
+                preserve_bounds,
+            ),
+            _ => self.read_sequence(operation, &value.known, name, span, preserve_bounds),
+        }
     }
 
     pub(in crate::checker) fn unchecked_tuple_traversal(

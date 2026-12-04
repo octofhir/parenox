@@ -123,3 +123,33 @@ fn direct_search_root_writes_preserve_captured_searches_and_invalidate_edited_wr
     let changed = session.check_project(&[user, writer], None);
     assert_eq!(sites(&changed.files[0]), ["not-any?"]);
 }
+
+#[test]
+fn searches_use_boxed_array_elements_and_skip_known_empty_arrays() {
+    let source = r#"(ns array-search)
+        (defn first-int {:t/sig '[:-> number?]} [] (some identity (int-array 2)))
+        (defn every-char {:t/sig '[:-> #{true}]} [] (every? char? (char-array 2)))
+        (defn no-ints {:t/sig '[:-> #{false}]} [] (not-any? identity (long-array 2)))
+        (defn not-all-ints {:t/sig '[:-> #{false}]} [] (not-every? integer? (byte-array 2)))
+        (defn empty-any {:t/sig '[:-> #{true}]} [] (not-any? nil (short-array 0)))
+        (defn empty-every {:t/sig '[:-> #{false}]} []
+          (not-every? (fn [_] (inc "unreached")) (double-array 0)))
+        (defn first-empty {:t/sig '[:-> nil?]} [] (some identity (object-array 0)))"#;
+    let report = Session::default().check("array_search.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_search_predicate_reports_an_incompatible_array_element() {
+    let source = r#"(ns array-search)
+        (defn bad {:t/sig '[:-> boolean?]} []
+          (every? (fn [entry] (inc entry)) (char-array 2)))"#;
+    let report = Session::default().check("array_search.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    let range = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[range], "entry");
+    assert_eq!(finding.actual.as_deref(), Some("Character"));
+}
