@@ -2,7 +2,7 @@
 use super::{
     ArgumentForms, Checker, Env, Form, Kind, LengthBounds, MAX_VECTOR_TRANSFORM_STEPS,
     PreparedCallable, Span, Type, Value, VectorOperation, eager_into_items, empty_map_destination,
-    empty_map_value, literal_vector_value, narrow_by_type, nil_part,
+    empty_map_value, literal_vector_value, narrow_by_type, nil_part, selection_possibilities,
 };
 use crate::types::{IntegerClass, IntegerRange, IntegerType};
 
@@ -51,10 +51,16 @@ impl<'model> Checker<'model> {
                 let [operator, callback] = parts.as_slice() else {
                     return None;
                 };
-                let operation = match self.standard_core_name(operator, env)?.as_str() {
+                let name = self.standard_core_name(operator, env)?;
+                let operation = match name.as_str() {
                     "clojure.core/map" => VectorOperation::Map,
                     "clojure.core/map-indexed" => VectorOperation::MapIndexed,
-                    "clojure.core/filter" if !map => VectorOperation::Filter(callback),
+                    "clojure.core/filter" | "clojure.core/remove" if !map => {
+                        VectorOperation::Select {
+                            predicate: callback,
+                            keep_truthy: name == "clojure.core/filter",
+                        }
+                    }
                     "clojure.core/keep" if !map => VectorOperation::Keep,
                     "clojure.core/keep-indexed" if !map => VectorOperation::KeepIndexed,
                     _ => return None,
@@ -145,8 +151,8 @@ impl<'model> Checker<'model> {
                 }
                 self.vector_transform_steps += 1;
                 let indexed = stage.operation.indexed();
-                let filtered =
-                    matches!(stage.operation, VectorOperation::Filter(_)).then(|| item.clone());
+                let selected =
+                    matches!(stage.operation, VectorOperation::Select { .. }).then(|| item.clone());
                 let callable = &stage.callable;
                 let arguments = if indexed {
                     vec![
@@ -177,18 +183,24 @@ impl<'model> Checker<'model> {
                 }
                 stage.min_calls += i32::from(!optional);
                 stage.max_calls += 1;
-                if let (VectorOperation::Filter(predicate), Some(mut retained)) =
-                    (stage.operation, filtered)
+                if let (
+                    VectorOperation::Select {
+                        predicate,
+                        keep_truthy,
+                    },
+                    Some(mut retained),
+                ) = (stage.operation, selected)
                 {
-                    if result.known.truthy() == Type::Never {
+                    let (may_keep, may_drop) = selection_possibilities(&result.known, keep_truthy);
+                    if !may_keep {
                         continue 'items;
                     }
-                    optional |= result.known.falsey() != Type::Never;
+                    optional |= may_drop;
                     retained.narrow(self.filtered_element(
                         retained.known.clone(),
                         predicate,
                         env,
-                        true,
+                        keep_truthy,
                     ));
                     item = retained;
                     continue;

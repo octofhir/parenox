@@ -24,7 +24,10 @@ const MAX_VECTOR_TRANSFORM_STEPS: usize = 128;
 pub(super) enum VectorOperation<'form> {
     Map,
     MapIndexed,
-    Filter(&'form Form),
+    Select {
+        predicate: &'form Form,
+        keep_truthy: bool,
+    },
     Keep,
     KeepIndexed,
     MapEntries,
@@ -37,6 +40,16 @@ impl VectorOperation<'_> {
 
     fn removes_nil(self) -> bool {
         matches!(self, Self::Keep | Self::KeepIndexed)
+    }
+}
+
+pub(super) fn selection_possibilities(result: &Type, keep_truthy: bool) -> (bool, bool) {
+    let truthy = result.truthy() != Type::Never;
+    let falsey = result.falsey() != Type::Never;
+    if keep_truthy {
+        (truthy, falsey)
+    } else {
+        (falsey, truthy)
     }
 }
 
@@ -617,8 +630,13 @@ impl Checker<'_> {
             (Kind::Vector(items), "clojure.core/map-indexed") if items.is_empty() => {
                 VectorOperation::MapIndexed
             }
-            (Kind::Vector(items), "clojure.core/filter") if items.is_empty() => {
-                VectorOperation::Filter(callback)
+            (Kind::Vector(items), "clojure.core/filter" | "clojure.core/remove")
+                if items.is_empty() =>
+            {
+                VectorOperation::Select {
+                    predicate: callback,
+                    keep_truthy: name == "clojure.core/filter",
+                }
             }
             (Kind::Vector(items), "clojure.core/keep") if items.is_empty() => VectorOperation::Keep,
             (Kind::Vector(items), "clojure.core/keep-indexed") if items.is_empty() => {
@@ -630,7 +648,10 @@ impl Checker<'_> {
         Some(
             self.with_callback_choice(callback, env, |checker, selected, scope| {
                 let operation = match operation {
-                    VectorOperation::Filter(_) => VectorOperation::Filter(selected),
+                    VectorOperation::Select { keep_truthy, .. } => VectorOperation::Select {
+                        predicate: selected,
+                        keep_truthy,
+                    },
                     operation => operation,
                 };
                 checker.collect_vector_using(selected, source, operation, span, scope)
@@ -828,7 +849,10 @@ impl Checker<'_> {
         {
             let start = self.diagnostics.len();
             let operation = if filter {
-                VectorOperation::Filter(callback)
+                VectorOperation::Select {
+                    predicate: callback,
+                    keep_truthy: true,
+                }
             } else {
                 VectorOperation::Map
             };
@@ -975,7 +999,10 @@ impl Checker<'_> {
                 (value, span)
             }));
             let selection = match operation {
-                VectorOperation::Filter(form) => Some((form, args[0].0.clone())),
+                VectorOperation::Select {
+                    predicate,
+                    keep_truthy,
+                } => Some((predicate, keep_truthy, args[0].0.clone())),
                 _ => None,
             };
             let forms = projected
@@ -993,12 +1020,13 @@ impl Checker<'_> {
                 *map = updated;
                 continue;
             }
-            if let Some((form, mut item)) = selection {
-                if result.known.truthy() == Type::Never {
+            if let Some((predicate, keep_truthy, mut item)) = selection {
+                let (may_keep, may_drop) = selection_possibilities(&result.known, keep_truthy);
+                if !may_keep {
                     continue;
                 }
-                exact_positions &= result.known.falsey() == Type::Never;
-                let kept = self.filtered_element(item.known.clone(), form, env, true);
+                exact_positions &= !may_drop;
+                let kept = self.filtered_element(item.known.clone(), predicate, env, keep_truthy);
                 item.narrow(kept);
                 output.push(item);
             } else {

@@ -1464,6 +1464,9 @@ element type. `filter` keeps elements whose predicate result is truthy.
 `remove` keeps elements whose predicate result is nil or false. Stock
 predicates such as `map?` can narrow those elements. The checker accounts
 for deferred calls when a consumer such as `count` realizes the sequence.
+`into []` also checks a `remove` transducer over a fixed ordinary vector,
+including inside a supported composition. Later stages see the surviving
+values with their updated positions.
 
 Literal matches in `case` and guards using `=` refine values with a known
 scalar class. A numeric `case` match on a known integer retains its JVM

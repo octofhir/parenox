@@ -225,6 +225,24 @@ fn composed_filters_and_keeps_index_only_the_values_that_reach_the_stage() {
 }
 
 #[test]
+fn remove_transducers_keep_false_and_index_only_surviving_items() {
+    let report = check(
+        r#"(defn retained {:t/sig '[:-> (s/tuple #{false} #{0})]} []
+             (into [] (remove nil?) [nil false 0 nil]))
+           (defn indexed
+             {:t/sig '[:-> (s/tuple (s/tuple #{0} #{false}) (s/tuple #{1} #{:last}))]}
+             []
+             (into [] (comp (remove nil?) (map-indexed vector)) [nil false nil :last]))
+           (defn known-present {:t/sig '[boolean? :-> #{false}]} [omit?]
+             (empty? (into []
+                           (comp (remove (fn [x] (and (= x :maybe) omit?)))
+                                 (map-indexed vector))
+                           [:maybe :always])))"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
 fn a_composed_callback_checks_the_full_range_of_possible_ordinals() {
     let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
       (defn bounded-index {:t/sig '[(s/int-in 0 2) :-> number?]} [index] index)

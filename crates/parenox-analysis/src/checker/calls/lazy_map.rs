@@ -3,7 +3,7 @@ use super::{
     CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
     call_returns, nil_part, predicate_type,
     sequences::{bounded_sequence_value, definitely_not_seqable},
-    vectors::{VectorOperation, element_type},
+    vectors::{VectorOperation, element_type, selection_possibilities},
 };
 use crate::ContractKind;
 use crate::reader::{Form, Span};
@@ -263,13 +263,7 @@ impl Checker<'_> {
             if !lengths_known || item.known == Type::Never || item.is_rejected() {
                 lengths = LengthBounds::UNBOUNDED;
             } else {
-                let may_be_truthy = item.known.truthy() != Type::Never;
-                let may_be_falsey = item.known.falsey() != Type::Never;
-                let (may_keep, may_drop) = if truth {
-                    (may_be_truthy, may_be_falsey)
-                } else {
-                    (may_be_falsey, may_be_truthy)
-                };
+                let (may_keep, may_drop) = selection_possibilities(&item.known, truth);
                 if !may_keep {
                     // Realization can throw before the predicate returns.
                     lengths.min = 0;
