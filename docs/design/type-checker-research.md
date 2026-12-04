@@ -1779,3 +1779,11 @@ immediately before and after the reference request.
 | --- | ---: | ---: | ---: | ---: |
 | `metabase.util.i18n/deferred-tru` | 146 ms | 47 ms | 35 MiB | 24 MiB |
 | `metabase.util.date-2/format` | 1,029 ms | 49 ms | 275 MiB | 23 MiB |
+
+On the first document check, workers decode packed forms in windows of
+up to 2 MiB of source. A larger file can occupy its own window. Models
+publish in dependency order after each window is ready.
+
+In three paired release runs with phase timing, the median first snapshot
+check fell from 1.03 s to 0.91 s. The median process peak rose from
+571 MiB to 583 MiB. The LSP responses matched in all runs.

@@ -43,6 +43,7 @@ use crate::{
 };
 
 const EAGER_EDITOR_SOURCE_LIMIT: usize = 16 * 1024 * 1024;
+const MODEL_FORM_PREFETCH_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
@@ -624,6 +625,34 @@ fn read_changed_files(
         });
     }
     parsed
+}
+
+/// Decode a window of closed files ahead of dependency-ordered model construction.
+fn prefetch_model_forms(entries: &[(Source<'_>, FileCache)], order: &[usize]) -> usize {
+    let mut packed = Vec::new();
+    let mut source_bytes: usize = 0;
+    let mut covered = 0;
+    for &index in order {
+        let (_, file) = &entries[index];
+        if file.forms.is_packed() && !file.forms.is_loaded() {
+            let next_bytes = source_bytes.saturating_add(file.source.len());
+            if !packed.is_empty() && next_bytes > MODEL_FORM_PREFETCH_BYTES {
+                break;
+            }
+            source_bytes = next_bytes;
+            packed.push(file.forms.as_ref());
+        }
+        covered += 1;
+    }
+    let workers = check_batch::worker_count(packed.len().div_ceil(4));
+    if workers > 1 {
+        check_batch::run(packed, workers, || {
+            |forms: &SourceForms| {
+                forms.slice();
+            }
+        });
+    }
+    covered
 }
 
 /// In-memory source snapshots. No checked project code is executed.
@@ -1277,7 +1306,18 @@ impl Session {
             self.externs.publish_dependencies(paths, &mut globals);
         }
         if mode != SnapshotMode::ExternSurface {
-            for index in order {
+            let prefetch = matches!(
+                mode,
+                SnapshotMode::Check {
+                    compact_closed_forms: true,
+                    ..
+                }
+            );
+            let mut prefetched_until = 0;
+            for (position, &index) in order.iter().enumerate() {
+                if prefetch && position == prefetched_until {
+                    prefetched_until += prefetch_model_forms(&entries, &order[position..]);
+                }
                 let (source, cache) = &mut entries[index];
                 if let Some(declarations) = &cache.declarations {
                     if cache
