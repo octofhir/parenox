@@ -36,21 +36,28 @@ impl Checker<'_> {
         }
 
         let descriptor = operand
-            .and_then(|(form, env)| {
-                let name = form.symbol()?;
-                if env.contains_key(name)
-                    || !self.model.shipped_java_class(name)
-                    || self
-                        .model
-                        .declared_value(name, self.globals, form.span.start.offset)
-                        .is_some()
-                {
-                    return None;
-                }
-                self.model.java_hint_class(name)
-            })
+            .and_then(|(form, env)| self.literal_instance_class(form, env))
             .map(|class| format!("L{};", class.replace('.', "/")));
         Value::new(self.instance_result(&object.known, descriptor.as_deref()))
+    }
+
+    pub(in crate::checker) fn literal_instance_class<'a>(
+        &'a self,
+        operand: &'a Form,
+        env: &Env,
+    ) -> Option<&'a str> {
+        let name = operand.symbol()?;
+        if env.contains_key(name)
+            || !self.model.shipped_java_class(name)
+            || self.model.runtime_alias_gap(name).is_some()
+            || self
+                .model
+                .declared_value(name, self.globals, operand.span.start.offset)
+                .is_some()
+        {
+            return None;
+        }
+        self.model.java_hint_class(name)
     }
 
     fn class_argument_compatibility(&self, ty: &Type) -> Compatibility {
@@ -80,7 +87,7 @@ impl Checker<'_> {
         }
     }
 
-    fn instance_result(&self, ty: &Type, descriptor: Option<&str>) -> Type {
+    pub(in crate::checker) fn instance_result(&self, ty: &Type, descriptor: Option<&str>) -> Type {
         match ty {
             Type::Never => Type::Never,
             Type::Nil => Type::Bool(false),
@@ -89,6 +96,9 @@ impl Checker<'_> {
                     .iter()
                     .map(|part| self.instance_result(part, descriptor)),
             ),
+            ty if descriptor == Some("Ljava/lang/Object;") && nil_part(ty) == Type::Never => {
+                Type::Bool(true)
+            }
             _ => match descriptor.map(|descriptor| self.java_reference_argument(ty, descriptor)) {
                 Some(Compatibility::Proven) => Type::Bool(true),
                 Some(Compatibility::Mismatch) => Type::Bool(false),

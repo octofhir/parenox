@@ -1340,6 +1340,9 @@ runtime classpath and report incomplete analysis.
 The standard `instance?` expects a non-nil `java.lang.Class` as its
 first argument. A nil object returns false. The checker can also prove
 results for recognized literal class names and known JVM object types.
+Tests against `String`, `Character`, `Boolean`, `Class`, `Number`, and
+`Object` refine locals and map fields in the matching and remaining branches
+when the class name resolves to the standard JVM class.
 The standard `prefer-method` requires a JVM multimethod as its first
 argument and returns that multimethod. The checker recognizes stable
 source `defmulti` definitions and built-in multimethods such as

@@ -91,3 +91,28 @@ fn a_root_write_invalidates_cached_direct_and_apply_instance_checks() {
         .collect();
     assert_eq!(finding_lines, [2, 3], "{report:#?}");
 }
+
+#[test]
+fn stock_class_checks_refine_both_branches_and_respect_shadowing() {
+    let source = r#"
+(ns instance-check (:require [clojure.spec.alpha :as spec] [clojure.string :as s]))
+(defn guarded-text {:t/sig '[any? :-> string?]} [candidate]
+  (if (instance? String candidate) (s/trim candidate) "other"))
+(defn mixed {:t/sig '[(spec/or :text string? :number int?) :-> string?]} [candidate]
+  (if (instance? String candidate) (s/trim candidate) (str (inc candidate))))
+(defn object-proof {:t/sig '[:-> #{true}]} [] (instance? Object :keyword))
+(defn shadowed-class {:t/sig '[:-> string?]} []
+  (let [String Long value 7]
+    (if (instance? String value) (s/trim value) "other")))
+"#;
+    let report = Session::default().check("instance.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "value"
+    );
+}

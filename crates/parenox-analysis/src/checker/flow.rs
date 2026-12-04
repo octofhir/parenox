@@ -1,5 +1,6 @@
 //! Control flow, type narrowing and core threading forms.
 mod comparisons;
+mod instance;
 mod selectors;
 mod spec_guards;
 
@@ -10,8 +11,8 @@ pub(super) use selectors::{narrow_literal, refine_owner};
 
 use super::bindings::{dotted_binding_error, raw_local_symbol};
 use super::calls::{
-    QualifiedIdentifier, callable_predicate, definitely_noncallable, is_builtin, is_string_search,
-    narrow_emptiness, narrow_vector_predicate, predicate_type,
+    CORE_INSTANCE, QualifiedIdentifier, callable_predicate, definitely_noncallable, is_builtin,
+    is_string_search, narrow_emptiness, narrow_vector_predicate, predicate_type,
 };
 use super::env::{GuardedKey, PresenceResult, ResultGuard};
 use super::maps::{narrow_key_presence, narrow_map_predicate};
@@ -1511,6 +1512,13 @@ impl Checker<'_> {
                 if !self.globals.project_namespaces.contains("clojure.core") =>
             {
                 self.narrow_subject(operand, env, |ty| narrow_vector_predicate(ty, truth));
+            }
+            (CORE_INSTANCE, [class, object])
+                if self
+                    .model
+                    .can_use_standard_core(head.symbol().unwrap(), self.globals) =>
+            {
+                self.narrow_instance_test(class, object, truth, env);
             }
             (_, [operand])
                 if truth
