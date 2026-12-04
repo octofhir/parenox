@@ -2307,6 +2307,9 @@ pub(in crate::checker) fn counted_type(ty: &Type) -> Option<Type> {
 
 impl Checker<'_> {
     pub(super) fn count(&mut self, (value, span): &(Value, Span)) -> Value {
+        if self.throws.is_some() && iteration_may_throw(&value.known) {
+            self.may_throw();
+        }
         if let Some(members) = value.exact_set_members()
             && let Ok(size) = i32::try_from(members.len())
         {

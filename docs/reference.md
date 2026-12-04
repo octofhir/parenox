@@ -1459,6 +1459,10 @@ Calls through the changed Var report a coverage gap.
 It keeps exact sizes for tuple shapes and map entries, and counts UTF-16
 code units in literal strings. Counting an open sequence can realize
 values and throw.
+Two-argument `filter` checks the predicate against the source element type
+and keeps the source elements whose predicate result is truthy. Stock
+predicates such as `map?` can narrow those elements. The checker accounts
+for deferred calls when a consumer such as `count` realizes the sequence.
 
 Literal matches in `case` and guards using `=` refine values with a known
 scalar class. A numeric `case` match on a known integer retains its JVM

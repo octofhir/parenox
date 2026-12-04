@@ -336,6 +336,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "iterator-seq"
                 | "enumeration-seq"
                 | "keep"
+                | "filter"
                 | "reduce-kv"
                 | "conj"
                 | "set"
@@ -371,7 +372,9 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "some?"
                 | "instance?"
                 | "map"
+                | "map?"
                 | "vector"
+                | "vector?"
         ) | (
             "clojure.string",
             "split" | "starts-with?" | "ends-with?" | "includes?" | "index-of" | "last-index-of"

@@ -73,6 +73,7 @@ impl CoreForm {
             "update-keys" | "update-vals" => Self::MapTransform,
             "map" => Self::LazyTransform(LazyTransform::Map),
             "map-indexed" => Self::LazyTransform(LazyTransform::MapIndexed),
+            "filter" => Self::LazyTransform(LazyTransform::Filter),
             "keep" => Self::LazyTransform(LazyTransform::Keep),
             "keep-indexed" => Self::LazyTransform(LazyTransform::KeepIndexed),
             "repeatedly" => Self::Repeatedly,

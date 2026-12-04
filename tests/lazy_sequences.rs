@@ -182,6 +182,58 @@ fn lazy_keep_checks_callback_inputs_and_reports_unsupported_standalone_transduce
 }
 
 #[test]
+fn lazy_filter_keeps_the_source_types_and_truthy_values() {
+    for (expression, result) in [
+        (
+            "(first (filter map? [nil {:id 7} :other]))",
+            "(s/nilable {:id #{7}})",
+        ),
+        ("(count (filter some? [false :selected]))", "#{2}"),
+        ("(seq (filter identity [false nil]))", "nil?"),
+        (
+            "(first (filter identity [nil 0 false]))",
+            "(s/nilable #{0})",
+        ),
+        ("(empty? (filter inc []))", "#{true}"),
+        (
+            "(into [] (filter map?) [nil {:id 7} :other])",
+            "(s/coll-of {:id #{7}} :kind vector?)",
+        ),
+    ] {
+        let report = check(expression, result);
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn counting_a_lazy_filter_can_realize_a_throwing_predicate() {
+    let deferred = check(
+        r#"(try
+            (do (filter (fn [_] (throw (ex-info "late" {}))) [1]) :deferred)
+            (catch ExceptionInfo _ (inc "unreachable")))"#,
+        "#{:deferred}",
+    );
+    assert!(deferred.ok && deferred.complete, "{deferred:#?}");
+
+    let source = r#"
+(ns demo)
+(defn consume {:t/sig '[boolean? :-> t/any]} [fail?]
+  (try
+    (count (filter (fn [_] (if fail? (throw (ex-info "late" {})) false)) [1]))
+    (catch ExceptionInfo _ (inc "reachable"))))
+"#;
+    let report = Session::default().check("lazy_filter.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "\"reachable\""
+    );
+}
+
+#[test]
 fn indexed_lazy_callbacks_receive_the_index_before_the_item() {
     for (expression, result) in [
         (

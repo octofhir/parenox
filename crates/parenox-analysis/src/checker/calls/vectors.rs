@@ -3,7 +3,8 @@ mod transducers;
 
 use super::super::{
     Checker, Env, LiteralContainer, Value, exact_set_member, flow::has_closed_scalar_class,
-    flow::narrow_by_type, literal_vector_value, maps::copy_map_fields, nil_part,
+    flow::narrow_by_type, flow::narrow_scalar_predicate, literal_vector_value,
+    maps::copy_map_fields, maps::narrow_map_predicate, nil_part,
 };
 use super::{
     ArgumentForms, Callable, PreparedCallable, call_returns, narrow_emptiness,
@@ -1060,7 +1061,7 @@ impl Checker<'_> {
         }
     }
 
-    fn filtered_element(&self, element: Type, callback: &Form, env: &Env) -> Type {
+    pub(super) fn filtered_element(&self, element: Type, callback: &Form, env: &Env) -> Type {
         let Some(name) = self.standard_core_name(callback, env) else {
             return element;
         };
@@ -1070,9 +1071,10 @@ impl Checker<'_> {
             "clojure.core/empty?" => narrow_emptiness(&element, true),
             "clojure.core/not-empty" => narrow_seq_emptiness(&element, false),
             "clojure.core/identity" => element.truthy(),
+            "clojure.core/map?" => narrow_map_predicate(&element, true),
             "clojure.core/vector?" => narrow_vector_predicate(&element, true),
             _ => match predicate_type(&name) {
-                Some(wanted) => narrow_by_type(&element, &wanted, true),
+                Some(wanted) => narrow_scalar_predicate(&element, &wanted, true),
                 None => element,
             },
         }

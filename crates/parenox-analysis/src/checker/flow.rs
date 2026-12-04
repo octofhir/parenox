@@ -1749,7 +1749,7 @@ impl Checker<'_> {
     }
 }
 
-fn narrow_scalar_predicate(actual: &Type, wanted: &Type, truth: bool) -> Type {
+pub(super) fn narrow_scalar_predicate(actual: &Type, wanted: &Type, truth: bool) -> Type {
     match actual {
         Type::Union(parts) => Type::union(
             parts

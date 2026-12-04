@@ -1,7 +1,7 @@
-//! Deferred callbacks for map, keep and their indexed variants.
+//! Deferred callbacks for lazy sequence operations.
 use super::{
     CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
-    call_returns, nil_part,
+    call_returns, nil_part, predicate_type,
     sequences::{bounded_sequence_value, definitely_not_seqable},
     vectors::{VectorOperation, element_type},
 };
@@ -13,6 +13,7 @@ use crate::types::{IntegerClass, IntegerRange, IntegerType, LengthBounds, Type};
 pub(super) enum LazyTransform {
     Map,
     MapIndexed,
+    Filter,
     Keep,
     KeepIndexed,
 }
@@ -22,6 +23,7 @@ impl LazyTransform {
         match self {
             Self::Map => "map",
             Self::MapIndexed => "map-indexed",
+            Self::Filter => "filter",
             Self::Keep => "keep",
             Self::KeepIndexed => "keep-indexed",
         }
@@ -48,6 +50,26 @@ fn callback_index(max_length: Option<usize>) -> Type {
             None => IntegerRange::Any,
         },
     })
+}
+
+fn filter_can_prove_empty(callable: &PreparedCallable<'_, '_>, input: &Value) -> bool {
+    let Callable::Builtin(name) = &callable.kind else {
+        return false;
+    };
+    let pure_predicate = matches!(
+        name.as_str(),
+        CORE_IDENTITY
+            | "clojure.core/nil?"
+            | "clojure.core/some?"
+            | "clojure.core/map?"
+            | "clojure.core/vector?"
+    ) || predicate_type(name).is_some();
+    pure_predicate
+        && (matches!(input.known, Type::Nil | Type::Str(_) | Type::String)
+            || input
+                .literal_container
+                .as_ref()
+                .is_some_and(|proof| proof.proves_ordinary_collection_class(&input.known)))
 }
 
 impl Checker<'_> {
@@ -109,7 +131,8 @@ impl Checker<'_> {
             let result = checker
                 .fixed_lazy_transform(operation, &callable, &inputs, sources, span, scope)
                 .unwrap_or_else(|| {
-                    checker.lazy_transform_items(operation, &callable, inputs, span, scope)
+                    checker
+                        .lazy_transform_items(operation, &callable, selected, inputs, span, scope)
                 });
             checker.throws = enclosing;
             result
@@ -145,6 +168,7 @@ impl Checker<'_> {
         let operation = match operation {
             LazyTransform::Map => VectorOperation::Map,
             LazyTransform::MapIndexed => VectorOperation::MapIndexed,
+            LazyTransform::Filter => return None,
             LazyTransform::Keep => VectorOperation::Keep,
             LazyTransform::KeepIndexed => VectorOperation::KeepIndexed,
         };
@@ -168,10 +192,13 @@ impl Checker<'_> {
         &mut self,
         operation: LazyTransform,
         callable: &PreparedCallable<'_, '_>,
+        callback: &Form,
         inputs: Vec<(Value, Span)>,
         span: Span,
         env: &Env,
     ) -> Value {
+        let exact_empty =
+            operation == LazyTransform::Filter && filter_can_prove_empty(callable, &inputs[0].0);
         let mut lengths = LengthBounds {
             min: usize::MAX,
             max: None,
@@ -215,9 +242,27 @@ impl Checker<'_> {
             let max_length = if lengths_known { lengths.max } else { None };
             args.insert(0, (Value::new(callback_index(max_length)), source));
         }
+        let filter_input =
+            (operation == LazyTransform::Filter && can_invoke).then(|| args[0].0.known.clone());
         let item = self.call_prepared(callable, args, span, env, can_invoke);
         if lengths_known && !unsupported && lengths.max == Some(0) {
             return Value::new(Type::empty_seq());
+        }
+        if let Some(mut element) = filter_input {
+            if !lengths_known || item.known == Type::Never || item.is_rejected() {
+                lengths = LengthBounds::UNBOUNDED;
+            } else if item.known.truthy() == Type::Never {
+                // A predicate can throw during realization before returning false.
+                lengths.min = 0;
+                if exact_empty {
+                    lengths.max = Some(0);
+                }
+                element = Type::Never;
+            } else if item.known.falsey() != Type::Never {
+                lengths.min = 0;
+                element = self.filtered_element(element, callback, env);
+            }
+            return bounded_sequence_value(element, lengths, item.notes);
         }
         let element = if unsupported {
             Type::Unknown
