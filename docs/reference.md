@@ -1384,7 +1384,8 @@ position. The compiler form accepts symbol/value pairs in its binding vector.
 bounded when argument types keep growing.
 
 When `if` chooses between two inline functions passed to `reduce`,
-`some` or `every?`, the collection operation keeps its chosen callback throughout.
+`some`, `every?`, `not-any?` or `not-every?`, the collection operation
+keeps its chosen callback throughout.
 The callback sees the branch's types for captured locals and receives the
 inferred element type. A reducer also sees the evolving accumulator type.
 `some` returns the first truthy callback result, or nil if every result is
@@ -1392,6 +1393,9 @@ falsey or the collection is empty. On sequences with known positions, the
 checker stops visiting elements once the result is guaranteed truthy.
 `every?` returns false on the first falsey result and true when it
 reaches the end. Its callback sees the inferred collection element type.
+`not-any?` returns false on the first truthy result and true at the end.
+`not-every?` returns true on the first falsey result and false at the end.
+Both use the original core functions captured at initialization.
 An inline `fn` saved in `let` can specialize in direct calls and supported
 collection operations, including a checked callback contract. It retains
 the lexical bindings from its definition. A named local `fn` can call itself

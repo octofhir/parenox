@@ -83,6 +83,8 @@ impl CoreForm {
             "reduce-kv" => Self::ReduceKv,
             "some" => Self::PredicateSearch(Search::Some),
             "every?" => Self::PredicateSearch(Search::Every),
+            "not-any?" => Self::PredicateSearch(Search::NotAny),
+            "not-every?" => Self::PredicateSearch(Search::NotEvery),
             "mapv" | "filterv" => Self::VectorTransform,
             "re-find" | "re-matches" => Self::RegexMatch,
             "subs" => Self::Substring,

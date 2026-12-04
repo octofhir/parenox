@@ -1,4 +1,4 @@
-use parenox::{DocumentHover, Session};
+use parenox::{DocumentHover, Session, Source};
 
 #[test]
 fn every_checks_homogeneous_elements_at_the_callback_use() {
@@ -59,4 +59,67 @@ fn every_leaves_an_explicit_gap_for_an_opaque_collection() {
     assert_eq!(finding.code, "PNX9001");
     let range = finding.span.start.offset..finding.span.end.offset;
     assert_eq!(&source[range], "opaque");
+}
+
+#[test]
+fn negated_searches_keep_truthiness_short_circuiting_and_effects() {
+    let source = r#"(ns demo)
+        (defn no-hit {:t/sig '[:-> #{true}]} [] (not-any? identity [false nil]))
+        (defn all-hit {:t/sig '[:-> #{false}]} [] (not-every? identity ["" 0 :key]))
+        (defn empty-any {:t/sig '[:-> #{true}]} [] (not-any? nil []))
+        (defn empty-every {:t/sig '[:-> #{false}]} [] (not-every? nil nil))
+        (defn stop-on-hit {:t/sig '[:-> #{false}]} []
+          (not-any? (fn [x] (if x :found (inc "unreached"))) [0 false]))
+        (defn stop-on-miss {:t/sig '[:-> #{true}]} []
+          (not-every? (fn [x] (if x (inc "unreached") nil)) [false :key]))
+        (defn stops-on-exception {:t/sig '[:-> #{:caught}]} []
+          (try
+            (not-every? (fn [x] (if x (throw (ex-info "hit" {})) false)) [true false])
+            (catch clojure.lang.ExceptionInfo _ :caught)))"#;
+    let report = Session::default().check("negated_search.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn direct_search_root_writes_preserve_captured_searches_and_invalidate_edited_wrappers() {
+    let user = Source {
+        path: "search.clj",
+        source: r#"(ns search)
+            (defn absent {:t/sig '[:-> #{true}]} [] (not-any? identity []))
+            (defn all {:t/sig '[:-> #{false}]} [] (not-every? identity []))
+            (defn found {:t/sig '[:-> nil?]} [] (some identity []))
+            (defn every {:t/sig '[:-> #{true}]} [] (every? identity []))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: r#"(ns writer)
+            (alter-var-root #'clojure.core/some (constantly (fn [& _] true)))
+            (alter-var-root #'clojure.core/every? (constantly (fn [& _] false)))"#,
+    };
+    let mut session = Session::default();
+    let stock = session.check_project(&[user], None);
+    assert!(stock.ok && stock.complete, "{stock:#?}");
+
+    let changed = session.check_project(&[user, writer], None);
+    let report = &changed.files[0];
+    assert_eq!(report.stats.checked_functions, 2);
+    assert_eq!(report.stats.reused_functions, 2);
+    let sites = |report: &parenox::Report| -> Vec<&str> {
+        report
+            .diagnostics
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding.code, "PNX9001", "{report:#?}");
+                &user.source[finding.span.start.offset..finding.span.end.offset]
+            })
+            .collect()
+    };
+    assert_eq!(sites(report), ["some", "every?"]);
+
+    let writer = Source {
+        source: "(ns writer) (alter-var-root #'clojure.core/not-any? (constantly (fn [& _] false)))",
+        ..writer
+    };
+    let changed = session.check_project(&[user, writer], None);
+    assert_eq!(sites(&changed.files[0]), ["not-any?"]);
 }

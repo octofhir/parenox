@@ -9,6 +9,9 @@ const MAX_SEARCH_STEPS: usize = 128;
 pub(super) enum Search {
     Some,
     Every,
+    // The JVM core composes and captures the original functions at startup.
+    NotAny,
+    NotEvery,
 }
 
 impl Search {
@@ -16,6 +19,8 @@ impl Search {
         match self {
             Self::Some => "clojure.core/some",
             Self::Every => "clojure.core/every?",
+            Self::NotAny => "clojure.core/not-any?",
+            Self::NotEvery => "clojure.core/not-every?",
         }
     }
 
@@ -26,37 +31,42 @@ impl Search {
     fn exhausted(self) -> Value {
         Value::new(match self {
             Self::Some => Type::Nil,
-            Self::Every => Type::Bool(true),
+            Self::Every | Self::NotAny => Type::Bool(true),
+            Self::NotEvery => Type::Bool(false),
         })
     }
 
     fn unchecked_result(self) -> Value {
         Value::new(match self {
             Self::Some => Type::Unknown,
-            Self::Every => Type::Boolean,
+            Self::Every | Self::NotAny | Self::NotEvery => Type::Boolean,
         })
     }
 
     fn step(self, mut value: Value) -> (Value, bool) {
         let truthy = value.known.truthy();
-        let can_fail = value.known.falsey() != Type::Never;
+        let can_be_falsey = value.known.falsey() != Type::Never;
+        let can_be_truthy = truthy != Type::Never;
         match self {
             Self::Some => {
                 value.narrow(truthy);
-                (value, can_fail)
+                (value, can_be_falsey)
             }
-            Self::Every => {
-                // Rejection terminates the walk with false. Only an
-                // uninterrupted sequence of truthy results can return true.
-                let rejected = if can_fail {
-                    Type::Bool(false)
-                } else {
-                    Type::Never
-                };
-                (Value::new(rejected), truthy != Type::Never)
-            }
+            Self::NotAny => (boolean_exit(can_be_truthy, false), can_be_falsey),
+            Self::Every | Self::NotEvery => (
+                boolean_exit(can_be_falsey, matches!(self, Self::NotEvery)),
+                can_be_truthy,
+            ),
         }
     }
+}
+
+fn boolean_exit(reachable: bool, result: bool) -> Value {
+    Value::new(if reachable {
+        Type::Bool(result)
+    } else {
+        Type::Never
+    })
 }
 
 impl Checker<'_> {
