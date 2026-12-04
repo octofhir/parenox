@@ -1597,6 +1597,11 @@ does `(let [f (File. "a.txt")] (.getName f))`. A constructor's normal
 result is non-nil; a reference returned by a method may be nil or an
 instance of a subclass. Use a nil check before dereferencing such a
 result, for example `(when-some [p (.toPath (File. "a.txt"))] (.isAbsolute p))`.
+Explicit JetBrains `@NotNull` and JSpecify `@NonNull` on the outer return
+type remove nil from a checked static method, a final method or class,
+or a virtual method on a known exact receiver. Conflicting annotations
+retain the JVM reference's possible nil result. Parameter, array element,
+and generic argument annotations describe their own type positions.
 For a directly resolved Java expression, the checker also keeps the
 exact JVM field or return descriptor for overload resolution. In
 `(String/valueOf Integer/MAX_VALUE)` it selects the `int` overload;

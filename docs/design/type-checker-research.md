@@ -1429,3 +1429,22 @@ Var took 40.39 and 6.91 ms. Changing a Var used by 16 test namespaces took
 41.28 and 12.60 ms. Cold checks took 50.23 and 56.82 ms. These are medians
 of five alternating release runs of 21 snapshots per scenario. Diagnostic
 reports, including occurrence IDs, matched after removing timing and counters.
+
+## JVM return nullness from class files
+
+The class reader extracts explicit JetBrains `@NotNull` and JSpecify
+`@NonNull` from method declaration or return type annotations. The checker
+uses the contract for static and final dispatch and for a known exact
+receiver. Parameter and nested type annotations do not supply a contract
+for the outer return value. Conflicting annotations keep the return nullable.
+[JVM class file specification](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.20)
+and [JSpecify nullness specification](https://jspecify.dev/docs/spec/).
+
+A compiled Java fixture went from eight possible-nil findings to four.
+The remaining findings correspond to a conflicting annotation, a parameter
+annotation, an array element annotation, and a virtual method whose override
+returns null. The expected return values were verified on the pinned Clojure JVM.
+
+In five alternating release runs on a 512-file project with 4,097 Java calls,
+cold analysis took 38.75 ms before and 38.71 ms after. Warm analysis took
+2.98 and 2.99 ms. The edited snapshot took 3.07 and 3.08 ms.

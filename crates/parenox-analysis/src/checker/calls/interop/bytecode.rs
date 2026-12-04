@@ -809,7 +809,7 @@ fn method_result_type(static_class: Option<&str>, method: &JavaMember, result: &
             _ => {}
         }
     }
-    result_type(result)
+    annotated_result_type(method, result, false)
 }
 
 fn instance_result_type(
@@ -819,6 +819,10 @@ fn instance_result_type(
     direct_dispatch: bool,
     receiver: &Type,
 ) -> Type {
+    let exact_receiver = matches!(
+        super::single_nonnil(receiver),
+        Type::JvmObject { class: actual, exact: true } if actual.as_ref() == class
+    );
     match (class, method.name.as_str(), method.descriptor.as_ref()) {
         ("java.net.URI", "toString", "()Ljava/lang/String;") => Type::String,
         ("java.nio.charset.Charset", "name", "()Ljava/lang/String;") if direct_dispatch => {
@@ -840,14 +844,17 @@ fn instance_result_type(
             "java.util.jar.JarFile" | "java.util.zip.ZipFile",
             "entries",
             "()Ljava/util/Enumeration;",
-        ) if matches!(
-            super::single_nonnil(receiver),
-            Type::JvmObject { class: actual, exact: true } if actual.as_ref() == class
-        ) =>
-        {
-            result_type(result).without_nil()
-        }
-        _ => result_type(result),
+        ) if exact_receiver => result_type(result).without_nil(),
+        _ => annotated_result_type(method, result, exact_receiver),
+    }
+}
+
+fn annotated_result_type(method: &JavaMember, descriptor: &str, exact_receiver: bool) -> Type {
+    let result = result_type(descriptor);
+    if method.returns_nonnull(exact_receiver) {
+        result.without_nil()
+    } else {
+        result
     }
 }
 

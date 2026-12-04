@@ -10,6 +10,12 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 struct Classpath(PathBuf);
 
+struct MethodAnnotation<'a> {
+    method: &'a str,
+    descriptor: &'a str,
+    type_target: Option<&'a [u8]>,
+}
+
 impl Classpath {
     fn new(name: &str) -> Self {
         let directory =
@@ -46,6 +52,17 @@ impl Classpath {
         fields: &[(u16, &str, &str)],
         methods: &[(u16, &str, &str)],
     ) {
+        self.write_annotated_members(class, parent, fields, methods, &[]);
+    }
+
+    fn write_annotated_members(
+        &self,
+        class: &str,
+        parent: Option<&str>,
+        fields: &[(u16, &str, &str)],
+        methods: &[(u16, &str, &str)],
+        annotations: &[MethodAnnotation<'_>],
+    ) {
         let mut pool = Vec::new();
         let mut count = 1u16;
         let mut entry = |tag: u8, value: &[u8]| {
@@ -68,10 +85,31 @@ impl Classpath {
             definitions.extend(u16::try_from(members.len()).unwrap().to_be_bytes());
             for &(flags, name, ty) in members {
                 assert_eq!(ty.starts_with('('), !fields);
+                let member_annotations: Vec<_> = annotations
+                    .iter()
+                    .filter(|annotation| !fields && annotation.method == name)
+                    .collect();
+                let count = u16::try_from(member_annotations.len()).unwrap();
                 let name = entry(1, name.as_bytes());
                 let ty = entry(1, ty.as_bytes());
-                for value in [flags, name, ty, 0] {
+                for value in [flags, name, ty, count] {
                     definitions.extend(value.to_be_bytes());
+                }
+                for annotation in member_annotations {
+                    let attr = if annotation.type_target.is_some() {
+                        b"RuntimeVisibleTypeAnnotations".as_slice()
+                    } else {
+                        b"RuntimeInvisibleAnnotations".as_slice()
+                    };
+                    let attr = entry(1, attr);
+                    let annotation_type = entry(1, annotation.descriptor.as_bytes());
+                    let target = annotation.type_target.unwrap_or_default();
+                    definitions.extend(attr.to_be_bytes());
+                    definitions.extend((6 + u32::try_from(target.len()).unwrap()).to_be_bytes());
+                    definitions.extend(1u16.to_be_bytes());
+                    definitions.extend(target);
+                    definitions.extend(annotation_type.to_be_bytes());
+                    definitions.extend(0u16.to_be_bytes());
                 }
             }
         }
@@ -135,6 +173,101 @@ fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str>
         .filter(|finding| finding.code == code)
         .map(|finding| &source[finding.span.start.offset..finding.span.end.offset])
         .collect()
+}
+
+#[test]
+fn explicit_method_annotations_refine_only_the_selected_return_type() {
+    const JETBRAINS_NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+    const JSPECIFY_NON_NULL: &str = "Lorg/jspecify/annotations/NonNull;";
+    const JSPECIFY_NULLABLE: &str = "Lorg/jspecify/annotations/Nullable;";
+    const RETURN: &[u8] = &[0x14, 0];
+    const RETURN_ARRAY_ELEMENT: &[u8] = &[0x14, 1, 0, 0];
+    const FIRST_PARAMETER: &[u8] = &[0x16, 0, 0];
+    let classes = Classpath::new("jvm-annotated-returns");
+    classes.write_annotated_members(
+        "fixtures/Api",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0001, "<init>", "()V"),
+            (0x0009, "open", "()Lfixtures/Api;"),
+            (0x0009, "declared", "()Ljava/lang/String;"),
+            (0x0009, "typeUse", "()Ljava/lang/String;"),
+            (0x0009, "conflicting", "()Ljava/lang/String;"),
+            (
+                0x0009,
+                "parameterOnly",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+            ),
+            (0x0009, "elements", "()[Ljava/lang/String;"),
+            (0x0001, "virtualLabel", "()Ljava/lang/String;"),
+            (0x0011, "finalLabel", "()Ljava/lang/String;"),
+        ],
+        &[
+            MethodAnnotation {
+                method: "declared",
+                descriptor: JETBRAINS_NOT_NULL,
+                type_target: None,
+            },
+            MethodAnnotation {
+                method: "typeUse",
+                descriptor: JSPECIFY_NON_NULL,
+                type_target: Some(RETURN),
+            },
+            MethodAnnotation {
+                method: "conflicting",
+                descriptor: JETBRAINS_NOT_NULL,
+                type_target: None,
+            },
+            MethodAnnotation {
+                method: "conflicting",
+                descriptor: JSPECIFY_NULLABLE,
+                type_target: Some(RETURN),
+            },
+            MethodAnnotation {
+                method: "parameterOnly",
+                descriptor: JSPECIFY_NON_NULL,
+                type_target: Some(FIRST_PARAMETER),
+            },
+            MethodAnnotation {
+                method: "elements",
+                descriptor: JSPECIFY_NON_NULL,
+                type_target: Some(RETURN_ARRAY_ELEMENT),
+            },
+            MethodAnnotation {
+                method: "virtualLabel",
+                descriptor: JSPECIFY_NON_NULL,
+                type_target: Some(RETURN),
+            },
+            MethodAnnotation {
+                method: "finalLabel",
+                descriptor: JSPECIFY_NON_NULL,
+                type_target: Some(RETURN),
+            },
+        ],
+    );
+    let source = r#"(ns demo (:require [clojure.string :as s]) (:import [fixtures Api]))
+(defn declaration [] (s/trim (Api/declared)))
+(defn type-use [] (s/trim (Api/typeUse)))
+(defn conflict [] (s/trim (Api/conflicting)))
+(defn parameter [] (s/trim (Api/parameterOnly "a")))
+(defn array [] (alength (Api/elements)))
+(defn exact [] (s/trim (.virtualLabel (Api.))))
+(defn open-virtual []
+  (when-some [api (Api/open)] (s/trim (.virtualLabel api))))
+(defn open-final []
+  (when-some [api (Api/open)] (s/trim (.finalLabel api))))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        [
+            "(Api/conflicting)",
+            "(Api/parameterOnly \"a\")",
+            "(Api/elements)",
+            "(.virtualLabel api)"
+        ],
+        "{report:#?}"
+    );
 }
 
 #[test]

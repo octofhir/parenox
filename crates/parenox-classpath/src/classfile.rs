@@ -1,4 +1,6 @@
-//! Read the bounded metadata needed by Java completion without loading classes.
+//! Read bounded Java class metadata without loading classes.
+mod return_annotations;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -28,7 +30,16 @@ pub struct JavaMember {
     pub(super) object_fallback: bool,
     pub(super) is_bridge: bool,
     pub declared_in_public_class: bool,
+    return_nullness: ReturnNullness,
     arity: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+enum ReturnNullness {
+    #[default]
+    Unknown,
+    NonNullOnExactReceiver,
+    NonNull,
 }
 
 impl JavaMember {
@@ -39,6 +50,12 @@ impl JavaMember {
     /// Number of parameters in a method descriptor, excluding the receiver.
     pub fn arity(&self) -> Option<usize> {
         self.arity
+    }
+
+    /// Whether this method has an explicit non-null normal return.
+    pub fn returns_nonnull(&self, exact_receiver: bool) -> bool {
+        self.return_nullness == ReturnNullness::NonNull
+            || (exact_receiver && self.return_nullness == ReturnNullness::NonNullOnExactReceiver)
     }
 
     pub(super) fn parameter_types(&self) -> Option<&str> {
@@ -153,9 +170,10 @@ fn read_class_view(bytes: &[u8], view: ClassView) -> Option<Class> {
         .map(|_| pool.class_name(input.u16()?))
         .collect::<Option<Vec<_>>>()?;
     let mut members = Members::default();
-    read_members(&mut input, &pool, false, view, &mut members)?;
-    read_members(&mut input, &pool, true, view, &mut members)?;
-    attributes(&mut input, &pool)?;
+    let class_final = access & ACC_FINAL != 0;
+    read_members(&mut input, &pool, false, view, class_final, &mut members)?;
+    read_members(&mut input, &pool, true, view, class_final, &mut members)?;
+    attributes(&mut input, &pool, false)?;
     input.0.is_empty().then(|| Class {
         name,
         superclass: if access & ACC_INTERFACE == 0 {
@@ -187,19 +205,25 @@ fn read_members(
     pool: &Pool<'_>,
     methods: bool,
     view: ClassView,
+    class_final: bool,
     members: &mut Members,
 ) -> Option<()> {
     for _ in 0..input.u16()? {
         let access = input.u16()?;
         let name = pool.utf8(input.u16()?)?;
         let descriptor = pool.utf8(input.u16()?)?;
-        let synthetic = attributes(input, pool)? || access & ACC_SYNTHETIC != 0;
         let constructor = methods && name == b"<init>";
         let mut arity = 0;
         let result = descriptor_types(descriptor, methods, |_| {
             arity += 1;
             Some(())
         })?;
+        let read_return = matches!(view, ClassView::Members)
+            && access & ACC_PUBLIC != 0
+            && methods
+            && matches!(result.first(), Some(b'L' | b'['));
+        let attributes = attributes(input, pool, read_return)?;
+        let synthetic = attributes.synthetic || access & ACC_SYNTHETIC != 0;
         let static_member = access & ACC_STATIC != 0;
         let bridge = methods && !static_member && access & ACC_BRIDGE != 0;
         if constructor && (static_member || result != b"V") {
@@ -237,6 +261,15 @@ fn read_members(
         } else {
             JavaMemberKind::Field
         };
+        let return_nullness = if attributes.returns_nonnull {
+            if static_member || class_final || access & ACC_FINAL != 0 {
+                ReturnNullness::NonNull
+            } else {
+                ReturnNullness::NonNullOnExactReceiver
+            }
+        } else {
+            ReturnNullness::Unknown
+        };
         let members = if constructor {
             &mut members.constructors
         } else if bridge {
@@ -255,27 +288,48 @@ fn read_members(
             object_fallback: false,
             is_bridge: bridge,
             declared_in_public_class: true,
+            return_nullness,
             arity: methods.then_some(arity),
         });
     }
     Some(())
 }
 
-/// Attributes are opaque payloads here, including bytecode and annotations.
-fn attributes(input: &mut Input<'_>, pool: &Pool<'_>) -> Option<bool> {
-    let mut synthetic = false;
+#[derive(Default)]
+struct Attributes {
+    synthetic: bool,
+    returns_nonnull: bool,
+}
+
+/// Read only the attributes used by completion and type checking.
+fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, read_return: bool) -> Option<Attributes> {
+    let mut attributes = Attributes::default();
+    let mut annotations = return_annotations::ReturnAnnotations::default();
+    let mut annotations_valid = true;
     for _ in 0..input.u16()? {
         let name = pool.utf8(input.u16()?)?;
         let length = usize::try_from(input.u32()?).ok()?;
-        input.take(length)?;
+        let payload = input.take(length)?;
         if name == b"Synthetic" {
             if length != 0 {
                 return None;
             }
-            synthetic = true;
+            attributes.synthetic = true;
+        } else if read_return && annotations_valid {
+            let type_use = match name {
+                b"RuntimeVisibleAnnotations" | b"RuntimeInvisibleAnnotations" => false,
+                b"RuntimeVisibleTypeAnnotations" | b"RuntimeInvisibleTypeAnnotations" => true,
+                _ => continue,
+            };
+            if let Some(annotation) = return_annotations::read(payload, pool, type_use) {
+                annotations.merge(annotation);
+            } else {
+                annotations_valid = false;
+            }
         }
     }
-    Some(synthetic)
+    attributes.returns_nonnull = annotations_valid && annotations.is_nonnull();
+    Some(attributes)
 }
 
 #[derive(Clone, Copy)]
@@ -682,6 +736,7 @@ mod tests {
                 object_fallback: false,
                 is_bridge: false,
                 declared_in_public_class: true,
+                return_nullness: ReturnNullness::Unknown,
                 arity: Some(2),
             };
             assert_eq!(member.detail(), detail);
