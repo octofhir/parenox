@@ -17,10 +17,11 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{CommandFactory, Parser};
-use parenox::{Diagnostic, ProjectReport, Report, Session, Source, output, reader};
+use parenox::{Diagnostic, ProjectReport, Report, Session, SharedSource, Source, output, reader};
 use serde_json::json;
 
 use check_baseline::Baseline;
@@ -242,10 +243,28 @@ fn check(
         print_baseline_count(baseline.as_ref(), format);
         return Ok(u8::from(!report.ok));
     }
-    let sources: Vec<_> = files
-        .iter()
-        .map(|(path, source)| Source { path, source })
-        .collect();
+    let file_count = files.len();
+    let shared_files;
+    let (shared, sources): (Vec<_>, Vec<_>) = if validate_externs {
+        (
+            Vec::new(),
+            files
+                .iter()
+                .map(|(path, source)| Source { path, source })
+                .collect(),
+        )
+    } else {
+        shared_files = files
+            .into_iter()
+            .map(|(path, source)| (path, Arc::<str>::from(source)))
+            .collect::<Vec<_>>();
+        let shared: Vec<_> = shared_files
+            .iter()
+            .map(|(path, source)| SharedSource { path, source })
+            .collect();
+        let sources = shared.iter().map(SharedSource::as_source).collect();
+        (shared, sources)
+    };
     let target = format!(
         "{} ({} source file{})",
         if validate_externs {
@@ -253,8 +272,8 @@ fn check(
         } else {
             "project"
         },
-        files.len(),
-        if files.len() == 1 { "" } else { "s" }
+        file_count,
+        if file_count == 1 { "" } else { "s" }
     );
     if show_banner {
         eprint!("{}", output::checking(&target, color));
@@ -268,7 +287,7 @@ fn check(
         let (checked, trusted) = extern_sources.split_at(externs.len());
         session.validate_externs_with_dependencies(&sources, checked, trusted)
     } else {
-        session.check_project_with_externs(&sources, &extern_sources)
+        session.check_shared_project_with_externs(&shared, &extern_sources)
     };
     if let Some(baseline) = &mut baseline {
         for (report, source) in result.files.iter_mut().zip(&sources) {
@@ -318,7 +337,7 @@ fn check(
         } else {
             println!(
                 "Project: {} source files, {} checked, {} reused, {:.3} ms{}",
-                files.len(),
+                file_count,
                 result.stats.checked_functions,
                 result.stats.reused_functions,
                 result.stats.elapsed_us as f64 / 1000.0,

@@ -47,6 +47,21 @@ pub struct Source<'a> {
     pub source: &'a str,
 }
 
+/// Source text already owned by the caller and shared with the project session.
+pub struct SharedSource<'a> {
+    pub path: &'a str,
+    pub source: &'a Arc<str>,
+}
+
+impl<'a> SharedSource<'a> {
+    pub fn as_source(&self) -> Source<'a> {
+        Source {
+            path: self.path,
+            source: self.source,
+        }
+    }
+}
+
 /// An insertion at a UTF-8 byte offset in the current source snapshot.
 pub struct SourceEdit {
     pub offset: usize,
@@ -253,17 +268,24 @@ impl FileCache {
     }
 
     fn read(&mut self, source: &str, path: &str, kind: FileKind) {
-        self.read_with_syntax(source, path, kind, false);
+        self.read_with_syntax(source, None, path, kind, false);
     }
 
-    fn read_with_syntax(&mut self, source: &str, path: &str, kind: FileKind, capture_syntax: bool) {
+    fn read_with_syntax(
+        &mut self,
+        source: &str,
+        shared: Option<&Arc<str>>,
+        path: &str,
+        kind: FileKind,
+        capture_syntax: bool,
+    ) {
         if kind != FileKind::Source || self.kind != FileKind::Source {
             self.unannotated_bodies = None;
         }
         if self.parsed {
             self.source_revision = Arc::new(());
         }
-        self.source = Arc::from(source);
+        self.source = shared.cloned().unwrap_or_else(|| Arc::from(source));
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
         self.source_hash = hasher.finish();
@@ -414,6 +436,7 @@ impl FileCache {
 
 fn read_changed_files(
     entries: &mut [(Source<'_>, FileCache)],
+    shared: &[SharedSource<'_>],
     count: usize,
     mode: SnapshotMode<'_>,
 ) -> Vec<bool> {
@@ -434,7 +457,8 @@ fn read_changed_files(
         if cache.needs_read(source.source, kind) {
             *parsed = true;
             bytes = bytes.saturating_add(source.source.len());
-            changed.push((*source, cache, kind, capture_syntax));
+            let text = shared.get(index).map(|file| file.source);
+            changed.push((*source, text, cache, kind, capture_syntax));
         }
     }
     // Keep small batches (especially editor edits) on the caller's thread.
@@ -447,20 +471,20 @@ fn read_changed_files(
         1
     };
     if workers == 1 {
-        for (source, cache, kind, capture_syntax) in changed {
-            cache.read_with_syntax(source.source, source.path, kind, capture_syntax);
+        for (source, shared, cache, kind, capture_syntax) in changed {
+            cache.read_with_syntax(source.source, shared, source.path, kind, capture_syntax);
         }
     } else {
         // Start larger files first. Each job owns a disjoint mutable cache;
         // project resolution still consumes the original file order.
-        changed.sort_unstable_by_key(|(source, _, _, _)| source.source.len());
+        changed.sort_unstable_by_key(|(source, _, _, _, _)| source.source.len());
         let work = Mutex::new(changed);
         let read = || loop {
             let job = work.lock().unwrap().pop();
-            let Some((source, cache, kind, capture_syntax)) = job else {
+            let Some((source, shared, cache, kind, capture_syntax)) = job else {
                 break;
             };
-            cache.read_with_syntax(source.source, source.path, kind, capture_syntax);
+            cache.read_with_syntax(source.source, shared, source.path, kind, capture_syntax);
         };
         thread::scope(|scope| {
             for _ in 1..workers {
@@ -577,6 +601,25 @@ impl Session {
         externs: &[Source<'_>],
     ) -> ProjectReport {
         self.check_snapshot(
+            sources,
+            externs,
+            &[],
+            SnapshotMode::Check {
+                paths: None,
+                prune_absent_files: true,
+            },
+        )
+    }
+
+    /// Check a complete project whose callers already own shared source buffers.
+    pub fn check_shared_project_with_externs(
+        &mut self,
+        sources: &[SharedSource<'_>],
+        externs: &[Source<'_>],
+    ) -> ProjectReport {
+        let borrowed: Vec<_> = sources.iter().map(SharedSource::as_source).collect();
+        self.check_snapshot_with_text(
+            &borrowed,
             sources,
             externs,
             &[],
@@ -709,6 +752,17 @@ impl Session {
         dependencies: &[Source<'_>],
         mode: SnapshotMode<'_>,
     ) -> ProjectReport {
+        self.check_snapshot_with_text(sources, &[], externs, dependencies, mode)
+    }
+
+    fn check_snapshot_with_text(
+        &mut self,
+        sources: &[Source<'_>],
+        shared: &[SharedSource<'_>],
+        externs: &[Source<'_>],
+        dependencies: &[Source<'_>],
+        mode: SnapshotMode<'_>,
+    ) -> ProjectReport {
         let started = Instant::now();
         let previous = self
             .query_globals
@@ -734,7 +788,7 @@ impl Session {
             // The remaining entries are absent from the new project snapshot.
             self.files.clear();
         }
-        let parsed = read_changed_files(&mut entries, count, mode);
+        let parsed = read_changed_files(&mut entries, shared, count, mode);
         let mut reports = Vec::with_capacity(entries.len());
         let mut paths = BTreeSet::new();
         for (index, ((source, cache), parsed)) in entries.iter_mut().zip(parsed).enumerate() {

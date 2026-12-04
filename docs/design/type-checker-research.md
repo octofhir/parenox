@@ -1724,3 +1724,14 @@ checker rules.
 Five paired release checks with the Malli externs moved median peak RSS
 from 1.34 GiB to 1.16 GiB and wall time from 6.36 s to 5.49 s. The
 full reports matched in diagnostics, IDs, positions, and coverage.
+
+### Source buffers
+
+The multi-file CLI `check` command shares each loaded source buffer
+with the analysis session. The same text remains available for diagnostics
+and baselines through the end of the run.
+
+In five paired Malli checks on Metabase, median peak RSS fell from
+1.16 GiB to 1.09 GiB. Three paired checks with the built-in contracts
+moved from 1.10 GiB to 1.03 GiB. Every comparison produced the same
+diagnostics, IDs, positions, and coverage.

@@ -20,8 +20,8 @@ pub use project::{
     ArchiveDeclarations, ArgumentKeyword, BindingType, CallHierarchyCalls, CallHierarchyItem,
     CallSignature, CallSignatures, ContractProposals, Definition, DocumentHover, ExternExport,
     FdefSuggestion, InspectedReference, LocalCompletion, LocalHover, PrivacyDeclaration,
-    ProjectReport, SemanticSymbol, SemanticSymbolKind, Session, Source, SourceEdit, SourceExport,
-    SourceHover, SourceSymbol, SourceSymbolKind, SourceTestKind, SourceTestNode,
+    ProjectReport, SemanticSymbol, SemanticSymbolKind, Session, SharedSource, Source, SourceEdit,
+    SourceExport, SourceHover, SourceSymbol, SourceSymbolKind, SourceTestKind, SourceTestNode,
     SpecContractProposal, VarDocumentation, VarInfo, compare_externs, namespace_documentation,
     namespace_exports,
 };

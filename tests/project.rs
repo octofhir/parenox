@@ -1,5 +1,6 @@
-use parenox::{ProjectReport, Session, Source};
+use parenox::{ProjectReport, Session, SharedSource, Source};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const EXTERNS: &str = include_str!("../examples/clinic/externs.edn");
 
@@ -3624,4 +3625,43 @@ fn qualified_source_spec_predicates_track_loaded_public_unary_definitions() {
     assert_eq!(report.files[0].diagnostics[0].severity, "error");
     let report = session.check_project(&[consumer, provider], None);
     assert_eq!(report.files[0].diagnostics[0].severity, "warning");
+}
+
+#[test]
+fn shared_project_text_outlives_the_callers_source_handles() {
+    let app = Arc::<str>::from(
+        "(ns app (:require [library :as lib]))
+         (defn run {:t/sig '[:-> string?]} [] (lib/text 42))",
+    );
+    let library = Arc::<str>::from(
+        "(ns library)
+         (defn text {:t/sig '[string? :-> string?]} [value] value)",
+    );
+    let mut session = Session::default();
+    let report = session.check_shared_project_with_externs(
+        &[
+            SharedSource {
+                path: "app.clj",
+                source: &app,
+            },
+            SharedSource {
+                path: "library.clj",
+                source: &library,
+            },
+        ],
+        &[],
+    );
+    let origin = report.files[0]
+        .diagnostics
+        .iter()
+        .find(|finding| finding.code == "PNX2322")
+        .and_then(|finding| finding.contract.as_ref())
+        .expect("the argument mismatch refers to its source contract");
+    let (cached, _) = session.source_contract_declaration(origin).unwrap();
+    assert!(std::ptr::eq(cached.source, library.as_ref()));
+    drop(app);
+    drop(library);
+    let (cached, span) = session.source_contract_declaration(origin).unwrap();
+    assert_eq!(cached.path, "library.clj");
+    assert!(cached.source[span.start.offset..span.end.offset].contains("string?"));
 }
