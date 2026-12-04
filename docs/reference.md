@@ -1605,6 +1605,10 @@ type remove nil from a checked static method, a final method or class,
 or a virtual method on a known exact receiver. Conflicting annotations
 retain the JVM reference's possible nil result. Parameter, array element,
 and generic argument annotations describe their own type positions.
+Explicit non-null annotations on method parameters require non-nil
+arguments at the annotated positions. The selected JVM descriptor governs
+overload resolution and the method's normal result type. Ambiguous parameter
+positions report incomplete nullness analysis when the call may pass nil.
 For a directly resolved Java expression, the checker also keeps the
 exact JVM field or return descriptor for overload resolution. In
 `(String/valueOf Integer/MAX_VALUE)` it selects the `int` overload;

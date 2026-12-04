@@ -1448,3 +1448,11 @@ returns null. The expected return values were verified on the pinned Clojure JVM
 In five alternating release runs on a 512-file project with 4,097 Java calls,
 cold analysis took 38.75 ms before and 38.71 ms after. Warm analysis took
 2.98 and 2.99 ms. The edited snapshot took 3.07 and 3.08 ms.
+
+Method parameter annotations constrain the original argument after Java
+overload selection. A compiled fixture produced two findings at explicit
+non-null parameters. Its methods returned values on the tested nil calls,
+and Parenox continued checking the later expressions. Metadata with a
+different parameter count produced a coverage finding at the possible nil
+argument. On the same descriptor benchmark, cold, warm, and edit medians
+were 38.57, 3.00, and 3.07 ms before, and 38.59, 3.02, and 3.11 ms after.

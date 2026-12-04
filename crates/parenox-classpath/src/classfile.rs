@@ -1,5 +1,5 @@
 //! Read bounded Java class metadata without loading classes.
-mod return_annotations;
+mod nullness;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -12,6 +12,7 @@ const ACC_VARARGS: u16 = 0x0080;
 const ACC_INTERFACE: u16 = 0x0200;
 const ACC_SYNTHETIC: u16 = 0x1000;
 const ACC_MODULE: u16 = 0x8000;
+const ACC_MANDATED_PARAMETER: u16 = 0x8000;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum JavaMemberKind {
@@ -31,6 +32,8 @@ pub struct JavaMember {
     pub(super) is_bridge: bool,
     pub declared_in_public_class: bool,
     return_nullness: ReturnNullness,
+    nonnull_parameters: Option<Arc<[u8]>>,
+    unchecked_parameter_nullness: bool,
     arity: Option<usize>,
 }
 
@@ -56,6 +59,19 @@ impl JavaMember {
     pub fn returns_nonnull(&self, exact_receiver: bool) -> bool {
         self.return_nullness == ReturnNullness::NonNull
             || (exact_receiver && self.return_nullness == ReturnNullness::NonNullOnExactReceiver)
+    }
+
+    pub fn parameter_requires_nonnull(&self, index: usize) -> bool {
+        let Ok(index) = u8::try_from(index) else {
+            return false;
+        };
+        self.nonnull_parameters
+            .as_deref()
+            .is_some_and(|parameters| parameters.binary_search(&index).is_ok())
+    }
+
+    pub fn parameter_nullness_unchecked(&self) -> bool {
+        self.unchecked_parameter_nullness
     }
 
     pub(super) fn parameter_types(&self) -> Option<&str> {
@@ -173,7 +189,7 @@ fn read_class_view(bytes: &[u8], view: ClassView) -> Option<Class> {
     let class_final = access & ACC_FINAL != 0;
     read_members(&mut input, &pool, false, view, class_final, &mut members)?;
     read_members(&mut input, &pool, true, view, class_final, &mut members)?;
-    attributes(&mut input, &pool, false)?;
+    attributes(&mut input, &pool, None)?;
     input.0.is_empty().then(|| Class {
         name,
         superclass: if access & ACC_INTERFACE == 0 {
@@ -218,11 +234,11 @@ fn read_members(
             arity += 1;
             Some(())
         })?;
-        let read_return = matches!(view, ClassView::Members)
+        let read_nullness = matches!(view, ClassView::Members)
             && access & ACC_PUBLIC != 0
             && methods
-            && matches!(result.first(), Some(b'L' | b'['));
-        let attributes = attributes(input, pool, read_return)?;
+            && !constructor;
+        let attributes = attributes(input, pool, read_nullness.then_some(arity))?;
         let synthetic = attributes.synthetic || access & ACC_SYNTHETIC != 0;
         let static_member = access & ACC_STATIC != 0;
         let bridge = methods && !static_member && access & ACC_BRIDGE != 0;
@@ -261,7 +277,9 @@ fn read_members(
         } else {
             JavaMemberKind::Field
         };
-        let return_nullness = if attributes.returns_nonnull {
+        let return_nullness = if matches!(result.first(), Some(b'L' | b'['))
+            && attributes.nullness.nonnull_return()
+        {
             if static_member || class_final || access & ACC_FINAL != 0 {
                 ReturnNullness::NonNull
             } else {
@@ -279,6 +297,10 @@ fn read_members(
         } else {
             &mut members.instance_methods
         };
+        let mut nullness = attributes.nullness;
+        if synthetic || attributes.ambiguous_parameters {
+            nullness.discard_parameter_positions();
+        }
         members.insert(JavaMember {
             name,
             kind,
@@ -289,6 +311,8 @@ fn read_members(
             is_bridge: bridge,
             declared_in_public_class: true,
             return_nullness,
+            unchecked_parameter_nullness: nullness.unchecked_parameters,
+            nonnull_parameters: nullness.nonnull_parameters(),
             arity: methods.then_some(arity),
         });
     }
@@ -298,13 +322,13 @@ fn read_members(
 #[derive(Default)]
 struct Attributes {
     synthetic: bool,
-    returns_nonnull: bool,
+    nullness: nullness::MethodNullness,
+    ambiguous_parameters: bool,
 }
 
 /// Read only the attributes used by completion and type checking.
-fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, read_return: bool) -> Option<Attributes> {
+fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, arity: Option<usize>) -> Option<Attributes> {
     let mut attributes = Attributes::default();
-    let mut annotations = return_annotations::ReturnAnnotations::default();
     let mut annotations_valid = true;
     for _ in 0..input.u16()? {
         let name = pool.utf8(input.u16()?)?;
@@ -315,21 +339,47 @@ fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, read_return: bool) -> Opti
                 return None;
             }
             attributes.synthetic = true;
-        } else if read_return && annotations_valid {
-            let type_use = match name {
-                b"RuntimeVisibleAnnotations" | b"RuntimeInvisibleAnnotations" => false,
-                b"RuntimeVisibleTypeAnnotations" | b"RuntimeInvisibleTypeAnnotations" => true,
+        } else if let Some(arity) = arity {
+            if name == b"MethodParameters" {
+                attributes.ambiguous_parameters |= !explicit_parameter_positions(payload, arity);
+                continue;
+            }
+            if !annotations_valid {
+                continue;
+            }
+            let attribute = match name {
+                b"RuntimeVisibleAnnotations" | b"RuntimeInvisibleAnnotations" => {
+                    nullness::Attribute::Declaration
+                }
+                b"RuntimeVisibleParameterAnnotations" | b"RuntimeInvisibleParameterAnnotations" => {
+                    nullness::Attribute::Parameters
+                }
+                b"RuntimeVisibleTypeAnnotations" | b"RuntimeInvisibleTypeAnnotations" => {
+                    nullness::Attribute::TypeUse
+                }
                 _ => continue,
             };
-            if let Some(annotation) = return_annotations::read(payload, pool, type_use) {
-                annotations.merge(annotation);
+            if let Some(annotation) = nullness::read(payload, pool, attribute, arity) {
+                attributes.nullness.merge(annotation);
             } else {
                 annotations_valid = false;
+                attributes.nullness = nullness::MethodNullness::default();
             }
         }
     }
-    attributes.returns_nonnull = annotations_valid && annotations.is_nonnull();
     Some(attributes)
+}
+
+fn explicit_parameter_positions(bytes: &[u8], arity: usize) -> bool {
+    let Some((&count, records)) = bytes.split_first() else {
+        return false;
+    };
+    usize::from(count) == arity
+        && records.len() == 4 * arity
+        && records.as_chunks::<4>().0.iter().all(|parameter| {
+            let flags = u16::from_be_bytes([parameter[2], parameter[3]]);
+            flags & (ACC_SYNTHETIC | ACC_MANDATED_PARAMETER) == 0
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -737,6 +787,8 @@ mod tests {
                 is_bridge: false,
                 declared_in_public_class: true,
                 return_nullness: ReturnNullness::Unknown,
+                nonnull_parameters: None,
+                unchecked_parameter_nullness: false,
                 arity: Some(2),
             };
             assert_eq!(member.detail(), detail);

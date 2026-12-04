@@ -555,6 +555,19 @@ impl Checker<'_> {
         static_class: Option<&str>,
     ) -> bool {
         let args = arguments.typed;
+        if method.parameter_nullness_unchecked()
+            && let Some((_, site)) = args
+                .iter()
+                .find(|(value, _)| nonnull_argument(&value.known) != Compatibility::Proven)
+        {
+            let mut finding = Diagnostic::analysis_gap(
+                "PNX9001",
+                *site,
+                "JVM parameter nullness positions are ambiguous",
+            );
+            finding.contract = Some(origin.clone());
+            self.diagnostics.push(finding);
+        }
         let mut cannot_call = false;
         for (index, (descriptor, (argument, site))) in params.iter().zip(args).enumerate() {
             let varargs = method.variable_arity && index + 1 == params.len();
@@ -573,7 +586,9 @@ impl Checker<'_> {
                     self.java_reference_argument(&argument.known, descriptor)
                 };
                 match compatibility {
-                    Compatibility::Proven => {}
+                    Compatibility::Proven => {
+                        self.check_parameter_nullness(method, index, argument, *site, origin);
+                    }
                     Compatibility::Unproven => {
                         self.unchecked_form(
                             *site,
@@ -624,6 +639,7 @@ impl Checker<'_> {
                     self.unchecked_form(*site, "Cannot verify the JVM argument");
                 }
                 Compatibility::Proven => {
+                    let diagnostics_before = self.diagnostics.len();
                     // The flow type stores array shape, not the JVM component.
                     // A declared component proves assignability, but a
                     // returned array can still have a narrower runtime class.
@@ -665,6 +681,9 @@ impl Checker<'_> {
                             }
                         }
                     }
+                    if self.diagnostics.len() == diagnostics_before {
+                        self.check_parameter_nullness(method, index, argument, *site, origin);
+                    }
                 }
             }
         }
@@ -705,6 +724,52 @@ impl Checker<'_> {
             Some(false) => Compatibility::Mismatch,
             _ => Compatibility::Unproven,
         }
+    }
+
+    fn check_parameter_nullness(
+        &mut self,
+        method: &JavaMember,
+        index: usize,
+        argument: &Value,
+        span: Span,
+        origin: &ContractOrigin,
+    ) {
+        if !method.parameter_requires_nonnull(index) {
+            return;
+        }
+        let expected = "Non-nil JVM argument";
+        match nonnull_argument(&argument.known) {
+            Compatibility::Proven => {}
+            Compatibility::Unproven => {
+                self.unproven_expectation(argument, expected, span, &origin.name);
+            }
+            Compatibility::Mismatch => {
+                let mut finding = Diagnostic::type_mismatch(
+                    span,
+                    &format!("Argument {} of {}", index + 1, origin.name),
+                    expected.into(),
+                    argument.ty.to_string(),
+                );
+                finding.contract = Some(origin.clone());
+                finding.notes.clone_from(&argument.notes);
+                self.diagnostics.push(finding);
+                // Report the contract violation and keep checking subsequent
+                // expressions with the selected method's result type.
+            }
+        }
+    }
+}
+
+fn nonnull_argument(ty: &Type) -> Compatibility {
+    match ty {
+        Type::Nil => Compatibility::Mismatch,
+        Type::Unknown | Type::Any | Type::SpecValue => Compatibility::Unproven,
+        Type::Union(parts) => Compatibility::all(parts.iter().map(nonnull_argument)),
+        Type::Parameter(parameter) => parameter
+            .upper
+            .as_ref()
+            .map_or(Compatibility::Unproven, nonnull_argument),
+        _ => Compatibility::Proven,
     }
 }
 

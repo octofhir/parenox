@@ -13,7 +13,14 @@ struct Classpath(PathBuf);
 struct MethodAnnotation<'a> {
     method: &'a str,
     descriptor: &'a str,
-    type_target: Option<&'a [u8]>,
+    site: AnnotationSite<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum AnnotationSite<'a> {
+    Declaration,
+    TypeUse(&'a [u8]),
+    Parameter { index: u8, count: u8 },
 }
 
 impl Classpath {
@@ -96,20 +103,36 @@ impl Classpath {
                     definitions.extend(value.to_be_bytes());
                 }
                 for annotation in member_annotations {
-                    let attr = if annotation.type_target.is_some() {
-                        b"RuntimeVisibleTypeAnnotations".as_slice()
-                    } else {
-                        b"RuntimeInvisibleAnnotations".as_slice()
-                    };
-                    let attr = entry(1, attr);
                     let annotation_type = entry(1, annotation.descriptor.as_bytes());
-                    let target = annotation.type_target.unwrap_or_default();
+                    let value = [annotation_type.to_be_bytes(), 0u16.to_be_bytes()].concat();
+                    let mut payload = Vec::new();
+                    let attr = match annotation.site {
+                        AnnotationSite::Declaration => {
+                            payload.extend(1u16.to_be_bytes());
+                            payload.extend(&value);
+                            "RuntimeInvisibleAnnotations"
+                        }
+                        AnnotationSite::TypeUse(target) => {
+                            payload.extend(1u16.to_be_bytes());
+                            payload.extend(target);
+                            payload.extend(&value);
+                            "RuntimeVisibleTypeAnnotations"
+                        }
+                        AnnotationSite::Parameter { index, count } => {
+                            payload.push(count);
+                            for current in 0..count {
+                                payload.extend(u16::from(current == index).to_be_bytes());
+                                if current == index {
+                                    payload.extend(&value);
+                                }
+                            }
+                            "RuntimeInvisibleParameterAnnotations"
+                        }
+                    };
+                    let attr = entry(1, attr.as_bytes());
                     definitions.extend(attr.to_be_bytes());
-                    definitions.extend((6 + u32::try_from(target.len()).unwrap()).to_be_bytes());
-                    definitions.extend(1u16.to_be_bytes());
-                    definitions.extend(target);
-                    definitions.extend(annotation_type.to_be_bytes());
-                    definitions.extend(0u16.to_be_bytes());
+                    definitions.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
+                    definitions.extend(payload);
                 }
             }
         }
@@ -207,42 +230,42 @@ fn explicit_method_annotations_refine_only_the_selected_return_type() {
             MethodAnnotation {
                 method: "declared",
                 descriptor: JETBRAINS_NOT_NULL,
-                type_target: None,
+                site: AnnotationSite::Declaration,
             },
             MethodAnnotation {
                 method: "typeUse",
                 descriptor: JSPECIFY_NON_NULL,
-                type_target: Some(RETURN),
+                site: AnnotationSite::TypeUse(RETURN),
             },
             MethodAnnotation {
                 method: "conflicting",
                 descriptor: JETBRAINS_NOT_NULL,
-                type_target: None,
+                site: AnnotationSite::Declaration,
             },
             MethodAnnotation {
                 method: "conflicting",
                 descriptor: JSPECIFY_NULLABLE,
-                type_target: Some(RETURN),
+                site: AnnotationSite::TypeUse(RETURN),
             },
             MethodAnnotation {
                 method: "parameterOnly",
                 descriptor: JSPECIFY_NON_NULL,
-                type_target: Some(FIRST_PARAMETER),
+                site: AnnotationSite::TypeUse(FIRST_PARAMETER),
             },
             MethodAnnotation {
                 method: "elements",
                 descriptor: JSPECIFY_NON_NULL,
-                type_target: Some(RETURN_ARRAY_ELEMENT),
+                site: AnnotationSite::TypeUse(RETURN_ARRAY_ELEMENT),
             },
             MethodAnnotation {
                 method: "virtualLabel",
                 descriptor: JSPECIFY_NON_NULL,
-                type_target: Some(RETURN),
+                site: AnnotationSite::TypeUse(RETURN),
             },
             MethodAnnotation {
                 method: "finalLabel",
                 descriptor: JSPECIFY_NON_NULL,
-                type_target: Some(RETURN),
+                site: AnnotationSite::TypeUse(RETURN),
             },
         ],
     );
@@ -266,6 +289,86 @@ fn explicit_method_annotations_refine_only_the_selected_return_type() {
             "(Api/elements)",
             "(.virtualLabel api)"
         ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn method_parameter_nullness_respects_positions_and_keeps_evaluating() {
+    const LEGACY_NONNULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+    const TYPE_NONNULL: &str = "Lorg/jspecify/annotations/NonNull;";
+    const TYPE_NULLABLE: &str = "Lorg/jspecify/annotations/Nullable;";
+    const ROOT_PARAMETER: &[u8] = &[0x16, 0, 0];
+    const PARAMETER_ARRAY_ELEMENT: &[u8] = &[0x16, 0, 1, 0, 0];
+    let classes = Classpath::new("jvm-annotated-parameters");
+    classes.write_annotated_members(
+        "fixtures/Api",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0009, "legacy", "(Ljava/lang/String;Ljava/lang/String;)I"),
+            (0x0009, "typeUse", "(Lfixtures/Api;)I"),
+            (0x0009, "elements", "([Ljava/lang/String;)I"),
+            (
+                0x0009,
+                "shortLayout",
+                "(Ljava/lang/String;Ljava/lang/String;)I",
+            ),
+            (0x0009, "conflict", "(Ljava/lang/String;)I"),
+        ],
+        &[
+            MethodAnnotation {
+                method: "legacy",
+                descriptor: LEGACY_NONNULL,
+                site: AnnotationSite::Parameter { index: 1, count: 2 },
+            },
+            MethodAnnotation {
+                method: "typeUse",
+                descriptor: TYPE_NONNULL,
+                site: AnnotationSite::TypeUse(ROOT_PARAMETER),
+            },
+            MethodAnnotation {
+                method: "elements",
+                descriptor: TYPE_NONNULL,
+                site: AnnotationSite::TypeUse(PARAMETER_ARRAY_ELEMENT),
+            },
+            MethodAnnotation {
+                method: "shortLayout",
+                descriptor: LEGACY_NONNULL,
+                site: AnnotationSite::Parameter { index: 0, count: 1 },
+            },
+            MethodAnnotation {
+                method: "conflict",
+                descriptor: LEGACY_NONNULL,
+                site: AnnotationSite::Parameter { index: 0, count: 1 },
+            },
+            MethodAnnotation {
+                method: "conflict",
+                descriptor: TYPE_NULLABLE,
+                site: AnnotationSite::TypeUse(ROOT_PARAMETER),
+            },
+        ],
+    );
+    let source = r#"(ns demo (:require [clojure.string :as s]) (:import [fixtures Api]))
+(defn contract-violation []
+  (Api/legacy "a" nil)
+  (s/trim :continues))
+(defn good-legacy [] (Api/legacy nil "b"))
+(defn type-use [] (Api/typeUse nil))
+(defn nested [] (Api/elements nil))
+(defn short-layout {:t/sig '[:-> int?]} [] (Api/shortLayout nil nil))
+(defn conflict [] (Api/conflict nil))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["nil", ":continues", "nil"],
+        "{report:#?}"
+    );
+    assert!(
+        report.diagnostics.iter().any(|finding| {
+            finding.code == "PNX9001"
+                && finding.message.contains("JVM parameter nullness positions")
+        }),
         "{report:#?}"
     );
 }
