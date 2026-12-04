@@ -1748,7 +1748,10 @@ Set templates are checked when substitution produces distinct literal keywords.
 Colliding keys, auto-resolved keywords in keys or set elements, unordered map
 templates, and tables beyond the expansion limits retain a coverage gap.
 Modeled assertions include scalar literals, bound locals, map and set
-expressions, selected core predicates, and short-circuit `and` and `or`.
+expressions, selected core predicates, and supported core macros and special
+forms such as `if`, `try`, and the threading forms. Standard assertions can
+continue after a caught exception. An operand that provably diverges stops
+runtime analysis of later assertions while their compiler checks still run.
 The checker also handles `instance?` and `thrown?` or `thrown-with-msg?`
 with a recognized JVM exception class. Operands use the same contracts and
 source diagnostics as checked function bodies. A message assertion checks the regex on paths where the

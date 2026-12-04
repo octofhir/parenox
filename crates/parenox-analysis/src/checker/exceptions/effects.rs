@@ -70,7 +70,7 @@ impl Throws {
         }
     }
 
-    pub(super) fn can_throw(&self) -> bool {
+    pub(in crate::checker) fn can_throw(&self) -> bool {
         self.unknown || !self.known.is_empty()
     }
 

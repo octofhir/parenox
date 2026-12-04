@@ -12,8 +12,9 @@ use crate::Diagnostic;
 use crate::checker::{
     Checker, Env, Value,
     calls::{CORE_INSTANCE, call_returns, is_modeled_call, scalar_predicate_type},
-    exceptions::THROWN_WITH_MSG,
+    exceptions::{THROWN_WITH_MSG, Throws},
 };
+use crate::core_names::{CoreBinding, core_binding};
 use crate::reader::{Form, Kind, Span};
 use crate::types::Type;
 
@@ -37,6 +38,15 @@ const DOSEQ_VARS: &[&str] = &[
 struct TestBody {
     covered: bool,
     reaches_next: bool,
+}
+
+impl TestBody {
+    fn continuing(covered: bool) -> Self {
+        Self {
+            covered,
+            reaches_next: true,
+        }
+    }
 }
 
 impl Globals {
@@ -258,10 +268,7 @@ impl Checker<'_> {
         env: &Env,
         shadowed: &BTreeSet<&str>,
     ) -> TestBody {
-        let unsupported = TestBody {
-            covered: false,
-            reaches_next: true,
-        };
+        let unsupported = TestBody::continuing(false);
         let Kind::List(items) = &form.kind else {
             return unsupported;
         };
@@ -340,16 +347,9 @@ impl Checker<'_> {
             Some(("clojure.test", "is"))
                 if rest.is_empty() || matches!(rest, [message] if message.is_string()) =>
             {
-                TestBody {
-                    covered: self.check_assertion(operand, env, shadowed),
-                    // Standard is reports an exception and continues the test.
-                    reaches_next: true,
-                }
+                self.check_assertion(operand, env, shadowed)
             }
-            Some(("clojure.test", "are")) => TestBody {
-                covered: self.check_assertion_rows(&items[1..], env, shadowed),
-                reaches_next: true,
-            },
+            Some(("clojure.test", "are")) => self.check_assertion_rows(&items[1..], env, shadowed),
             Some(("clojure.core", "let"))
                 if self.standard_core_name(head, env).is_some()
                     && !self.globals.has_root_write("clojure.core", "let")
@@ -481,7 +481,8 @@ impl Checker<'_> {
         })
     }
 
-    fn check_assertion(&mut self, form: &Form, env: &Env, shadowed: &BTreeSet<&str>) -> bool {
+    fn check_assertion(&mut self, form: &Form, env: &Env, shadowed: &BTreeSet<&str>) -> TestBody {
+        let unsupported = TestBody::continuing(false);
         let items = match &form.kind {
             Kind::Nil
             | Kind::Bool(_)
@@ -489,42 +490,44 @@ impl Checker<'_> {
             | Kind::SymbolicNumber(_)
             | Kind::Character(_)
             | Kind::String(_)
-            | Kind::Utf16String(_) => return true,
+            | Kind::Utf16String(_) => return TestBody::continuing(true),
             Kind::Keyword(key) => {
-                return !key.starts_with("::") || self.model.validation_key(key).is_some();
+                return TestBody::continuing(
+                    !key.starts_with("::") || self.model.validation_key(key).is_some(),
+                );
             }
             Kind::Map(_) | Kind::Set(_) => return self.check_test_expression(form, env),
             Kind::Symbol(name) if env.contains_key(name) => {
                 return self.check_test_expression(form, env);
             }
             Kind::List(items) => items,
-            _ => return false,
+            _ => return unsupported,
         };
         let Some((head, args)) = items.split_first() else {
-            return false;
+            return unsupported;
         };
         // assert-expr dispatches on the written symbol before resolving
         // lexical bindings in the resulting expression.
         match head.symbol() {
             Some("thrown?") => {
-                return match args {
+                return TestBody::continuing(match args {
                     [class, body @ ..] => self.check_expected_exception(class, body, None, env),
                     _ => false,
-                };
+                });
             }
             Some("thrown-with-msg?") => {
-                return match args {
+                return TestBody::continuing(match args {
                     [class, pattern, body @ ..]
                         if !self.globals.has_root_write("clojure.core", "re-find") =>
                     {
                         self.check_expected_exception(class, body, Some(pattern), env)
                     }
                     _ => false,
-                };
+                });
             }
             Some("instance?") => {
                 let Some(args) = args.get(..2) else {
-                    return false;
+                    return unsupported;
                 };
                 // The stock method evaluates the first two operands and
                 // calls the qualified core function on the resulting locals.
@@ -537,18 +540,15 @@ impl Checker<'_> {
             _ => {}
         }
         if head.symbol().is_some_and(|name| env.contains_key(name)) {
-            return false;
+            return unsupported;
         }
         let Some(("clojure.core", predicate)) = trusted_name(self.model, shadowed, head) else {
-            return false;
+            return unsupported;
         };
         if self.globals.has_root_write("clojure.core", predicate) {
-            return false;
+            return unsupported;
         }
-        if matches!(predicate, "and" | "or") {
-            return self.check_test_expression(form, env);
-        }
-        (matches!(
+        if matches!(
             predicate,
             "=" | "nil?"
                 | "some?"
@@ -562,26 +562,63 @@ impl Checker<'_> {
                 | "ifn?"
                 | "qualified-keyword?"
                 | "qualified-ident?"
-        ) || scalar_predicate_type(predicate).is_some())
-            && self.check_test_predicate(head, args, form.span, env)
+        ) || scalar_predicate_type(predicate).is_some()
+        {
+            return self.check_test_predicate(head, args, form.span, env);
+        }
+        // Clojure's default assertion expands macros and special forms as written.
+        let special =
+            matches!(predicate, "do" | "if" | "try" | "throw") && head.symbol() == Some(predicate);
+        let modeled_macro = core_binding(predicate) == Some(CoreBinding::Macro)
+            && self
+                .standard_core_name(head, env)
+                .as_deref()
+                .is_some_and(is_modeled_call);
+        if special || modeled_macro {
+            self.check_test_expression(form, env)
+        } else {
+            unsupported
+        }
     }
 
-    fn check_test_expression(&mut self, form: &Form, env: &Env) -> bool {
-        let value = self.infer(form, env);
-        value.is_rejected() || !value.known.contains_unknown()
+    fn check_test_expression(&mut self, form: &Form, env: &Env) -> TestBody {
+        self.assertion_outcome(|checker| {
+            let value = checker.infer(form, env);
+            let covered = value.is_rejected() || !value.known.contains_unknown();
+            (value, covered)
+        })
     }
 
-    fn check_test_predicate(&mut self, head: &Form, args: &[Form], span: Span, env: &Env) -> bool {
+    fn check_test_predicate(
+        &mut self,
+        head: &Form,
+        args: &[Form],
+        span: Span,
+        env: &Env,
+    ) -> TestBody {
         // Standard assert-expr evaluates predicate arguments once, then applies
         // the predicate. Its truth value belongs to the test runner.
-        let callable = self.prepare_callable(head, env);
-        let args: Vec<_> = self.eval_args(args, env, callable.returns()).collect();
-        let covered = args
-            .iter()
-            .all(|(value, _)| value.is_rejected() || !value.known.contains_unknown());
-        let invoked = call_returns(&args);
-        self.call_prepared(&callable, args, span, env, invoked);
-        covered
+        self.assertion_outcome(|checker| {
+            let callable = checker.prepare_callable(head, env);
+            let args: Vec<_> = checker.eval_args(args, env, callable.returns()).collect();
+            let covered = args
+                .iter()
+                .all(|(value, _)| value.is_rejected() || !value.known.contains_unknown());
+            let invoked = call_returns(&args);
+            let value = checker.call_prepared(&callable, args, span, env, invoked);
+            (value, covered)
+        })
+    }
+
+    fn assertion_outcome(&mut self, check: impl FnOnce(&mut Self) -> (Value, bool)) -> TestBody {
+        let enclosing = self.throws.replace(Throws::default());
+        let (value, covered) = check(self);
+        let thrown = std::mem::replace(&mut self.throws, enclosing).unwrap();
+        TestBody {
+            covered,
+            // Standard is reports exceptions. A diverging operand still stops the test.
+            reaches_next: !value.stops_evaluation() || thrown.can_throw(),
+        }
     }
 
     fn check_assertion_rows(
@@ -589,15 +626,24 @@ impl Checker<'_> {
         args: &[Form],
         env: &Env,
         shadowed: &BTreeSet<&str>,
-    ) -> bool {
+    ) -> TestBody {
         if !test_templates::standard_expansion(self.globals) {
-            return false;
+            return TestBody::continuing(false);
         }
         let start = self.diagnostics.len();
-        let covered =
-            test_templates::check_rows(args, |row| self.check_assertion(row, env, shadowed));
+        let mut reaches_next = true;
+        let covered = test_templates::check_rows(args, |row| {
+            let assertion = self.inspect_path(reaches_next, |checker| {
+                checker.check_assertion(row, env, shadowed)
+            });
+            reaches_next &= assertion.reaches_next;
+            assertion.covered
+        });
         self.dedup_diagnostics(start);
-        covered
+        TestBody {
+            covered,
+            reaches_next,
+        }
     }
 }
 

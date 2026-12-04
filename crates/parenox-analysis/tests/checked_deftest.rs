@@ -122,6 +122,41 @@ fn conditional_test_bodies_narrow_locals_and_check_reached_setup_calls() {
 }
 
 #[test]
+fn assertion_expressions_distinguish_caught_exceptions_from_divergence() {
+    let source = r#"(ns demo.assertion-expressions (:require [clojure.test :as t] [clojure.string :as s]))
+      (t/deftest macro-expressions
+        (t/is (if true (string? "ready") (inc "unreachable-if")))
+        (t/is (when-let [value nil] (inc "unreachable-binding")))
+        (t/is (try (throw (ex-info "known" {:value "ready"}))
+                   (catch ExceptionInfo error (= "ready" (:value (ex-data error))))))
+        (t/is (-> :invalid-threaded-operand s/trim)))
+      (t/deftest catches-exceptions
+        (t/is (when true (throw (ex-info "test catches this" {}))))
+        (t/is (= 1 (inc "after-caught-throw"))))
+      (t/deftest diverges
+        (t/is (do (loop [] (recur))))
+        (t/is (= 1 (inc "unreached-after-loop"))))
+      (t/deftest diverges-on-first-row
+        (t/are [first-row] (= true (if first-row (loop [] (recur)) (inc "unreached-row")))
+          true false)
+        (t/is (= 1 (inc "unreached-after-table"))))"#;
+    let report = Session::default().check("assertions_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let mismatches: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.code, "PNX2322");
+            &source[finding.span.start.offset..finding.span.end.offset]
+        })
+        .collect();
+    assert_eq!(
+        mismatches,
+        [":invalid-threaded-operand", "\"after-caught-throw\""]
+    );
+}
+
+#[test]
 fn two_assertions_report_distinct_argument_occurrences() {
     let source = r#"
 (ns demo.checked-test (:require [clojure.test :as t] [vendor :as v]))
