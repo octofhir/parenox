@@ -11,8 +11,8 @@ pub(super) use selectors::{narrow_literal, refine_owner};
 
 use super::bindings::{dotted_binding_error, raw_local_symbol};
 use super::calls::{
-    CORE_INSTANCE, QualifiedIdentifier, callable_predicate, definitely_noncallable, is_builtin,
-    is_string_search, narrow_emptiness, narrow_vector_predicate, predicate_type,
+    CORE_IDENTICAL, CORE_INSTANCE, QualifiedIdentifier, callable_predicate, definitely_noncallable,
+    is_builtin, is_string_search, narrow_emptiness, narrow_vector_predicate, predicate_type,
 };
 use super::env::{GuardedKey, PresenceResult, ResultGuard};
 use super::maps::{narrow_key_presence, narrow_map_predicate};
@@ -1160,10 +1160,11 @@ impl Checker<'_> {
             return None;
         }
         let resolved = self.model.resolve(op);
-        if (self.globals.has_modeled_root_write(&resolved) && !self.is_inlined_nil(op, &resolved))
+        if (self.globals.has_modeled_root_write(&resolved)
+            && self.inlined_identity_arity(op, &resolved).is_none())
             || (matches!(
                 resolved.as_str(),
-                "clojure.core/nil?" | "clojure.core/some?"
+                "clojure.core/nil?" | "clojure.core/some?" | CORE_IDENTICAL
             ) && !self.model.can_use_standard_core(op, self.globals))
         {
             return None;
@@ -1404,6 +1405,23 @@ impl Checker<'_> {
             }
             ("clojure.core/get" | "clojure.core/get-in", [_, _]) => {
                 self.narrow_subject(test, env, truthy);
+            }
+            (CORE_IDENTICAL, [left, right]) => {
+                let literal = |form| {
+                    self.guard_literal(form)
+                        .filter(|ty| matches!(ty, Type::Nil | Type::Key(_)))
+                };
+                let pair = literal(left)
+                    .map(|value| (right, value))
+                    .or_else(|| literal(right).map(|value| (left, value)));
+                if let Some((subject, value)) = pair {
+                    if value == Type::Nil {
+                        self.narrow_result(subject, ResultTest::NonNil(!truth), env);
+                        self.narrow_subject(subject, env, |ty| narrow_by_type(ty, &value, truth));
+                    } else if truth {
+                        self.narrow_subject(subject, env, |ty| narrow_by_type(ty, &value, true));
+                    }
+                }
             }
             ("clojure.core/=" | "clojure.core/not=", [left, right])
                 if op == "clojure.core/="

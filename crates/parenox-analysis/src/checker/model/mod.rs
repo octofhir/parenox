@@ -309,6 +309,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
         (
             "clojure.core",
             "identity"
+                | "identical?"
                 | "assoc"
                 | "atom"
                 | "constantly"

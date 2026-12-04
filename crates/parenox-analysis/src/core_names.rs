@@ -85,6 +85,7 @@ pub(crate) fn known_core_function(name: &str) -> bool {
             | "group-by"
             | "hash-map"
             | "identity"
+            | "identical?"
             | "inc"
             | "int"
             | "int?"

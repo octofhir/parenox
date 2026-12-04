@@ -76,6 +76,7 @@ const CORE_QUALIFIED_KEYWORD: &str = "clojure.core/qualified-keyword?";
 const CORE_QUALIFIED_IDENT: &str = "clojure.core/qualified-ident?";
 pub(super) const CORE_FORMAT: &str = "clojure.core/format";
 pub(super) const CORE_INSTANCE: &str = "clojure.core/instance?";
+pub(super) const CORE_IDENTICAL: &str = "clojure.core/identical?";
 
 fn inferred_function_result(
     mut result: Value,
@@ -104,14 +105,19 @@ pub(super) fn first_class_builtin(name: &str) -> Option<Value> {
     static KEYWORD: OnceLock<Value> = OnceLock::new();
     static SYMBOL: OnceLock<Value> = OnceLock::new();
     static INSTANCE: OnceLock<Value> = OnceLock::new();
-    if name == CORE_INSTANCE {
+    static IDENTICAL: OnceLock<Value> = OnceLock::new();
+    if let Some((cached, first)) = match name {
+        CORE_INSTANCE => Some((&INSTANCE, Type::JvmClass)),
+        CORE_IDENTICAL => Some((&IDENTICAL, Type::Any)),
+        _ => None,
+    } {
         return Some(
-            INSTANCE
+            cached
                 .get_or_init(|| Value {
-                    contract: Some(Arc::new(ContractOrigin::builtin(CORE_INSTANCE))),
+                    contract: Some(Arc::new(ContractOrigin::builtin(name))),
                     ..Value::new(Type::Function(
                         [Signature {
-                            args: vec![Type::JvmClass, Type::Any],
+                            args: vec![first, Type::Any],
                             rest: None,
                             ret: Type::Boolean,
                             parameters: None,
@@ -721,7 +727,7 @@ impl<'model> Checker<'model> {
                         return result;
                     }
                     if self.globals.has_modeled_root_write(&resolved)
-                        && !(self.is_inlined_nil(name, &resolved)
+                        && !(self.inlined_identity_arity(name, &resolved) == Some(xs.len() - 1)
                             || (arithmetic::is_inlined_arithmetic(&resolved, xs.len() - 1)
                                 && self.model.can_use_standard_core(name, self.globals)))
                     {
@@ -1219,7 +1225,13 @@ impl<'model> Checker<'model> {
             && origin.kind == ContractKind::Builtin
             && (matches!(
                 origin.name.as_str(),
-                CORE_ASSOC | CORE_CONJ | CORE_VECTOR | CORE_SET | CORE_KEYWORD | CORE_SYMBOL
+                CORE_ASSOC
+                    | CORE_CONJ
+                    | CORE_VECTOR
+                    | CORE_SET
+                    | CORE_KEYWORD
+                    | CORE_SYMBOL
+                    | CORE_IDENTICAL
             ) || arithmetic::is_variadic_arithmetic(&origin.name))
         {
             let result = if origin.name == CORE_ASSOC {
@@ -1605,6 +1617,7 @@ impl<'model> Checker<'model> {
                     | "clojure.core/ifn?"
                     | "clojure.core/nil?"
                     | "clojure.core/some?"
+                    | CORE_IDENTICAL
                     | "clojure.core/atom"
                     | RESET_ATOM
                     | CORE_VECTOR
@@ -1623,8 +1636,15 @@ impl<'model> Checker<'model> {
                 || self.model.can_use_standard_core(spelling, self.globals))
     }
 
-    pub(super) fn is_inlined_nil(&self, spelling: &str, resolved: &str) -> bool {
-        resolved == "clojure.core/nil?" && self.model.can_use_standard_core(spelling, self.globals)
+    pub(super) fn inlined_identity_arity(&self, spelling: &str, resolved: &str) -> Option<usize> {
+        let arity = match resolved {
+            "clojure.core/nil?" => 1,
+            CORE_IDENTICAL => 2,
+            _ => return None,
+        };
+        self.model
+            .can_use_standard_core(spelling, self.globals)
+            .then_some(arity)
     }
 
     pub(super) fn standard_core_name(&self, head: &Form, env: &Env) -> Option<String> {
@@ -2228,6 +2248,7 @@ impl<'model> Checker<'model> {
                     Type::Boolean
                 }
             }
+            CORE_IDENTICAL => identity_result(&args[0].0.known, &args[1].0.known, written),
             // These predicates test JVM object identity with the canonical Booleans.
             "clojure.core/true?" | "clojure.core/false?" => Type::Boolean,
             "clojure.core/fn?" | "clojure.core/ifn?" => {
@@ -2349,6 +2370,7 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/take-last"
         | "clojure.lang.MapEntry/create"
         | CORE_INSTANCE
+        | CORE_IDENTICAL
         | "clojure.core/find"
         | "clojure.core/select-keys"
         | "clojure.string/starts-with?"
@@ -2443,6 +2465,34 @@ pub(super) fn callable_predicate(ty: &Type, proof: Option<&LiteralContainer>, if
             Some(LiteralContainer::List(_)) => Type::Bool(false),
             _ => Type::Boolean,
         },
+    }
+}
+
+fn identity_result(left: &Type, right: &Type, written: Option<WrittenBuiltin<'_>>) -> Type {
+    let equal_values = match (left, right) {
+        (Type::Nil, Type::Nil) => return Type::Bool(true),
+        (Type::Nil, other) | (other, Type::Nil) if nil_part(other) == Type::Never => {
+            return Type::Bool(false);
+        }
+        (Type::Bool(a), Type::Bool(b)) => a == b,
+        (Type::Key(a), Type::Key(b)) | (Type::Str(a), Type::Str(b)) => a == b,
+        _ => return Type::Boolean,
+    };
+    if !equal_values {
+        return Type::Bool(false);
+    }
+    // Equal values computed at runtime may be distinct JVM objects.
+    if written.is_some_and(|written| {
+        written.operands.iter().all(|operand| {
+            matches!(
+                operand.kind,
+                Kind::Bool(_) | Kind::Keyword(_) | Kind::String(_)
+            )
+        })
+    }) {
+        Type::Bool(true)
+    } else {
+        Type::Boolean
     }
 }
 
@@ -2548,6 +2598,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/str"
             | CORE_FORMAT
             | CORE_INSTANCE
+            | CORE_IDENTICAL
             | "clojure.core/name"
             | "clojure.core/namespace"
             | CORE_KEYWORD

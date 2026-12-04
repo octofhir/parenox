@@ -1440,6 +1440,12 @@ Literal `case` branches compare integer values across fixed and arbitrary
 precision classes within the JVM signed `long` range. A selected branch keeps
 the subject's numeric class and can refine a known field or local. `nth`
 accepts exact integer indices in the signed `int` range across those classes.
+`identical?` tests JVM object identity. Parenox can prove the result for nil,
+written interned literals, and some pairs of distinct scalar values.
+A comparison with nil narrows either operand, and a successful comparison
+with a keyword literal narrows the matching value to that keyword.
+A direct two-argument call keeps Clojure's compiler inline after a root write.
+Calls through the changed Var report a coverage gap.
 `count` returns a JVM fixed-precision integer in the signed `int` range.
 It keeps exact sizes for tuple shapes and map entries, and counts UTF-16
 code units in literal strings. Counting an open sequence can realize

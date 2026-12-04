@@ -1,4 +1,64 @@
-use parenox::{Session, Source};
+use parenox::{DocumentHover, Session, Source};
+
+#[test]
+fn identity_checks_literals_and_refines_nil_and_keyword_branches() {
+    let source = include_str!("fixtures/object-identity.clj");
+    let report = Session::default().check("identity_probe.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn separately_boxed_or_constructed_values_keep_a_boolean_identity_result() {
+    let source = r#"(ns demo)
+        (defn number-object {:t/sig '[:-> boolean?]} []
+          (let [value (long 2000) result (identical? value value)] result))
+        (defn string-object {:t/sig '[:-> boolean?]} []
+          (let [result (identical? "text" (str "te" "xt"))] result))"#;
+    let mut session = Session::default();
+    let report = session.check("identity_probe.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+    for (offset, _) in source.match_indices("result))") {
+        let Some(DocumentHover::Local(hover)) =
+            session.document_hover_at("identity_probe.clj", offset)
+        else {
+            panic!("missing identity result hover at {offset}");
+        };
+        assert_eq!(hover.inferred_type, "Boolean");
+    }
+}
+
+#[test]
+fn identity_root_writes_preserve_the_inline_call_and_invalidate_var_calls() {
+    let user = Source {
+        path: "user.clj",
+        source: r#"(ns user)
+            (defn direct {:t/sig '[:-> #{true}]} [] (identical? nil nil))
+            (defn applied {:t/sig '[:-> #{true}]} [] (apply identical? [nil nil]))
+            (defn indirect {:t/sig '[:-> #{true}]} [] (let [f identical?] (f nil nil)))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/identical? (constantly (constantly :changed)))",
+    };
+    let mut session = Session::default();
+    let stock = session.check_project(&[user], None);
+    assert!(stock.ok && stock.complete, "{stock:#?}");
+    let changed = session.check_project(&[user, writer], None);
+    let report = &changed.files[0];
+    let lines: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.code, "PNX9001", "{report:#?}");
+            assert!(
+                finding.message.contains("explicit root write"),
+                "{report:#?}"
+            );
+            finding.span.start.line
+        })
+        .collect();
+    assert_eq!(lines, [3, 4]);
+}
 
 #[test]
 fn callable_predicates_distinguish_jvm_fn_from_other_invokable_values() {
