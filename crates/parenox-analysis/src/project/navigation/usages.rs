@@ -80,7 +80,7 @@ impl Session {
                     {
                         continue;
                     }
-                    let Some((caller, _)) = candidate.navigation_source() else {
+                    let Some(caller) = candidate.navigation_declarations() else {
                         continue;
                     };
                     let other;

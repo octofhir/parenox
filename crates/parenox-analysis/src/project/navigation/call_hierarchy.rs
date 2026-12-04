@@ -32,7 +32,7 @@ impl Session {
         if !file.source.is_char_boundary(offset) {
             return None;
         }
-        let (declarations, _) = file.navigation_source()?;
+        let declarations = file.navigation_declarations()?;
         let references = self.collect_file_references(
             path,
             file,
@@ -124,7 +124,7 @@ impl Session {
         let Some(file) = self.current_file(path) else {
             return Vec::new();
         };
-        let Some((declarations, _)) = file.navigation_source() else {
+        let Some(declarations) = file.navigation_declarations() else {
             return Vec::new();
         };
         let references = self.collect_file_references(

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use super::super::{Model, contracts::function_parts, interfaces::LocalInterface};
 use super::CheckedBody;
 use crate::reader::{Form, Kind, Span};
+use crate::source_forms::SourceForms;
 
 pub(super) struct BodySource {
     text: Arc<str>,
-    forms: Arc<[Form]>,
+    forms: Arc<SourceForms>,
     interface: Arc<LocalInterface>,
 }
 

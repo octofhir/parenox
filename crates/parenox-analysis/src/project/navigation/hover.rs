@@ -188,7 +188,7 @@ impl Session {
     fn source_hover(&self, path: &str, offset: usize, target: ResolvedVar<'_>) -> SourceHover {
         let mut hover = target.hover();
         let runtime_gap = self.current_file(path).is_some_and(|file| {
-            file.navigation_source().is_some_and(|(declarations, _)| {
+            file.navigation_declarations().is_some_and(|declarations| {
                 declarations
                     .runtime_alias_gap_in(target.namespace)
                     .is_some()

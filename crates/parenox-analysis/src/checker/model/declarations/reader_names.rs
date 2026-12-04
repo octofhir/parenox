@@ -58,6 +58,20 @@ impl Declarations {
         Some((self.namespace(), self.namespace_selection(forms)?))
     }
 
+    pub(crate) fn restore_source_forms(
+        source: &str,
+        read: &mut CheckRead,
+    ) -> Result<(), ReadError> {
+        if read.namespace_tokens.is_empty()
+            && !read.forms.iter().any(|form| top_level_do(form).is_some())
+        {
+            return Ok(());
+        }
+        let mut declarations = Self::read_source(source, read)?;
+        declarations.expand_top_level_do(read);
+        Ok(())
+    }
+
     pub(crate) fn read_source(source: &str, read: &mut CheckRead) -> Result<Self, ReadError> {
         let mut declarations = Self::read_source_declarations(read);
         let count = read.forms.len();

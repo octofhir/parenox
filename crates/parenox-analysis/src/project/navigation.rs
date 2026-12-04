@@ -4,6 +4,7 @@ mod call_hierarchy;
 mod completion_docs;
 mod completion_locals;
 mod completion_require;
+pub(super) use completion_require::declares_namespace;
 mod declaration;
 mod hover;
 mod implementations;
@@ -396,7 +397,7 @@ impl Session {
         if !file.source.is_char_boundary(offset) {
             return None;
         }
-        let (declarations, _) = file.navigation_source()?;
+        let declarations = file.navigation_declarations()?;
         declarations.namespace_reference_at(offset).or_else(|| {
             let LiteralRequireSite::Namespace(namespace) =
                 self.literal_require_site(path, offset)?
@@ -408,7 +409,7 @@ impl Session {
     }
 
     fn literal_require_var_at(&self, path: &str, offset: usize) -> Option<(&str, &str)> {
-        let (declarations, _) = self.current_file(path)?.navigation_source()?;
+        let declarations = self.current_file(path)?.navigation_declarations()?;
         if !declarations.has_top_level_require {
             return None;
         }
@@ -489,8 +490,8 @@ impl Session {
         self.files.values().any(|file| {
             file.snapshot == self.snapshot
                 && file
-                    .navigation_source()
-                    .is_some_and(|(declarations, _)| declarations.namespace() == namespace)
+                    .navigation_declarations()
+                    .is_some_and(|declarations| declarations.namespace() == namespace)
         })
     }
 
@@ -547,16 +548,15 @@ impl Session {
             if candidate.snapshot != self.snapshot {
                 return None;
             }
-            let (provider, forms) = candidate.navigation_source()?;
-            (provider.namespace() == namespace).then_some((
-                path.as_str(),
-                candidate,
-                provider,
-                forms,
-            ))
+            let provider = candidate.navigation_declarations()?;
+            (provider.namespace() == namespace).then_some((path.as_str(), candidate))
         });
-        let found = providers.next()?;
-        providers.next().is_none().then_some(found)
+        let (path, candidate) = providers.next()?;
+        if providers.next().is_some() {
+            return None;
+        }
+        let (declarations, forms) = candidate.navigation_source()?;
+        Some((path, candidate, declarations, forms))
     }
 }
 

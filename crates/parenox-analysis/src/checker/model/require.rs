@@ -58,7 +58,7 @@ impl RuntimeLoadGraph {
 
 impl RuntimeLoads {
     pub fn from_sources<'a>(
-        sources: impl Iterator<Item = (&'a str, Option<(&'a Declarations, &'a [Form])>, bool)>,
+        sources: impl Iterator<Item = (&'a str, Option<(&'a Declarations, bool)>, bool)>,
     ) -> Self {
         let mut requires = BTreeMap::new();
         let mut unavailable = BTreeSet::new();
@@ -79,7 +79,7 @@ impl RuntimeLoads {
             }
         };
         for (path, source, checked) in sources {
-            let Some((declarations, forms)) =
+            let Some((declarations, static_requirements)) =
                 source.filter(|(declarations, _)| declarations.has_namespace_declaration())
             else {
                 record_unverified(path);
@@ -91,9 +91,7 @@ impl RuntimeLoads {
                 record_unverified(path);
                 continue;
             }
-            if !declarations.names.required_libraries.is_empty()
-                && declarations.has_static_requirements(forms)
-            {
+            if !declarations.names.required_libraries.is_empty() && static_requirements {
                 requires.insert(
                     namespace.to_owned(),
                     declarations.names.required_libraries.clone(),

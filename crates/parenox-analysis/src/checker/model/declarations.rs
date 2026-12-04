@@ -318,7 +318,7 @@ impl Declarations {
             .then_some(self.namespace_read_end.unwrap_or(end))
     }
 
-    pub(super) fn has_static_requirements(&self, forms: &[Form]) -> bool {
+    pub(crate) fn has_static_requirements(&self, forms: &[Form]) -> bool {
         self.static_namespace_end(forms).is_some_and(|end| {
             self.diagnostics
                 .iter()
@@ -342,23 +342,28 @@ impl Declarations {
 
     pub(crate) fn runtime_alias_evidence(
         &self,
-        forms: &[Form],
         loads: &RuntimeLoads,
+        static_requirements: bool,
     ) -> BTreeSet<String> {
-        if self.has_runtime_aliases() && self.has_static_requirements(forms) {
+        if self.has_runtime_aliases() && static_requirements {
             loads.proven_aliases(&self.names)
         } else {
             BTreeSet::new()
         }
     }
 
-    pub(crate) fn with_runtime_loads(&self, forms: &[Form], loads: &RuntimeLoads) -> Option<Self> {
-        let proven = self.runtime_alias_evidence(forms, loads);
+    pub(crate) fn with_runtime_loads<'a>(
+        &self,
+        loads: &RuntimeLoads,
+        static_requirements: bool,
+        forms: impl FnOnce() -> &'a [Form],
+    ) -> Option<Self> {
+        let proven = self.runtime_alias_evidence(loads, static_requirements);
         if proven == self.names.proven_alias_libraries {
             return None;
         }
         let mut declarations =
-            Self::read_with_imports(forms, None, proven, self.unchecked_dispatches.clone());
+            Self::read_with_imports(forms(), None, proven, self.unchecked_dispatches.clone());
         declarations.namespace_read_end = self.namespace_read_end;
         declarations.refers_to_assert_expr = self.refers_to_assert_expr;
         Some(declarations)

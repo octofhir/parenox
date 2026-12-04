@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use parenox::formatter::{FormatOptions, FormatSnapshot, Language};
 use parenox::{
-    ContractKind, Definition, Diagnostic, DocumentHover, Session, Source,
+    ContractKind, Definition, Diagnostic, DocumentHover, Session, SharedSource, Source,
     output::{callback_contract_note, contract_note},
     reader::validate_edn,
     syntax::SyntaxNode,
@@ -350,10 +350,11 @@ impl Workspace {
             .into_iter()
             .map(|(path, source)| {
                 let path = normalize(Path::new(&path)).to_string_lossy().into_owned();
+                let source = self.source_snapshot(&path, source, Language::Clojure);
                 (
                     path,
                     Document {
-                        source: FormatSnapshot::new(source, Language::Clojure),
+                        source,
                         indexed: true,
                         standalone: None,
                         editor: None,
@@ -417,6 +418,22 @@ impl Workspace {
         Ok((externs_changed || classpath_changed, classpath_warning))
     }
 
+    fn source_snapshot(
+        &self,
+        path: &str,
+        source: String,
+        language: Language,
+    ) -> FormatSnapshot<'static> {
+        let source = self
+            .documents
+            .get(path)
+            .and_then(|document| document.source.shared_source())
+            .filter(|text| text.as_ref() == source)
+            .cloned()
+            .unwrap_or_else(|| source.into());
+        FormatSnapshot::with_shared_source(source, language)
+    }
+
     pub fn open(
         &mut self,
         params: Open,
@@ -436,13 +453,15 @@ impl Workspace {
             && is_clojure_source(file)
             && !in_source_roots(file, &self.source_roots, &self.source_aliases))
         .then(|| self.standalone_session());
+        let source = self.source_snapshot(
+            &path,
+            text,
+            Language::for_path(file).unwrap_or(Language::Clojure),
+        );
         self.documents.insert(
             path.clone(),
             Document {
-                source: FormatSnapshot::new(
-                    text,
-                    Language::for_path(file).unwrap_or(Language::Clojure),
-                ),
+                source,
                 indexed,
                 standalone,
                 editor: Some(Editor {
@@ -1424,6 +1443,7 @@ impl Workspace {
         output: &mut impl Write,
     ) -> io::Result<bool> {
         let mut sources = Vec::new();
+        let mut shared = Vec::new();
         let mut open = BTreeSet::new();
         for (path, doc) in &self.documents {
             if doc.standalone.is_some() || !is_clojure_source(Path::new(path)) {
@@ -1433,13 +1453,19 @@ impl Workspace {
                 path,
                 source: &doc.source,
             });
+            if let Some(source) = doc.source.shared_source() {
+                shared.push(SharedSource { path, source });
+            }
             if doc.editor.is_some() {
                 open.insert(path.as_str());
             }
         }
         let externs: Vec<_> = self.externs.iter().map(FileSnapshot::as_source).collect();
         let track = track_contract_changes && open.iter().any(|&path| Some(path) != edited_path);
-        let (report, contracts_changed) = if track {
+        let (report, contracts_changed) = if sources.len() == shared.len() {
+            self.session
+                .check_shared_project_documents(&shared, &externs, &open, track)
+        } else if track {
             self.session
                 .check_project_documents_with_contract_changes(&sources, &externs, &open)
         } else {

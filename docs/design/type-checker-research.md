@@ -1735,3 +1735,32 @@ In five paired Malli checks on Metabase, median peak RSS fell from
 1.16 GiB to 1.09 GiB. Three paired checks with the built-in contracts
 moved from 1.10 GiB to 1.03 GiB. Every comparison produced the same
 diagnostics, IDs, positions, and coverage.
+
+### Closed files in the editor
+
+When a project exceeds 16 MiB of loaded source, the editor check packs the
+semantic forms of closed files between reading and model construction.
+Once a file publishes its model, the checker can release those forms.
+The session keeps the source, declarations, runtime load facts, and
+symbol outlines. Navigation loads a file's semantic forms when it needs
+their structure. Namespace and workspace symbol lookups use the index.
+
+Five paired release runs on the Metabase snapshot opened
+`src/metabase/util/string.clj`, edited `elide` six times, queried symbols
+and references, and sent a watcher event for a closed file. The workspace
+used built-in contracts. Times and resident memory below are medians.
+
+| Operation or checkpoint | Before | After |
+| --- | ---: | ---: |
+| First file open | 680 ms | 1,014 ms |
+| In-memory edit | 77 ms | 46 ms |
+| Workspace symbol search | 29 ms | 24 ms |
+| Find references to `deferred-tru` | 34 ms | 145 ms |
+| RSS after edits | 0.94 GiB | 0.55 GiB |
+| RSS after finding references | 0.94 GiB | 0.57 GiB |
+| RSS after the watcher event | 1.01 GiB | 0.63 GiB |
+
+Diagnostic publications matched in every run. The complete protocol
+responses also matched in a pair that included definition, hover, and
+reference requests. The slower reference search reflects reconstruction
+of closed trees in source files visited by the lexical search.

@@ -25,8 +25,8 @@ impl Session {
         let file = self
             .current_file(path)
             .ok_or("Source file is not indexed")?;
-        let (declarations, _) = file
-            .navigation_source()
+        let declarations = file
+            .navigation_declarations()
             .filter(|_| file.parse_error.is_none())
             .ok_or("The source namespace cannot be read")?;
         if declarations.namespace() == new_namespace {
@@ -44,7 +44,7 @@ impl Session {
         }
         if self.files.values().any(|file| {
             file.snapshot == self.snapshot
-                && file.navigation_source().is_some_and(|(declarations, _)| {
+                && file.navigation_declarations().is_some_and(|declarations| {
                     declarations.namespace() == new_namespace
                         || declarations
                             .dependencies

@@ -20,9 +20,8 @@ impl Session {
                 candidate.as_str() != path && file.snapshot == self.snapshot
             })
             .filter_map(|(_, file)| {
-                let (declarations, forms) = file.navigation_source()?;
-                let namespace = declarations.namespace();
-                (namespace.starts_with(prefix) && declares_namespace(forms, namespace))
+                let namespace = file.navigation_declarations()?.namespace();
+                (namespace.starts_with(prefix) && file.has_declared_namespace())
                     .then_some(namespace)
             })
             .collect::<BTreeSet<_>>()
@@ -227,7 +226,7 @@ fn find_literal_require<'a, T>(
     found
 }
 
-fn declares_namespace(forms: &[Form], namespace: &str) -> bool {
+pub(in crate::project) fn declares_namespace(forms: &[Form], namespace: &str) -> bool {
     forms.iter().any(|form| {
         matches!(&form.without_metadata().kind, Kind::List(items)
             if matches!(items.as_slice(), [head, name, ..]

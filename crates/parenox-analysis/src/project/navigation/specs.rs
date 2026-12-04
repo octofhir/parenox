@@ -66,7 +66,7 @@ impl Session {
             if file.snapshot != self.snapshot {
                 return None;
             }
-            let (provider, _) = file.navigation_source()?;
+            let provider = file.navigation_declarations()?;
             Some((path, provider.spec_site(&key)?))
         });
         let (path, span) = sites.next()?;

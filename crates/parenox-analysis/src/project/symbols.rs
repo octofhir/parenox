@@ -24,6 +24,33 @@ pub struct SourceSymbol<'a> {
     pub selection: Span,
 }
 
+pub(super) struct StoredSymbol {
+    name: Box<str>,
+    kind: SourceSymbolKind,
+    range: Span,
+    selection: Span,
+}
+
+impl StoredSymbol {
+    pub(super) fn new(symbol: SourceSymbol<'_>) -> Self {
+        Self {
+            name: symbol.name.into(),
+            kind: symbol.kind,
+            range: symbol.range,
+            selection: symbol.selection,
+        }
+    }
+
+    fn borrowed(&self) -> SourceSymbol<'_> {
+        SourceSymbol {
+            name: &self.name,
+            kind: self.kind,
+            range: self.range,
+            selection: self.selection,
+        }
+    }
+}
+
 impl Session {
     pub fn document_symbols(&self, path: &str) -> Option<(&str, Vec<SourceSymbol<'_>>)> {
         let file = self
@@ -52,6 +79,13 @@ impl Session {
 }
 
 fn outline(file: &FileCache) -> Option<(&str, Vec<SourceSymbol<'_>>)> {
+    if let Some(symbols) = &file.outline {
+        let namespace = file.navigation_declarations()?.namespace();
+        return Some((
+            namespace,
+            symbols.iter().map(StoredSymbol::borrowed).collect(),
+        ));
+    }
     let (declarations, forms) = file.navigation_source()?;
     Some((declarations.namespace(), declarations.outline(forms)))
 }

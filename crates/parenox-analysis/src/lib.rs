@@ -4,6 +4,7 @@ pub mod expand;
 mod extern_diff;
 mod java;
 mod project;
+mod source_forms;
 mod suppressions;
 mod types;
 

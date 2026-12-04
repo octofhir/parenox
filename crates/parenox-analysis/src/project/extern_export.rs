@@ -29,6 +29,7 @@ impl Session {
             SnapshotMode::Check {
                 paths: None,
                 prune_absent_files: false,
+                compact_closed_forms: false,
             },
         );
         let mut edn = None;

@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::checker::{Declarations, Globals, Model, SpecFingerprint};
 use crate::reader::{self, Conditionals, Form, NamespaceToken};
+use crate::source_forms::SourceForms;
 use crate::syntax::SyntaxKind;
 
 use super::{FileCache, Session};
@@ -19,7 +20,7 @@ pub(super) struct TypeScope<'a> {
 
 pub(in crate::project) struct CheckedPrefix {
     declarations: Declarations,
-    forms: Arc<[Form]>,
+    forms: Arc<SourceForms>,
     model: Model,
     globals: Globals,
 }
@@ -71,7 +72,11 @@ impl Session {
             .query_globals
             .as_ref()
             .and_then(|globals| {
-                declarations.with_runtime_loads(&read.forms, &globals.runtime_loads)
+                declarations.with_runtime_loads(
+                    &globals.runtime_loads,
+                    declarations.has_static_requirements(&read.forms),
+                    || &read.forms,
+                )
             })
             .unwrap_or(declarations);
         Some((declarations, read.forms))
@@ -226,7 +231,11 @@ impl CheckedPrefix {
     ) -> Option<Self> {
         let declarations = Declarations::read_source(source, &mut read).ok()?;
         let declarations = declarations
-            .with_runtime_loads(&read.forms, &globals.runtime_loads)
+            .with_runtime_loads(
+                &globals.runtime_loads,
+                declarations.has_static_requirements(&read.forms),
+                || &read.forms,
+            )
             .unwrap_or(declarations);
         // A fully read document can reuse its spec registrations when the
         // query's insertion preserves their source and order.
@@ -246,7 +255,7 @@ impl CheckedPrefix {
         // The project's diagnostics and exports still use fully read files.
         let mut globals = globals.clone();
         globals.register_namespace(declarations.namespace());
-        let forms = read.forms.into();
+        let forms = Arc::new(SourceForms::parsed(read.forms));
         let model = Model::build(&declarations, &forms, source, path, &globals);
         model.publish(&mut globals, true);
         Some(Self {

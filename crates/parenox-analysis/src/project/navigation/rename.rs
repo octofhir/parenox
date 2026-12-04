@@ -153,7 +153,7 @@ impl Session {
             if file.snapshot != self.snapshot || (local_scope.is_some() && candidate_path != path) {
                 continue;
             }
-            let declarations = file.navigation_source().map(|(decl, _)| decl);
+            let declarations = file.navigation_declarations();
             if let Some(namespace) = namespace
                 && declarations.is_some_and(|decl| decl.refers_all_from(namespace))
             {

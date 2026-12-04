@@ -36,10 +36,13 @@ use crate::checker::{
     SpecSource, UnannotatedBodies,
 };
 use crate::reader::{self, Form, Position, Span};
+use crate::source_forms::SourceForms;
 use crate::suppressions::{MARKER, Suppressions, apply_project};
 use crate::{
     ContractOrigin, Diagnostic, ExternChangeKind, ExternDiff, ExternSnapshot, Report, Stats,
 };
+
+const EAGER_EDITOR_SOURCE_LIMIT: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Source<'a> {
@@ -146,13 +149,18 @@ struct FileCache {
     parsed: bool,
     kind: FileKind,
     reader_table: bool,
-    forms: Arc<[Form]>,
+    forms: Arc<SourceForms>,
     parse_error: Option<Diagnostic>,
     editor_syntax: Option<reader::EditorSyntax>,
     suppressions: Suppressions,
     declarations: Option<Declarations>,
     known_var_surface: OnceLock<bool>,
     static_macro_surface: OnceLock<bool>,
+    static_requirements: OnceLock<bool>,
+    root_writes: OnceLock<Box<[(String, String)]>>,
+    macro_data_dependencies: OnceLock<Option<(&'static str, Vec<String>)>>,
+    outline: Option<Box<[symbols::StoredSymbol]>>,
+    declares_namespace: OnceLock<bool>,
     navigation_fallback: Option<Box<NavigationFallback>>,
     recovered_delimiters: OnceLock<Option<navigation::RecoveredDelimiters>>,
     hover_types: TypeQueries<String>,
@@ -210,12 +218,23 @@ enum SnapshotMode<'a> {
     Check {
         paths: Option<&'a BTreeSet<&'a str>>,
         prune_absent_files: bool,
+        compact_closed_forms: bool,
     },
     ValidateExterns,
     ExternSurface,
 }
 
 impl SnapshotMode<'_> {
+    fn compacts(self, path: &str) -> bool {
+        matches!(
+            self,
+            Self::Check {
+                compact_closed_forms: true,
+                ..
+            }
+        ) && !self.reports(path)
+    }
+
     fn reports(self, path: &str) -> bool {
         match self {
             Self::Check {
@@ -243,17 +262,17 @@ impl FileCache {
     }
 
     fn update_runtime_loads(&mut self, loads: &RuntimeLoads) {
-        let Some(declarations) = self
-            .declarations
-            .as_ref()
-            .and_then(|declarations| declarations.with_runtime_loads(&self.forms, loads))
-        else {
+        let Some(declarations) = self.declarations.as_ref().and_then(|declarations| {
+            declarations.with_runtime_loads(loads, self.has_static_requirements(), || &self.forms)
+        }) else {
             return;
         };
         let fingerprint = declarations.spec_fingerprint(&self.source, &self.forms);
         if self.spec_fingerprint.as_deref() != fingerprint.as_ref() {
             self.spec_fingerprint = fingerprint.map(Arc::new);
         }
+        self.static_requirements =
+            OnceLock::from(declarations.has_static_requirements(&self.forms));
         self.declarations = Some(declarations);
         self.model = None;
         self.unannotated_bodies = None;
@@ -261,10 +280,16 @@ impl FileCache {
         self.references = None;
         self.known_var_surface.take();
         self.static_macro_surface.take();
+        self.root_writes.take();
+        self.macro_data_dependencies.take();
+        self.outline = None;
+        self.declares_namespace.take();
     }
 
     fn needs_read(&self, source: &str, kind: FileKind) -> bool {
-        !self.parsed || self.kind != kind || self.source.as_ref() != source
+        !self.parsed
+            || self.kind != kind
+            || (!std::ptr::eq(self.source.as_ref(), source) && self.source.as_ref() != source)
     }
 
     fn read(&mut self, source: &str, path: &str, kind: FileKind) {
@@ -301,6 +326,11 @@ impl FileCache {
         self.declarations = None;
         self.known_var_surface.take();
         self.static_macro_surface.take();
+        self.static_requirements.take();
+        self.root_writes.take();
+        self.macro_data_dependencies.take();
+        self.outline = None;
+        self.declares_namespace.take();
         self.navigation_fallback = None;
         let conditionals = if kind == FileKind::Source && path.ends_with(".cljc") {
             reader::Conditionals::Select(":clj")
@@ -366,7 +396,7 @@ impl FileCache {
                     self.spec_fingerprint = fingerprint.map(Arc::new);
                 }
                 self.declarations = declarations;
-                self.forms = read.forms.into();
+                self.forms = Arc::new(SourceForms::parsed(read.forms));
                 if self.declarations.is_none() {
                     self.unannotated_bodies = None;
                 }
@@ -393,6 +423,96 @@ impl FileCache {
                 self.parse_error = Some(error.into());
             }
         }
+    }
+
+    fn prepare_cold_facts(&mut self) {
+        self.has_declared_namespace();
+        self.has_static_requirements();
+        self.root_writes();
+        self.dependencies_without_macro_data();
+        if self.outline.is_none()
+            && let Some(declarations) = &self.declarations
+        {
+            self.outline = Some(
+                declarations
+                    .outline(&self.forms)
+                    .into_iter()
+                    .map(symbols::StoredSymbol::new)
+                    .collect(),
+            );
+        }
+    }
+
+    fn compact_forms(&mut self) {
+        if self.declarations.is_none() {
+            return;
+        }
+        self.prepare_cold_facts();
+        self.forms = Arc::new(SourceForms::compact(&self.forms, self.source.len()));
+    }
+
+    fn release_forms(&mut self, path: &str) {
+        if self.declarations.is_none() || (!self.forms.is_loaded() && !self.forms.is_packed()) {
+            return;
+        }
+        self.prepare_cold_facts();
+        let conditionals = if path.ends_with(".cljc") {
+            reader::Conditionals::Select(":clj")
+        } else {
+            reader::Conditionals::Reject
+        };
+        let forms = Arc::new(SourceForms::deferred(self.source.clone(), conditionals));
+        if let Some(model) = &mut self.model {
+            model.set_source_forms(forms.clone());
+        }
+        self.unannotated_bodies = None;
+        self.forms = forms;
+    }
+
+    fn navigation_declarations(&self) -> Option<&Declarations> {
+        self.declarations.as_ref().or_else(|| {
+            self.navigation_fallback
+                .as_deref()
+                .map(|fallback| &fallback.declarations)
+        })
+    }
+
+    fn has_declared_namespace(&self) -> bool {
+        *self.declares_namespace.get_or_init(|| {
+            self.navigation_source()
+                .is_some_and(|(declarations, forms)| {
+                    navigation::declares_namespace(forms, declarations.namespace())
+                })
+        })
+    }
+
+    fn has_static_requirements(&self) -> bool {
+        *self.static_requirements.get_or_init(|| {
+            self.navigation_source()
+                .is_some_and(|(declarations, forms)| declarations.has_static_requirements(forms))
+        })
+    }
+
+    fn dependencies_without_macro_data(&self) -> Option<&(&'static str, Vec<String>)> {
+        self.macro_data_dependencies
+            .get_or_init(|| {
+                self.declarations
+                    .as_ref()?
+                    .dependencies_without_macro_data(&self.forms)
+            })
+            .as_ref()
+    }
+
+    fn root_writes(&self) -> &[(String, String)] {
+        self.root_writes.get_or_init(|| {
+            let mut writes = Vec::new();
+            if let Some(declarations) = &self.declarations {
+                declarations.collect_root_writes(&self.forms, |namespace, name| {
+                    writes.push((namespace.to_owned(), name.to_owned()))
+                });
+            }
+            writes.into_boxed_slice()
+        })
     }
 
     fn navigation_source(&self) -> Option<(&Declarations, &[Form])> {
@@ -458,7 +578,8 @@ fn read_changed_files(
             *parsed = true;
             bytes = bytes.saturating_add(source.source.len());
             let text = shared.get(index).map(|file| file.source);
-            changed.push((*source, text, cache, kind, capture_syntax));
+            let release = kind == FileKind::Source && mode.compacts(source.path);
+            changed.push((*source, text, cache, kind, capture_syntax, release));
         }
     }
     // Keep small batches (especially editor edits) on the caller's thread.
@@ -471,20 +592,26 @@ fn read_changed_files(
         1
     };
     if workers == 1 {
-        for (source, shared, cache, kind, capture_syntax) in changed {
+        for (source, shared, cache, kind, capture_syntax, release) in changed {
             cache.read_with_syntax(source.source, shared, source.path, kind, capture_syntax);
+            if release {
+                cache.compact_forms();
+            }
         }
     } else {
         // Start larger files first. Each job owns a disjoint mutable cache;
         // project resolution still consumes the original file order.
-        changed.sort_unstable_by_key(|(source, _, _, _, _)| source.source.len());
+        changed.sort_unstable_by_key(|(source, _, _, _, _, _)| source.source.len());
         let work = Mutex::new(changed);
         let read = || loop {
             let job = work.lock().unwrap().pop();
-            let Some((source, shared, cache, kind, capture_syntax)) = job else {
+            let Some((source, shared, cache, kind, capture_syntax, release)) = job else {
                 break;
             };
             cache.read_with_syntax(source.source, shared, source.path, kind, capture_syntax);
+            if release {
+                cache.compact_forms();
+            }
         };
         thread::scope(|scope| {
             for _ in 1..workers {
@@ -607,6 +734,7 @@ impl Session {
             SnapshotMode::Check {
                 paths: None,
                 prune_absent_files: true,
+                compact_closed_forms: false,
             },
         )
     }
@@ -626,6 +754,7 @@ impl Session {
             SnapshotMode::Check {
                 paths: None,
                 prune_absent_files: true,
+                compact_closed_forms: false,
             },
         )
     }
@@ -645,8 +774,40 @@ impl Session {
             SnapshotMode::Check {
                 paths: Some(paths),
                 prune_absent_files: true,
+                compact_closed_forms: false,
             },
         )
+    }
+
+    /// Check the selected documents using the caller's shared source buffers.
+    pub fn check_shared_project_documents(
+        &mut self,
+        sources: &[SharedSource<'_>],
+        externs: &[Source<'_>],
+        paths: &BTreeSet<&str>,
+        track_contract_changes: bool,
+    ) -> (ProjectReport, bool) {
+        let borrowed: Vec<_> = sources.iter().map(SharedSource::as_source).collect();
+        let compact_closed_forms =
+            sources.iter().map(|file| file.source.len()).sum::<usize>() > EAGER_EDITOR_SOURCE_LIMIT;
+        let check = |session: &mut Self| {
+            session.check_snapshot_with_text(
+                &borrowed,
+                sources,
+                externs,
+                &[],
+                SnapshotMode::Check {
+                    paths: Some(paths),
+                    prune_absent_files: true,
+                    compact_closed_forms,
+                },
+            )
+        };
+        if track_contract_changes {
+            self.track_document_contracts(paths, check)
+        } else {
+            (check(self), false)
+        }
     }
 
     /// Move a freshly read, editor-compatible tree out of a selected source.
@@ -667,6 +828,16 @@ impl Session {
         externs: &[Source<'_>],
         paths: &BTreeSet<&str>,
     ) -> (ProjectReport, bool) {
+        self.track_document_contracts(paths, |session| {
+            session.check_project_documents(sources, externs, paths)
+        })
+    }
+
+    fn track_document_contracts(
+        &mut self,
+        paths: &BTreeSet<&str>,
+        check: impl FnOnce(&mut Self) -> ProjectReport,
+    ) -> (ProjectReport, bool) {
         let previous_aliases: BTreeMap<_, _> = paths
             .iter()
             .filter_map(|&path| {
@@ -675,7 +846,7 @@ impl Session {
             })
             .collect();
         let previous = self.query_globals.clone();
-        let report = self.check_project_documents(sources, externs, paths);
+        let report = check(self);
         let changed = previous
             .as_ref()
             .zip(self.query_globals.as_ref())
@@ -709,7 +880,7 @@ impl Session {
             .map_or_else(BTreeSet::new, |(fallback, globals)| {
                 fallback
                     .declarations
-                    .runtime_alias_evidence(&fallback.forms, &globals.runtime_loads)
+                    .runtime_alias_evidence(&globals.runtime_loads, cache.has_static_requirements())
             })
     }
 
@@ -836,7 +1007,7 @@ impl Session {
                 (cache.reader_table
                     && cache.parse_error.is_none()
                     && cache.snapshot == self.snapshot)
-                    .then_some((source.path, cache.forms.as_ref(), &mut report.diagnostics))
+                    .then(|| (source.path, cache.forms.slice(), &mut report.diagnostics))
             },
         ));
         let mut namespaces = BTreeMap::new();
@@ -879,15 +1050,14 @@ impl Session {
                     continue;
                 }
                 if let Some(declarations) = &cache.declarations
-                    && let Some((macro_name, live)) =
-                        declarations.dependencies_without_macro_data(&cache.forms)
+                    && let Some((macro_name, live)) = cache.dependencies_without_macro_data()
                 {
                     for dependency in &declarations.dependencies {
                         if let Some(&owner) = namespaces.get(dependency)
                             && !built[owner]
                             && live.binary_search(dependency).is_err()
                         {
-                            inert_edges.push((owner, consumer, macro_name));
+                            inert_edges.push((owner, consumer, *macro_name));
                         }
                     }
                 }
@@ -895,16 +1065,14 @@ impl Session {
             if !inert_edges.is_empty() {
                 let mut rebound = BTreeSet::new();
                 for (_, cache) in &entries[..count] {
-                    if let Some(declarations) = &cache.declarations {
-                        declarations.collect_root_writes(&cache.forms, |namespace, name| {
-                            if namespace == "clojure.core"
-                                && let Some(name) = ["case", "comment", "defn"]
-                                    .into_iter()
-                                    .find(|macro_name| *macro_name == name)
-                            {
-                                rebound.insert(name);
-                            }
-                        });
+                    for (namespace, name) in cache.root_writes() {
+                        if namespace == "clojure.core"
+                            && let Some(name) = ["case", "comment", "defn"]
+                                .into_iter()
+                                .find(|macro_name| *macro_name == name)
+                        {
+                            rebound.insert(name);
+                        }
                     }
                 }
                 inert_edges
@@ -981,8 +1149,8 @@ impl Session {
         }
         let uses_runtime_aliases = entries[..count]
             .iter()
-            .filter_map(|(_, cache)| cache.navigation_source())
-            .any(|(declarations, _)| declarations.has_runtime_aliases());
+            .filter_map(|(_, cache)| cache.navigation_declarations())
+            .any(Declarations::has_runtime_aliases);
         let runtime_loads = if uses_runtime_aliases {
             RuntimeLoads::from_sources(entries[..count].iter().enumerate().map(
                 |(index, (source, cache))| {
@@ -991,7 +1159,13 @@ impl Session {
                         && cache.declarations.as_ref().is_some_and(|declarations| {
                             !ambiguous.contains(declarations.namespace())
                         });
-                    (source.path, cache.navigation_source(), checked)
+                    (
+                        source.path,
+                        cache
+                            .navigation_declarations()
+                            .map(|declarations| (declarations, cache.has_static_requirements())),
+                        checked,
+                    )
                 },
             ))
         } else {
@@ -1009,10 +1183,8 @@ impl Session {
         }
         if !namespaces.contains_key("clojure.core") {
             for (_, cache) in &entries[..count] {
-                if let Some(declarations) = &cache.declarations {
-                    declarations.collect_root_writes(&cache.forms, |namespace, name| {
-                        globals.register_root_write(namespace, name);
-                    });
+                for (namespace, name) in cache.root_writes() {
+                    globals.register_root_write(namespace, name);
                 }
             }
         }
@@ -1133,6 +1305,9 @@ impl Session {
                         .as_ref()
                         .unwrap()
                         .publish(&mut globals, !ambiguous.contains(declarations.namespace()));
+                    if mode.compacts(source.path) {
+                        cache.release_forms(source.path);
+                    }
                 }
             }
         }
@@ -1242,6 +1417,9 @@ impl Session {
             totals.parsed_files += report.stats.parsed_files;
             totals.reused_parses += report.stats.reused_parses;
             if !mode.reports(source.path) {
+                if mode.compacts(source.path) {
+                    cache.release_forms(source.path);
+                }
                 self.files.insert(source.path.into(), cache);
                 continue;
             }
@@ -1554,4 +1732,72 @@ fn diagnostic_order(a: &Diagnostic, b: &Diagnostic) -> std::cmp::Ordering {
         &b.code,
         b.span.end.offset,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Session, SnapshotMode, Source};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn closed_forms_can_be_released_while_checks_and_symbols_remain_available() {
+        let library = Source {
+            path: "library.clj",
+            source: "(ns library) (do (defn label {:t/sig '[:-> string?]} [] \"ready\"))",
+        };
+        let app = Source {
+            path: "app.clj",
+            source: "(ns app (:require [library :as lib]))
+                     (defn run {:t/sig '[:-> string?]} [] (inc (lib/label)))",
+        };
+        let unrelated = Source {
+            path: "unrelated.clj",
+            source: "(ns unrelated) (def data [:unrelated])",
+        };
+        let paths = BTreeSet::from([app.path]);
+        let mode = SnapshotMode::Check {
+            paths: Some(&paths),
+            prune_absent_files: true,
+            compact_closed_forms: true,
+        };
+        let mut session = Session::default();
+        for source in [
+            app.source,
+            "(ns app (:require [library :as lib]))
+             (defn run {:t/sig '[:-> string?]} [] (lib/label))",
+        ] {
+            let sources = [library, unrelated, Source { source, ..app }];
+            let bounded = session.check_snapshot(&sources, &[], &[], mode);
+            let regular = Session::default().check_project_documents(&sources, &[], &paths);
+            assert_eq!(bounded.ok, regular.ok);
+            assert_eq!(
+                serde_json::to_value(&bounded.files[0].diagnostics).unwrap(),
+                serde_json::to_value(&regular.files[0].diagnostics).unwrap()
+            );
+            assert!(!session.files[library.path].forms.is_loaded());
+            let label = session
+                .project_symbols()
+                .find(|(path, namespace, symbol)| {
+                    *path == library.path && *namespace == "library" && symbol.name == "label"
+                })
+                .unwrap()
+                .2;
+            assert_eq!(
+                &library.source[label.selection.start.offset..label.selection.end.offset],
+                "label"
+            );
+            assert!(!session.files[library.path].forms.is_loaded());
+            assert!(
+                session
+                    .complete_require_namespace(app.path, "unr", 20)
+                    .contains(&"unrelated")
+            );
+            assert!(!session.files[unrelated.path].forms.is_loaded());
+            let reference = source.rfind("label").unwrap();
+            let target = session.definition(app.path, reference).unwrap();
+            assert_eq!(target.path, library.path);
+            assert_eq!(target.span, label.selection);
+            assert!(!session.files[unrelated.path].forms.is_loaded());
+        }
+    }
 }

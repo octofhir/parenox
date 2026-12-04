@@ -50,6 +50,7 @@ pub(crate) use test_bodies::CheckedTestBodies;
 use vars::{CapturedInitializer, LiteralVar};
 
 use crate::reader::{Form, Kind, Span};
+use crate::source_forms::SourceForms;
 use crate::types::{Arity, Signature, Type};
 use crate::{ContractKind, ContractOrigin, Diagnostic};
 
@@ -401,7 +402,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
 pub(crate) struct Model {
     names: Names,
     path: String,
-    source_forms: Arc<[Form]>,
+    source_forms: Arc<SourceForms>,
     externs: Option<Arc<ExternFile>>,
     literals: BTreeMap<String, LiteralVar>,
     root_writes: BTreeSet<String>,
@@ -551,14 +552,18 @@ impl Model {
         self.names.refers.get(name)?.split_once('/')
     }
 
+    pub(crate) fn set_source_forms(&mut self, forms: Arc<SourceForms>) {
+        self.source_forms = forms;
+    }
+
     pub fn build(
         declarations: &Declarations,
-        source_forms: &Arc<[Form]>,
+        source_forms: &Arc<SourceForms>,
         source: &str,
         path: &str,
         globals: &Globals,
     ) -> Self {
-        let forms = source_forms.as_ref();
+        let forms = source_forms.slice();
         let resolved;
         let comment_core_in_project = (!declarations.discarded_comments.is_empty())
             .then(|| globals.project_namespaces.contains("clojure.core"));
