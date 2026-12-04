@@ -130,6 +130,9 @@ fn definition((extern_, span): (&ExternalDeclaration, Span)) -> ExternDefinition
                 scope.shape(),
                 Type::Function(signatures.clone())
             ),
+            None if scope.describes_generated_var() => {
+                format!("{{:macro {} :generated true}}", scope.shape())
+            }
             None => format!("{{:macro {}}}", scope.shape()),
         },
         ExternalDeclaration::Literal(literal) => format!("{{:value {}}}", literal.edn),

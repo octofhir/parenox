@@ -1664,3 +1664,17 @@ sources by their normalized file stem and checks the full path suffix
 within that group. Two 40-edit runs in opposite build order moved median
 edit times from 254 and 257 ms to 126 and 129 ms. The original and edited
 reports matched across both builds, including diagnostic IDs.
+
+Metabase re-exports its Malli-style `defn` and `defn-` macros. Save the
+following extern declarations and add `--externs /path/to/macros.edn` to
+the source command above.
+
+```clojure
+{metabase.util.malli/defn  {:macro :malli-fn-like :generated true}
+ metabase.util.malli/defn- {:macro :malli-fn-like :generated true}}
+```
+
+The checker reached the bodies of 6,201 of the 6,684 declarations. The
+remaining 483 used multiple arities or variadic parameters. Unknown inline
+schemas and expansion effects appear as coverage findings. The source report
+without these externs matched the preceding release, including diagnostic IDs.

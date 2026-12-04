@@ -682,7 +682,7 @@ impl<'model> Checker<'model> {
                 Some(DeclaredValue::Macro(scope)) => {
                     self.withhold_captured_facts(env.inline_functions());
                     self.withhold_literals_after_opaque_form();
-                    return self.macro_scope(scope, &xs[1..], span, env);
+                    return self.macro_scope(scope, &xs[1..], span, env, false);
                 }
                 Some(DeclaredValue::OpaqueMacro) => {
                     return self.unchecked_macro(name, xs[0].span, env);
@@ -796,7 +796,9 @@ impl<'model> Checker<'model> {
                         }
                         return self.unmodeled_jvm_call(None, &xs[1..], span, env);
                     }
-                    if self.model.has_unavailable_value_scope(name, self.globals) {
+                    if self.may_have_generated_local(name)
+                        || self.model.has_unavailable_value_scope(name, self.globals)
+                    {
                         return self.unchecked_external_operator(&xs[0], env);
                     }
                 }

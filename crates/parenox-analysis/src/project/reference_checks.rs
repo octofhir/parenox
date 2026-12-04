@@ -158,8 +158,11 @@ impl ReferenceInputs<'_> {
             &file.forms,
             !self.namespaces.contains_key("clojure.core"),
             |namespace, name| {
-                provider(namespace)
-                    .is_some_and(|(_, declarations)| declarations.source_macro(name, None))
+                provider(namespace).is_some_and(|(file, declarations)| {
+                    declarations.source_macro(name, None)
+                        || (globals.describes_generated_macro(namespace, name)
+                            && !declarations.has_written_var(&file.forms, name))
+                })
             },
             |namespace, name, actual| {
                 let Some((file, declarations)) = provider(namespace) else {

@@ -204,7 +204,6 @@ pub(super) fn function_clause(
     span: Span,
     mode: ClauseMode,
 ) -> Result<Clause<'_>, Box<Diagnostic>> {
-    let check_types = mode.checked();
     let [parameters, body @ ..] = forms else {
         return Err(error(
             "PNX1001",
@@ -219,6 +218,17 @@ pub(super) fn function_clause(
             "Expected a function parameter vector",
         ));
     };
+    function_clause_with_parameters(parameters, params, body, span, mode)
+}
+
+pub(super) fn function_clause_with_parameters<'a>(
+    parameters: &'a Form,
+    params: &'a [Form],
+    body: &'a [Form],
+    span: Span,
+    mode: ClauseMode,
+) -> Result<Clause<'a>, Box<Diagnostic>> {
+    let check_types = mode.checked();
     let (params, rest) = split_rest(params)
         .map_err(|span| error("PNX1001", span, "& requires exactly one rest binding"))?;
     if check_types {

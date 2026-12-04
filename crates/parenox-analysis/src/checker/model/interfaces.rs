@@ -6,7 +6,7 @@ use super::{
     COLLECTION_HELPER_USERS, Contract, DeclaredValue, Function, Globals, LiteralVar, Model, Names,
     SpecConversion, SpecProvider, UncheckedFunction,
     declarations::symbols_match,
-    externs::{ExternalDeclaration, ExternalDeclarations},
+    externs::{ExternalDeclaration, ExternalDeclarations, MacroScope},
 };
 use crate::checker::FunctionCheck;
 use crate::types::{Arity, Type};
@@ -195,6 +195,12 @@ pub(super) fn visible_value<'a>(
     if let Some(declaration) = externs().and_then(|table| table.get(name)) {
         return Some(match declaration {
             ExternalDeclaration::Function(contract) => DeclaredValue::Function(contract),
+            ExternalDeclaration::Macro(MacroScope::MalliFn { .. })
+                if let Some(function) =
+                    source.and_then(|source| source.unchecked_functions.get(name)) =>
+            {
+                DeclaredValue::UncheckedFunction(function)
+            }
             ExternalDeclaration::Macro(scope) => DeclaredValue::Macro(scope),
             ExternalDeclaration::Spec(_) | ExternalDeclaration::PendingSpec(_) => return None,
             ExternalDeclaration::Literal(literal) => DeclaredValue::ExternLiteral(literal),

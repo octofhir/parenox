@@ -305,6 +305,19 @@ impl Globals {
         let (namespace, _) = name.split_once('/')?;
         self.externs.as_ref()?.namespaces.get(namespace)?.get(name)
     }
+
+    pub(crate) fn describes_generated_macro(&self, namespace: &str, name: &str) -> bool {
+        let Some(externs) = self
+            .externs
+            .as_ref()
+            .and_then(|table| table.namespaces.get(namespace))
+        else {
+            return false;
+        };
+        self.has_incomplete_var_inventory(namespace)
+            && matches!(externs.get(&format!("{namespace}/{name}")),
+                Some(ExternalDeclaration::Macro(scope)) if scope.describes_generated_var())
+    }
 }
 
 fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
@@ -444,7 +457,7 @@ impl Model {
                 {
                     return None;
                 }
-                checker.macro_scope(scope, &items[1..], form.span, &super::Env::new());
+                checker.macro_scope(scope, &items[1..], form.span, &super::Env::new(), true);
             }
             Some(DeclaredValue::Function(contract))
                 if !source_macro && !crate::checker::has_evaluated_metadata(form) =>
@@ -858,6 +871,14 @@ impl Model {
 
     pub(super) fn has_unavailable_wildcard_scope(&self, name: &str) -> bool {
         self.unavailable_all_refers && (name == "/" || !name.contains('/'))
+    }
+
+    pub(super) fn names_current_namespace(&self, name: &str) -> bool {
+        if name != "/" && name.contains('/') {
+            self.names.resolve_parts(name).0 == self.namespace()
+        } else {
+            !self.names.refers.contains_key(name)
+        }
     }
 
     pub(super) fn has_unavailable_value_scope(&self, name: &str, globals: &Globals) -> bool {

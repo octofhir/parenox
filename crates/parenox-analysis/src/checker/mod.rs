@@ -695,6 +695,7 @@ struct Checker<'a> {
     callback_depth: usize,
     local_inline_steps: usize,
     macro_scope_depth: usize,
+    unchecked_local_vars: bool,
     throws: Option<Throws>,
 }
 
@@ -730,6 +731,7 @@ impl<'a> Checker<'a> {
             callback_depth: 0,
             local_inline_steps: 0,
             macro_scope_depth: 0,
+            unchecked_local_vars: false,
             throws: None,
         }
     }
@@ -1359,6 +1361,14 @@ impl Checker<'_> {
             if self.model.known_java_member(name, self.globals) {
                 return self.jvm_member_value(name, span, tags);
             }
+            if self.may_have_generated_local(name) {
+                self.error(
+                    "PNX9003",
+                    span,
+                    format!("Local Var {name} is unchecked after opaque top-level forms"),
+                );
+                return Value::new(Type::Unknown);
+            }
             let external = self.model.has_unavailable_value_scope(name, self.globals);
             self.error(
                 if external { "PNX9003" } else { "PNX2304" },
@@ -1371,6 +1381,10 @@ impl Checker<'_> {
             );
             Value::new(Type::Unknown)
         }
+    }
+
+    fn may_have_generated_local(&self, name: &str) -> bool {
+        self.unchecked_local_vars && self.model.names_current_namespace(name)
     }
 
     fn unchecked_runtime_var(&mut self, name: &str, span: Span) -> Value {

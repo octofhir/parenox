@@ -73,6 +73,10 @@ impl ExternalDeclaration {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum MacroScope {
     LetLike(Box<ContractOrigin>),
+    MalliFn {
+        origin: Box<ContractOrigin>,
+        generated: bool,
+    },
     FnLike {
         origin: Box<ContractOrigin>,
         signatures: Option<Arc<[Signature]>>,
@@ -82,13 +86,16 @@ pub(crate) enum MacroScope {
 impl MacroScope {
     pub fn origin(&self) -> &ContractOrigin {
         match self {
-            Self::LetLike(origin) | Self::FnLike { origin, .. } => origin,
+            Self::LetLike(origin) | Self::MalliFn { origin, .. } | Self::FnLike { origin, .. } => {
+                origin
+            }
         }
     }
 
     fn shape(&self) -> &'static str {
         match self {
             Self::LetLike(_) => ":let-like",
+            Self::MalliFn { .. } => ":malli-fn-like",
             Self::FnLike { .. } => ":fn-like",
         }
     }
@@ -96,8 +103,18 @@ impl MacroScope {
     pub(crate) fn signatures(&self) -> Option<&Arc<[Signature]>> {
         match self {
             Self::FnLike { signatures, .. } => signatures.as_ref(),
-            Self::LetLike(_) => None,
+            Self::LetLike(_) | Self::MalliFn { .. } => None,
         }
+    }
+
+    pub(super) fn describes_generated_var(&self) -> bool {
+        matches!(
+            self,
+            Self::MalliFn {
+                generated: true,
+                ..
+            }
+        )
     }
 }
 
@@ -210,7 +227,7 @@ impl Model {
                         model.error(
                             "PNX9001",
                             declaration.span,
-                            "Expected {:value <EDN data>}, {:macro :let-like or :fn-like}, or {:sig [...] :guard [...]}",
+                            "Expected {:value <EDN data>}, a :macro scope, or {:sig [...] :guard [...]}",
                         );
                         None
                     }
@@ -268,6 +285,19 @@ impl Model {
         let shape = field(":macro").and_then(Form::keyword);
         let scope = match (entries.len(), shape, field(":sig")) {
             (2, Some(":let-like"), None) => MacroScope::LetLike(Box::new(origin)),
+            (2, Some(":malli-fn-like"), None) => MacroScope::MalliFn {
+                origin: Box::new(origin),
+                generated: false,
+            },
+            (4, Some(":malli-fn-like"), None)
+                if field(":generated")
+                    .is_some_and(|form| matches!(form.kind, Kind::Bool(true))) =>
+            {
+                MacroScope::MalliFn {
+                    origin: Box::new(origin),
+                    generated: true,
+                }
+            }
             (2, Some(":fn-like"), None) => MacroScope::FnLike {
                 origin: Box::new(origin),
                 signatures: None,
@@ -283,7 +313,7 @@ impl Model {
                 self.error(
                     "PNX9001",
                     span,
-                    "Expected a :let-like or :fn-like macro scope. Only :fn-like accepts :sig",
+                    "Expected a :let-like, :fn-like, or :malli-fn-like macro scope. Only :fn-like accepts :sig",
                 );
                 return None;
             }

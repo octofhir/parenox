@@ -640,6 +640,11 @@ impl Declarations {
         }
     }
 
+    pub(crate) fn has_written_var(&self, forms: &[Form], local: &str) -> bool {
+        self.forward_vars.contains_key(local)
+            || self.source_declarations(forms, local).next().is_some()
+    }
+
     pub(super) fn function_source(&self, index: usize) -> FunctionSource {
         FunctionSource {
             index,

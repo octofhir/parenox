@@ -785,6 +785,16 @@ Add `:sig` to a `:fn-like` extern to check the body against declared
 parameter and return types. The signature describes the function body.
 The report still marks generated definitions and expansion effects as
 unchecked.
+Use `{:macro :malli-fn-like}` for a known top-level function-definition
+macro with Malli-style inline `:-` schemas. The checker supports a single fixed
+parameter vector with primitive schemas, `[:maybe schema]`, and
+`[:or schema ...]`. Registry-dependent schemas and macro expansion
+effects report `PNX9009`. The checker reports `PNX9003` for unresolved
+local Vars in the body when top-level forms leave the namespace inventory
+incomplete.
+Add `:generated true` when the loaded provider generates the macro's Var.
+This contract applies to names whose source Var inventory is incomplete.
+Written source declarations still take precedence.
 
 A `def` initialized by a qualified call to a loaded function can retain
 the declared result type. Arguments can be literals, earlier local vars, or

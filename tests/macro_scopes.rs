@@ -289,6 +289,162 @@ fn a_public_source_macro_can_use_its_declared_lexical_scope() {
 }
 
 #[test]
+fn malli_fn_like_accepts_inline_schemas_and_checks_known_returns() {
+    let external = Source {
+        path: "macros.edn",
+        source: "{malli.experimental/defn {:macro :malli-fn-like}}",
+    };
+    let app = Source {
+        path: "malli_app.clj",
+        source: r#"(ns demo.app (:require [malli.experimental :as mx]))
+(mx/defn label :- :string [text :- :string] text)
+(mx/defn wrong-type :- :string [value :- :int] value)
+(mx/defn wrong-integer-class :- :int [] 1N)
+(mx/defn optional-text :- [:maybe :string]
+  [text :- [:maybe :string]] (when text text))
+(mx/defn copied-registry-value :- :domain/custom [value :- :domain/custom] value)"#,
+    };
+    let mut session = Session::default();
+    let report = session.check_project(&[app], Some(external));
+    let diagnostics = &report.files[0].diagnostics;
+    let mismatches: Vec<_> = diagnostics
+        .iter()
+        .filter(|finding| finding.code == "PNX2322")
+        .map(|finding| &app.source[finding.span.start.offset..finding.span.end.offset])
+        .collect();
+    assert_eq!(mismatches, ["value", "1N"], "{report:#?}");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|finding| finding.code == "PNX9009"
+                && finding.message == "This inline Malli schema is unchecked")
+            .count(),
+        2,
+        "{report:#?}"
+    );
+    assert!(
+        diagnostics.iter().all(|finding| {
+            finding
+                .contract
+                .as_ref()
+                .is_some_and(|origin| origin.name == "malli.experimental/defn")
+        }),
+        "{report:#?}"
+    );
+    let missing = session.check_project(&[app], None);
+    assert!(
+        missing.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code == "PNX9001"),
+        "{missing:#?}"
+    );
+}
+
+#[test]
+fn inline_schema_scope_can_describe_a_generated_macro_in_an_incomplete_provider() {
+    let external = Source {
+        path: "macros.edn",
+        source: "{demo.generated/defn {:macro :malli-fn-like :generated true}}",
+    };
+    let provider = Source {
+        path: "demo/generated.clj",
+        source: "(ns demo.generated (:require [vendor.reexports :as exports]))
+                 (exports/import-vars [vendor.malli defn])",
+    };
+    let consumer = Source {
+        path: "app.clj",
+        source: "(ns app (:require [demo.generated :as m]))
+                 (m/defn broken :- :int [text :- :string] text)
+                 (m/defn caller [text :- :string] (str (broken text) (app/broken text)))",
+    };
+    let mut session = Session::default();
+    let report = session.check_project(&[consumer, provider], Some(external));
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX2322"),
+        "{report:#?}"
+    );
+    let unchecked: Vec<_> = report.files[0]
+        .diagnostics
+        .iter()
+        .filter(|finding| finding.code == "PNX9003")
+        .map(|finding| &consumer.source[finding.span.start.offset..finding.span.end.offset])
+        .collect();
+    assert_eq!(unchecked, ["broken", "app/broken"], "{report:#?}");
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2304"),
+        "{report:#?}"
+    );
+    let plain_scope = Source {
+        source: "{demo.generated/defn {:macro :malli-fn-like}}",
+        ..external
+    };
+    let opaque = session.check_project(&[consumer, provider], Some(plain_scope));
+    assert!(
+        opaque.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2322"),
+        "{opaque:#?}"
+    );
+    let restored = session.check_project(&[consumer, provider], Some(external));
+    assert_eq!(
+        serde_json::to_value(&restored.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&report.files[0].diagnostics).unwrap(),
+    );
+
+    let ordinary = Source {
+        source: "(ns demo.generated (:refer-clojure :exclude [defn])
+                                  (:require [vendor.reexports :as exports]))
+                 (exports/import-vars [vendor.malli something])
+                 (clojure.core/defn defn [& args] args)",
+        ..provider
+    };
+    let report = session.check_project(&[consumer, ordinary], Some(external));
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2322"),
+        "{report:#?}"
+    );
+    let call = Source {
+        source: "(ns app (:require [demo.generated :as m]))
+                 (defn call {:t/sig '[:-> t/any]} [] (m/defn))",
+        ..consumer
+    };
+    let report = session.check_project(&[call, ordinary], Some(external));
+    assert!(
+        report.files[0].diagnostics.iter().any(|finding| {
+            finding.code == "PNX9002"
+                && finding.message == "No checked signature for source function m/defn"
+        }),
+        "{report:#?}"
+    );
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX9009"),
+        "{report:#?}"
+    );
+    let restored = session.check_project(&[consumer, provider], None);
+    assert!(
+        restored.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2322"),
+        "{restored:#?}"
+    );
+}
+
+#[test]
 fn fn_like_macro_checks_top_level_destructured_bodies_with_a_scope_contract() {
     let provider = Source {
         path: "service.clj",

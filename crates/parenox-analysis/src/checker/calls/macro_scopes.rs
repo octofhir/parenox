@@ -1,4 +1,6 @@
 //! Scope descriptions introduce bindings without claiming expansion semantics.
+mod malli;
+
 use crate::Diagnostic;
 use crate::checker::{Checker, Env, Value};
 use crate::checker::{
@@ -20,6 +22,7 @@ impl Checker<'_> {
         args: &[Form],
         span: Span,
         env: &Env,
+        top_level: bool,
     ) -> Value {
         if self.macro_scope_depth >= MAX_MACRO_SCOPE_DEPTH {
             return self.macro_gap(
@@ -30,8 +33,23 @@ impl Checker<'_> {
         }
         match scope {
             MacroScope::LetLike(_) => self.let_like_scope(scope, args, span, env),
+            MacroScope::MalliFn { .. } if top_level => {
+                self.malli_fn_like_scope(scope, args, span, env)
+            }
+            MacroScope::MalliFn { .. } => self.macro_gap(
+                scope,
+                span,
+                "Malli function scope requires a top-level declaration",
+            ),
             MacroScope::FnLike { .. } => self.fn_like_scope(scope, args, span, env),
         }
+    }
+
+    fn lexical_macro_body(&self) -> Checker<'_> {
+        let mut checker = Checker::new(self.model, self.globals, self.source);
+        checker.macro_scope_depth = self.macro_scope_depth + 1;
+        checker.unchecked_local_vars = self.unchecked_local_vars;
+        checker
     }
 
     fn let_like_scope(
@@ -76,8 +94,7 @@ impl Checker<'_> {
 
         // Speculative traversal reuses the usual lexical rules, but must not
         // affect the caller's effects, recur targets or inference budgets.
-        let mut lexical = Checker::new(self.model, self.globals, self.source);
-        lexical.macro_scope_depth = self.macro_scope_depth + 1;
+        let mut lexical = self.lexical_macro_body();
         let mut local = env.clone();
         for [binding, init] in pairs {
             lexical.infer_path(init, &local, false, false);
@@ -121,8 +138,7 @@ impl Checker<'_> {
                 "The :fn-like macro's parameters or body are invalid",
             );
         };
-        let mut lexical = Checker::new(self.model, self.globals, self.source);
-        lexical.macro_scope_depth = self.macro_scope_depth + 1;
+        let mut lexical = self.lexical_macro_body();
         let signatures = scope.signatures();
         for (arity, clause) in &clauses {
             if let Some(signatures) = signatures {
