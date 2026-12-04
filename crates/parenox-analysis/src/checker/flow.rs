@@ -7,7 +7,7 @@ mod spec_guards;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-pub(super) use comparisons::CountConstraint;
+pub(super) use comparisons::ComparisonConstraint;
 pub(super) use selectors::{narrow_literal, refine_owner};
 
 use super::bindings::{dotted_binding_error, raw_local_symbol};
@@ -1340,7 +1340,7 @@ impl Checker<'_> {
         if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
-            .or_else(|| self.count_result_guard(form, env))
+            .or_else(|| self.comparison_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
             .or_else(|| self.unary_predicate_guard(form, env))
         {
@@ -1424,7 +1424,7 @@ impl Checker<'_> {
         } else if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
-            .or_else(|| self.count_result_guard(form, env))
+            .or_else(|| self.comparison_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
             .or_else(|| self.unary_predicate_guard(form, env))
         {
@@ -1508,7 +1508,7 @@ impl Checker<'_> {
                     });
                 }
             }
-            ResultGuard::Count {
+            ResultGuard::Comparison {
                 subject,
                 constraint,
             } => {

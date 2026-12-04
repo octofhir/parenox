@@ -12,22 +12,33 @@ enum Comparison {
     AtLeast,
 }
 
-struct CountTest<'form> {
+struct ComparisonTest<'form> {
     subject: &'form Form,
-    constraint: CountConstraint,
+    constraint: ComparisonConstraint,
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::checker) struct CountConstraint {
+pub(in crate::checker) struct ComparisonConstraint {
     comparison: Comparison,
     number: i64,
-    negated: bool,
+    kind: ComparisonKind,
 }
 
-impl CountConstraint {
+#[derive(Clone, Copy)]
+enum ComparisonKind {
+    Count { negated: bool },
+    Integer,
+}
+
+impl ComparisonConstraint {
     pub(super) fn refine(&self, ty: &Type, truth: bool) -> Type {
-        self.comparison
-            .refine_count(ty, self.number, truth != self.negated)
+        match self.kind {
+            ComparisonKind::Count { negated } => {
+                self.comparison
+                    .refine_count(ty, self.number, truth != negated)
+            }
+            ComparisonKind::Integer => self.comparison.refine_integer(ty, self.number, truth),
+        }
     }
 }
 
@@ -181,7 +192,7 @@ impl Checker<'_> {
         true
     }
 
-    pub(super) fn count_result_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+    pub(super) fn comparison_result_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
         let Kind::List(items) = &form.kind else {
             return None;
         };
@@ -190,13 +201,22 @@ impl Checker<'_> {
         };
         if !matches!(
             (&left.kind, &right.kind),
-            (Kind::Number, Kind::List(_)) | (Kind::List(_), Kind::Number)
+            (Kind::Number, _) | (_, Kind::Number)
         ) {
             return None;
         }
         let operation = self.unshadowed_operation(head, env)?;
-        let test = self.count_test(head.symbol()?, &operation, &items[1..], env)?;
-        Some(ResultGuard::Count {
+        let comparison = Comparison::core(&operation)?;
+        let spelling = head.symbol()?;
+        if !self.model.can_use_standard_core(spelling, self.globals) {
+            return None;
+        }
+        let test = match self.count_test(spelling, &operation, &items[1..], env) {
+            Some(test) => test,
+            None if matches!(comparison, Comparison::Equal) => return None,
+            None => self.integer_test(comparison, left, right)?,
+        };
+        Some(ResultGuard::Comparison {
             subject: self.selector(test.subject, env)?,
             constraint: test.constraint,
         })
@@ -237,18 +257,36 @@ impl Checker<'_> {
         // A true comparison chain proves each adjacent pair. A false chain
         // with more than two operands doesn't identify the failing pair.
         for [left, right] in operands.array_windows() {
-            let test = Type::written_long(right, self.source)
-                .map(|literal| (left, literal, comparison))
-                .or_else(|| {
-                    Type::written_long(left, self.source)
-                        .map(|literal| (right, literal, comparison.reversed()))
-                });
-            if let Some((subject, literal, comparison)) = test {
-                self.narrow_subject(subject, env, |ty| {
-                    comparison.refine_integer(ty, literal, truth)
-                });
+            if let Some(test) = self.integer_test(comparison, left, right) {
+                self.narrow_subject(test.subject, env, |ty| test.constraint.refine(ty, truth));
             }
         }
+    }
+
+    fn integer_test<'form>(
+        &self,
+        comparison: Comparison,
+        left: &'form Form,
+        right: &'form Form,
+    ) -> Option<ComparisonTest<'form>> {
+        let (subject, number, comparison) =
+            if let Some(number) = Type::written_long(right, self.source) {
+                (left, number, comparison)
+            } else {
+                (
+                    right,
+                    Type::written_long(left, self.source)?,
+                    comparison.reversed(),
+                )
+            };
+        Some(ComparisonTest {
+            subject,
+            constraint: ComparisonConstraint {
+                comparison,
+                number,
+                kind: ComparisonKind::Integer,
+            },
+        })
     }
 
     fn count_test<'form>(
@@ -257,7 +295,7 @@ impl Checker<'_> {
         operation: &str,
         operands: &'form [Form],
         env: &Env,
-    ) -> Option<CountTest<'form>> {
+    ) -> Option<ComparisonTest<'form>> {
         let comparison = Comparison::core(operation)?;
         let [left, right] = operands else {
             return None;
@@ -285,12 +323,14 @@ impl Checker<'_> {
         let NumericLiteral::Integer(number) = classify_number(token) else {
             return None;
         };
-        Some(CountTest {
+        Some(ComparisonTest {
             subject,
-            constraint: CountConstraint {
+            constraint: ComparisonConstraint {
                 comparison,
                 number,
-                negated: operation == "clojure.core/not=",
+                kind: ComparisonKind::Count {
+                    negated: operation == "clojure.core/not=",
+                },
             },
         })
     }

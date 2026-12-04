@@ -1063,6 +1063,8 @@ For JVM strings, these comparisons can also constrain the UTF-16 length.
 The bounds apply to indexed reads and to the supported String methods.
 A proved in-bounds `charAt` adds no bounds exception to its enclosing
 `try`.
+Saved binary order comparisons with an integer literal also keep the tested
+range for fixed-precision integers in the JVM int domain.
 A missing key is not a present nil or false. `get` and map
 destructuring defaults apply only to absence, and their default expressions
 are evaluated eagerly. Clojure 1.13 checked lookups such as `req!`,

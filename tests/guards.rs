@@ -221,6 +221,35 @@ fn a_replaced_scalar_predicate_drops_its_saved_refinement() {
 }
 
 #[test]
+fn saved_binary_integer_tests_refine_both_ranges_and_array_indices() {
+    let source = r#"
+(ns demo (:require [clojure.spec.alpha :as s]))
+(defn low {:t/sig '[(s/int-in 0 2) :-> #{:low}]} [index] :low)
+(defn high {:t/sig '[(s/int-in 2 4) :-> #{:high}]} [index] :high)
+(defn classify {:t/sig '[(s/int-in 0 4) :-> #{:low :high}]} [index]
+  (let [low? (> 2 index) selected? low?]
+    (if (false? selected?) (high index) (low index))))
+(defn array-read {:t/sig '[(s/int-in -1 3) :-> (s/nilable int?)]} [index]
+  (let [in-bounds? (and (<= 0 index) (< index 2))]
+    (if in-bounds? (aget (int-array [10 20]) index) nil)))
+(defn shadowed {:t/sig '[(s/int-in 0 4) :-> #{:low :high}]} [index]
+  (let [low? (< index 2) index 3]
+    (if low? (low index) :high)))
+"#;
+    let report = Session::default().check("saved_bounds.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "index"
+    );
+    assert_eq!(finding.span.start.line, 13);
+}
+
+#[test]
 fn bindings_are_scoped_and_the_initializer_is_checked_once() {
     for body in [
         "(defn f {:t/sig '[:-> number?]} [] (let [x 1] (if-let [x false] x x)))",
