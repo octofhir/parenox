@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use parenox_analysis::{Report, Session, Source};
 
 const VENDOR: Source = Source {
@@ -256,6 +258,79 @@ fn a_warm_extern_edit_rechecks_an_unchanged_deftest() {
     assert_eq!(app_report(&warm).diagnostics[0].id, finding.id, "{warm:#?}");
     let restored = session.check_project_with_externs(&[app], &[accepts_nil]);
     assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
+fn an_unreported_test_sees_a_provider_change_when_selected_again() {
+    let app = Source {
+        path: "app_test.clj",
+        source: r#"
+(ns demo.checked-test (:require [clojure.test :as t] [vendor :as v] [clojure.string :as s]))
+(t/deftest report-when-selected (t/is (= "label" (s/trim (v/value)))))
+"#,
+    };
+    let vendor = Source {
+        path: "vendor.clj",
+        source: "(ns vendor) (defn value {:t/sig '[:-> string?]} [] \"label\")",
+    };
+    let changed = Source {
+        source: "(ns vendor) (defn value {:t/sig '[:-> integer?]} [] 42)",
+        ..vendor
+    };
+    let app_only = BTreeSet::from([app.path]);
+    let vendor_only = BTreeSet::from([vendor.path]);
+    let mut session = Session::default();
+
+    let checked = session.check_project_documents(&[app, vendor], &[], &app_only);
+    assert!(checked.ok && checked.complete, "{checked:#?}");
+    let checked = session.check_project_documents(&[app, changed], &[], &vendor_only);
+    assert!(checked.ok && checked.complete, "{checked:#?}");
+    assert_eq!(checked.files[0].path, vendor.path);
+    let checked = session.check_project_documents(&[app, changed], &[], &app_only);
+    let report = app_report(&checked);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{checked:#?}");
+    };
+    assert!(report.complete, "{checked:#?}");
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &app.source[finding.span.start.offset..finding.span.end.offset],
+        "(v/value)"
+    );
+}
+
+#[test]
+fn edits_to_assertion_dispatch_override_a_cached_test_result() {
+    let app = Source {
+        path: "app_test.clj",
+        source: r#"
+(ns demo.checked-test (:require [clojure.test :as t] [vendor :as v] [demo.extension]))
+(t/deftest assertion-dispatch (t/is (= "label" (v/label nil))))
+"#,
+    };
+    let builtins = Source {
+        path: "demo/extension.clj",
+        source: "(ns demo.extension (:require [clojure.test :as t]))",
+    };
+    let extension = Source {
+        source: "(ns demo.extension (:require [clojure.test :as t]))
+(defmethod t/assert-expr '= [message form] nil)",
+        ..builtins
+    };
+    let mut session = Session::default();
+    for (dispatch, complete, code) in [
+        (builtins, true, "PNX2322"),
+        (extension, false, "PNX9001"),
+        (builtins, true, "PNX2322"),
+    ] {
+        let checked = session.check_project_with_externs(&[app, dispatch], &[VENDOR]);
+        let report = app_report(&checked);
+        assert_eq!(report.complete, complete, "{checked:#?}");
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{checked:#?}");
+        };
+        assert_eq!(finding.code, code, "{checked:#?}");
+    }
 }
 
 #[test]

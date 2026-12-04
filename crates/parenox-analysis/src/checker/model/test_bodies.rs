@@ -5,6 +5,7 @@ use super::{
     Declarations, Globals, Model,
     declarations::{static_namespace_prelude, symbols_match},
     require::known_core_var,
+    source_exports::{BodyInputChanges, SourceReads},
 };
 use crate::Diagnostic;
 use crate::checker::{
@@ -19,21 +20,69 @@ struct TestBody {
     reaches_next: bool,
 }
 
+pub(crate) struct CheckedTestBodies {
+    offsets: BTreeSet<usize>,
+    diagnostics: Vec<Diagnostic>,
+    published_sources: SourceReads,
+}
+
+impl CheckedTestBodies {
+    pub(crate) fn new(
+        declarations: &Declarations,
+        forms: &[Form],
+        model: &Model,
+        globals: &mut Globals,
+        source: &str,
+    ) -> Self {
+        let ((offsets, diagnostics), published_sources) = globals.record_source_reads(|globals| {
+            declarations.check_test_bodies(forms, model, globals, source)
+        });
+        Self {
+            offsets,
+            diagnostics,
+            published_sources,
+        }
+    }
+
+    pub(crate) fn invalidated_by(&self, changes: &BodyInputChanges) -> bool {
+        changes.invalidates(&self.published_sources)
+    }
+
+    pub(crate) fn covers(&self, offset: usize) -> bool {
+        self.offsets.contains(&offset)
+    }
+
+    pub(crate) fn append_diagnostics(&self, report: &mut Vec<Diagnostic>) {
+        let reference_findings = report.len();
+        for finding in &self.diagnostics {
+            if !report[..reference_findings]
+                .iter()
+                .any(|prior| prior.code == finding.code && prior.span == finding.span)
+            {
+                report.push(finding.clone());
+            }
+        }
+    }
+}
+
 impl Declarations {
-    pub(crate) fn check_test_bodies(
+    pub(crate) fn has_test_declarations(&self) -> bool {
+        !self.test_forms.is_empty()
+    }
+
+    fn check_test_bodies(
         &self,
         forms: &[Form],
         model: &Model,
         globals: &Globals,
         source: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> BTreeSet<usize> {
+    ) -> (BTreeSet<usize>, Vec<Diagnostic>) {
         let mut checked = BTreeSet::new();
-        if self.test_forms.is_empty()
-            || !forms.first().is_some_and(static_namespace_prelude)
+        let mut diagnostics = Vec::new();
+        if !forms.first().is_some_and(static_namespace_prelude)
             || self.all_refers.iter().any(|name| name != "clojure.test")
         {
-            return checked;
+            return (checked, diagnostics);
         }
         let shadowed = self.top_level_names(forms);
         let mut test_names = BTreeSet::new();
@@ -72,7 +121,6 @@ impl Declarations {
                 }))
             .then_some(form.span.start.offset)
         });
-        let reference_findings = diagnostics.len();
         for (form, name, body) in self.test_declarations(forms) {
             let Kind::List(items) = &form.kind else {
                 continue;
@@ -124,17 +172,14 @@ impl Declarations {
             if covered {
                 checked.insert(head.span.start.offset);
             }
-            for item in checker.diagnostics {
-                if (covered || matches!(item.code.as_str(), "PNX2322" | "PNX2801"))
-                    && !diagnostics[..reference_findings]
-                        .iter()
-                        .any(|prior| prior.code == item.code && prior.span == item.span)
-                {
-                    diagnostics.push(item);
-                }
-            }
+            diagnostics.extend(
+                checker
+                    .diagnostics
+                    .into_iter()
+                    .filter(|item| covered || matches!(item.code.as_str(), "PNX2322" | "PNX2801")),
+            );
         }
-        checked
+        (checked, diagnostics)
     }
 }
 

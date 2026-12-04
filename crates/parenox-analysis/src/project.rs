@@ -25,8 +25,9 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::checker::{
-    BodyInputChanges, CheckedCall, Declarations, ExternCache, FunctionCheck, Globals, InterfaceKey,
-    Model, ProjectCall, RuntimeLoads, SpecCache, SpecFingerprint, SpecSource, UnannotatedBodies,
+    BodyInputChanges, CheckedCall, CheckedTestBodies, Declarations, ExternCache, FunctionCheck,
+    Globals, InterfaceKey, Model, ProjectCall, RuntimeLoads, SpecCache, SpecFingerprint,
+    SpecSource, UnannotatedBodies,
 };
 use crate::reader::{self, Form, Position, Span};
 use crate::suppressions::{MARKER, Suppressions, apply_project};
@@ -142,6 +143,7 @@ struct FileCache {
     functions: BTreeMap<String, CheckedFunction>,
     partial_diagnostics: Option<Vec<Diagnostic>>,
     unannotated_bodies: Option<UnannotatedBodies>,
+    test_bodies: Option<CheckedTestBodies>,
 }
 
 type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
@@ -216,6 +218,7 @@ impl FileCache {
         self.declarations = Some(declarations);
         self.model = None;
         self.unannotated_bodies = None;
+        self.test_bodies = None;
         self.known_var_surface.take();
         self.static_macro_surface.take();
     }
@@ -238,6 +241,7 @@ impl FileCache {
         self.model = None;
         self.partial_diagnostics = None;
         self.unannotated_bodies = None;
+        self.test_bodies = None;
         self.parse_error = None;
         self.editor_syntax = None;
         self.suppressions = Suppressions::default();
@@ -682,7 +686,7 @@ impl Session {
         let previous = self
             .query_globals
             .take()
-            .filter(|_| self.check_unannotated && matches!(mode, SnapshotMode::Check { .. }));
+            .filter(|_| matches!(mode, SnapshotMode::Check { .. }));
         self.snapshot += 1;
         let count = sources.len();
         let checked_end = count + externs.len();
@@ -1026,6 +1030,7 @@ impl Session {
                         .is_none_or(|model| !model.refresh_external_inputs(&globals))
                     {
                         cache.unannotated_bodies = None;
+                        cache.test_bodies = None;
                         cache.model = Some(Model::build(
                             declarations,
                             &cache.forms,
@@ -1057,18 +1062,50 @@ impl Session {
             } else {
                 BTreeMap::new()
             };
-        let mut top_level_calls = BTreeMap::new();
-        let mut checked_tests = BTreeMap::new();
-        if matches!(mode, SnapshotMode::Check { .. }) {
-            let standard_test = !namespaces.contains_key("clojure.test");
-            let standard_assertions = standard_test
-                && !namespaces.contains_key("clojure.core")
-                && !entries[..count].iter().any(|(_, cache)| {
-                    cache
-                        .declarations
-                        .as_ref()
-                        .is_some_and(|item| item.refers_to_assert_expr)
+        if self.check_unannotated
+            || entries.iter().any(|(_, cache)| cache.test_bodies.is_some())
+            || self.files.values().any(|cache| cache.test_bodies.is_some())
+        {
+            let changes = previous
+                .as_deref()
+                .map_or_else(BodyInputChanges::all, |before| {
+                    globals.body_input_changes(before)
                 });
+            if !changes.is_empty() {
+                // Results from unreported or temporarily absent files may be
+                // used by a later check, after the input change is no longer new.
+                for cache in self
+                    .files
+                    .values_mut()
+                    .chain(entries.iter_mut().map(|(_, cache)| cache))
+                {
+                    if let Some(bodies) = &mut cache.unannotated_bodies {
+                        bodies.invalidate(&changes);
+                    }
+                    if cache
+                        .test_bodies
+                        .as_ref()
+                        .is_some_and(|tests| tests.invalidated_by(&changes))
+                    {
+                        cache.test_bodies = None;
+                    }
+                }
+            }
+        }
+        drop(previous);
+        let mut top_level_calls = BTreeMap::new();
+        let check_sources = matches!(mode, SnapshotMode::Check { .. });
+        let standard_test = !namespaces.contains_key("clojure.test");
+        let standard_assertions = check_sources
+            && standard_test
+            && !namespaces.contains_key("clojure.core")
+            && !entries[..count].iter().any(|(_, cache)| {
+                cache
+                    .declarations
+                    .as_ref()
+                    .is_some_and(|item| item.refers_to_assert_expr)
+            });
+        if check_sources {
             let provider = |namespace: &str| {
                 let &index = namespaces.get(namespace)?;
                 let (_, file) = &entries[index];
@@ -1155,42 +1192,11 @@ impl Session {
                                 )
                             },
                         ));
-                    if standard_assertions {
-                        let tests = declarations.check_test_bodies(
-                            &file.forms,
-                            model,
-                            &globals,
-                            source.source,
-                            &mut reports[index].diagnostics,
-                        );
-                        if !tests.is_empty() {
-                            checked_tests.insert(index, tests);
-                        }
-                    }
                 }
             }
         }
         let core_in_extern_surface =
             mode == SnapshotMode::ExternSurface && namespaces.contains_key("clojure.core");
-        if self.check_unannotated {
-            let changes = previous
-                .as_deref()
-                .map_or_else(BodyInputChanges::all, |before| {
-                    globals.body_input_changes(before)
-                });
-            if !changes.is_empty() {
-                // Invalidate even files not reported by this check and files
-                // currently absent from the snapshot that may later reappear.
-                for checked in self
-                    .files
-                    .values_mut()
-                    .chain(entries.iter_mut().map(|(_, cache)| cache))
-                    .filter_map(|cache| cache.unannotated_bodies.as_mut())
-                {
-                    checked.invalidate(&changes);
-                }
-            }
-        }
         let mut totals = Stats::default();
         let mut report_ordinals = BTreeMap::<&str, usize>::new();
         for (index, (source, mut cache)) in entries.into_iter().enumerate() {
@@ -1202,6 +1208,25 @@ impl Session {
                 self.files.insert(source.path.into(), cache);
                 continue;
             }
+            let tests = if standard_assertions
+                && index < count
+                && let (Some(declarations), Some(model)) = (&cache.declarations, &cache.model)
+                && declarations.has_test_declarations()
+            {
+                let tests = cache.test_bodies.get_or_insert_with(|| {
+                    CheckedTestBodies::new(
+                        declarations,
+                        &cache.forms,
+                        model,
+                        &mut globals,
+                        source.source,
+                    )
+                });
+                tests.append_diagnostics(&mut report.diagnostics);
+                Some(&*tests)
+            } else {
+                None
+            };
             let specs_only = mode == SnapshotMode::ExternSurface && index < count;
             if specs_only {
                 if let Some(declarations) = &cache.declarations {
@@ -1224,7 +1249,6 @@ impl Session {
                     report.diagnostics.extend(diagnostics.iter().cloned());
                 }
                 let calls = top_level_calls.get(&index);
-                let tests = checked_tests.get(&index);
                 let methods = if matches!(mode, SnapshotMode::Check { .. }) && index < count {
                     cache.declarations.as_ref().map(|declarations| {
                         model.check_method_bodies(declarations, source.source, &globals)
@@ -1265,7 +1289,7 @@ impl Session {
                             return None;
                         }
                         if diagnostic.code == "PNX9001" {
-                            if tests.is_some_and(|tests| tests.contains(&offset)) {
+                            if tests.is_some_and(|tests| tests.covers(offset)) {
                                 return None;
                             }
                             if calls.is_some_and(|calls| calls.contains_key(&offset)) {

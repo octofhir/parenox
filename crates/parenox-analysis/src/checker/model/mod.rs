@@ -44,6 +44,7 @@ pub(crate) use specs::{
     GuardedMapProjection, MapFieldConversion, SpecCache, SpecConversion, SpecFingerprint,
     SpecProvider, SpecSource, StructuredConversion,
 };
+pub(crate) use test_bodies::CheckedTestBodies;
 use vars::{CapturedInitializer, LiteralVar};
 
 use crate::reader::{Form, Kind, Span};
@@ -156,8 +157,8 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
-    /// Full body checks track reads of source exports. Other changes still
-    /// invalidate all unannotated bodies.
+    /// Body checks track reads of source exports. Other changes invalidate
+    /// every result from the earlier snapshot.
     pub(crate) fn body_input_changes(&self, before: &Self) -> BodyInputChanges {
         let Self {
             java,

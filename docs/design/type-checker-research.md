@@ -1413,3 +1413,19 @@ local use. Both pinned projects kept the same findings and function
 coverage in 40 alternating release runs. Median analyzer time moved
 from 157.94 to 161.20 ms on Clojure LSP and from 111.79 to 112.66 ms
 on Malli.
+
+## Reusing assertion checks across project snapshots
+
+Each checked test file retains its assertion findings, checked offsets,
+and the published Vars read while checking. A source or model change
+invalidates the file. An edit to an exported Var invalidates results for
+files that read it, including files outside the current editor selection.
+The checker still applies the current assertion dispatch rules and deduplicates
+findings against the current source reference pass when building a report.
+
+A synthetic project with 128 namespaces and 4,096 test bodies took
+40.60 ms before and 6.77 ms after for a warm check. Changing an unrelated
+Var took 40.39 and 6.91 ms. Changing a Var used by 16 test namespaces took
+41.28 and 12.60 ms. Cold checks took 50.23 and 56.82 ms. These are medians
+of five alternating release runs of 21 snapshots per scenario. Diagnostic
+reports, including occurrence IDs, matched after removing timing and counters.

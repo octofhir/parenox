@@ -17,10 +17,10 @@ mod recur;
 use env::Env;
 use exceptions::Throws;
 pub(crate) use model::{
-    BodyInputChanges, Contract, Declarations, DocumentReferences, EncodeError, ExternCache,
-    Globals, InterfaceKey, Model, ProjectCall, RuntimeLoads, ScopedReference, SnapshotWriter,
-    SpecCache, SpecConversion, SpecFingerprint, SpecSource, UnannotatedBodies, bare_dotted_name,
-    java_type_tag_at,
+    BodyInputChanges, CheckedTestBodies, Contract, Declarations, DocumentReferences, EncodeError,
+    ExternCache, Globals, InterfaceKey, Model, ProjectCall, RuntimeLoads, ScopedReference,
+    SnapshotWriter, SpecCache, SpecConversion, SpecFingerprint, SpecSource, UnannotatedBodies,
+    bare_dotted_name, java_type_tag_at,
 };
 use model::{DeclaredValue, Function, VerifiedGuard};
 pub(crate) use queries::CheckedCall;
