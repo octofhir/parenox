@@ -75,6 +75,7 @@ const CORE_GENSYM: &str = "clojure.core/gensym";
 const CORE_QUALIFIED_KEYWORD: &str = "clojure.core/qualified-keyword?";
 const CORE_QUALIFIED_IDENT: &str = "clojure.core/qualified-ident?";
 pub(super) const CORE_FORMAT: &str = "clojure.core/format";
+pub(super) const CORE_INSTANCE: &str = "clojure.core/instance?";
 
 fn inferred_function_result(
     mut result: Value,
@@ -102,6 +103,26 @@ pub(super) fn first_class_builtin(name: &str) -> Option<Value> {
     static SET: OnceLock<Value> = OnceLock::new();
     static KEYWORD: OnceLock<Value> = OnceLock::new();
     static SYMBOL: OnceLock<Value> = OnceLock::new();
+    static INSTANCE: OnceLock<Value> = OnceLock::new();
+    if name == CORE_INSTANCE {
+        return Some(
+            INSTANCE
+                .get_or_init(|| Value {
+                    contract: Some(Arc::new(ContractOrigin::builtin(CORE_INSTANCE))),
+                    ..Value::new(Type::Function(
+                        [Signature {
+                            args: vec![Type::JvmClass, Type::Any],
+                            rest: None,
+                            ret: Type::Boolean,
+                            parameters: None,
+                            nil_preserving: false,
+                        }]
+                        .into(),
+                    ))
+                })
+                .clone(),
+        );
+    }
     if name == CORE_SET {
         return Some(
             SET.get_or_init(|| Value {
@@ -1849,6 +1870,10 @@ impl<'model> Checker<'model> {
         if let Some(adapter) = SequenceAdapter::for_name(name) {
             return self.sequence_adapter(name, adapter, &args[0]);
         }
+        if name == CORE_INSTANCE {
+            let operand = written.map(|call| (&call.operands[0], call.env));
+            return self.instance_of(&args[0], &args[1].0, operand);
+        }
         if let Some(part) = IdentifierPart::for_name(name) {
             if self.globals.project_namespaces.contains("clojure.core") {
                 return self
@@ -2323,6 +2348,7 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/split-at"
         | "clojure.core/take-last"
         | "clojure.lang.MapEntry/create"
+        | CORE_INSTANCE
         | "clojure.core/find"
         | "clojure.core/select-keys"
         | "clojure.string/starts-with?"
@@ -2521,6 +2547,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/long"
             | "clojure.core/str"
             | CORE_FORMAT
+            | CORE_INSTANCE
             | "clojure.core/name"
             | "clojure.core/namespace"
             | CORE_KEYWORD

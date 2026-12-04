@@ -1337,6 +1337,9 @@ Default JVM classes and supported Clojure interfaces such as
 `clojure.lang.IRecord` and `clojure.lang.IDeref` have type `java.lang.Class`
 when used as values. Class values from other imports may require the
 runtime classpath and report incomplete analysis.
+The standard `instance?` expects a non-nil `java.lang.Class` as its
+first argument. A nil object returns false. The checker can also prove
+results for recognized literal class names and known JVM object types.
 The standard `prefer-method` requires a JVM multimethod as its first
 argument and returns that multimethod. The checker recognizes stable
 source `defmulti` definitions and built-in multimethods such as
@@ -1689,8 +1692,8 @@ substitutes each row into the assertion template and reports operand errors at t
 original row values. Templates can contain scalar forms, lists, vectors,
 and quotes with simple symbol parameters. Map and set templates and tables
 that exceed the checker's expansion limits retain a coverage gap.
-Modeled assertions include scalar literals, selected core predicates, and
-`thrown?` with a recognized JVM exception class. Operands use the same
+Modeled assertions include scalar literals, selected core predicates,
+`instance?`, and `thrown?` with a recognized JVM exception class. Operands use the same
 contracts and source diagnostics as checked function bodies. A single
 expression that is proved to fail with the expected exception can omit the
 corresponding type or bounds diagnostic. The runtime test command reports

@@ -3,6 +3,7 @@ mod bytecode;
 mod compound;
 mod overload;
 mod sequence_adapters;
+mod type_tests;
 
 pub(super) use bytecode::result_type as descriptor_runtime_type;
 pub(super) use sequence_adapters::SequenceAdapter;

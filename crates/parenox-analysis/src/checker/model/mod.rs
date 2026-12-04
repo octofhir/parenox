@@ -350,6 +350,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "with-open"
                 | "nil?"
                 | "some?"
+                | "instance?"
                 | "map"
                 | "vector"
         ) | ("clojure.string", "split")

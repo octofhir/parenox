@@ -11,9 +11,9 @@ use super::{
 use crate::Diagnostic;
 use crate::checker::{
     Checker, Env, Value,
-    calls::{call_returns, is_modeled_call},
+    calls::{CORE_INSTANCE, call_returns, is_modeled_call},
 };
-use crate::reader::{Form, Kind};
+use crate::reader::{Form, Kind, Span};
 use crate::types::Type;
 
 struct TestBody {
@@ -311,11 +311,26 @@ impl Checker<'_> {
         };
         // assert-expr dispatches on the written symbol before resolving
         // lexical bindings in the resulting expression.
-        if head.symbol() == Some("thrown?") {
-            return match args {
-                [class, body @ ..] => self.check_expected_exception(class, body, env),
-                _ => false,
-            };
+        match head.symbol() {
+            Some("thrown?") => {
+                return match args {
+                    [class, body @ ..] => self.check_expected_exception(class, body, env),
+                    _ => false,
+                };
+            }
+            Some("instance?") => {
+                let Some(args) = args.get(..2) else {
+                    return false;
+                };
+                // The stock method evaluates the first two operands and
+                // calls the qualified core function on the resulting locals.
+                let operator = Form {
+                    kind: Kind::Symbol(CORE_INSTANCE.into()),
+                    span: head.span,
+                };
+                return self.check_test_predicate(&operator, args, form.span, env);
+            }
+            _ => {}
         }
         if head.symbol().is_some_and(|name| env.contains_key(name)) {
             return false;
@@ -324,11 +339,15 @@ impl Checker<'_> {
             trusted_name(self.model, shadowed, head),
             Some((
                 "clojure.core",
-                "=" | "nil?" | "some?" | "true?" | "false?" | "not"
+                "=" | "nil?" | "some?" | "true?" | "false?" | "not" | "instance?"
             ))
         ) {
             return false;
         }
+        self.check_test_predicate(head, args, form.span, env)
+    }
+
+    fn check_test_predicate(&mut self, head: &Form, args: &[Form], span: Span, env: &Env) -> bool {
         // Standard assert-expr evaluates predicate arguments once, then applies
         // the predicate. Its truth value belongs to the test runner.
         let callable = self.prepare_callable(head, env);
@@ -337,7 +356,7 @@ impl Checker<'_> {
             .iter()
             .all(|(value, _)| value.is_rejected() || !value.known.contains_unknown());
         let invoked = call_returns(&args);
-        self.call_prepared(&callable, args, form.span, env, invoked);
+        self.call_prepared(&callable, args, span, env, invoked);
         covered
     }
 
