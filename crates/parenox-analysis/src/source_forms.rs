@@ -49,19 +49,28 @@ impl SourceForms {
     }
 
     pub(crate) fn slice(&self) -> &[Form] {
-        self.forms.get_or_init(|| {
-            if let Some(packed) = &self.packed {
-                return packed.unpack();
-            }
-            let Some((source, conditionals)) = &self.deferred else {
-                return Box::default();
-            };
-            let (mut read, error) = reader::read_for_check_recovering(source, *conditionals, None);
-            assert!(error.is_none(), "previously parsed source revision");
-            Declarations::restore_source_forms(source, &mut read)
-                .expect("previously resolved source");
-            read.forms.into_boxed_slice()
-        })
+        self.forms.get_or_init(|| self.restore())
+    }
+
+    /// Visit an existing tree or restore it for the lifetime of the traversal.
+    pub(crate) fn with_slice<T>(&self, visit: impl FnOnce(&[Form]) -> T) -> T {
+        match self.forms.get() {
+            Some(forms) => visit(forms),
+            None => visit(&self.restore()),
+        }
+    }
+
+    fn restore(&self) -> Box<[Form]> {
+        if let Some(packed) = &self.packed {
+            return packed.unpack();
+        }
+        let Some((source, conditionals)) = &self.deferred else {
+            return Box::default();
+        };
+        let (mut read, error) = reader::read_for_check_recovering(source, *conditionals, None);
+        assert!(error.is_none(), "previously parsed source revision");
+        Declarations::restore_source_forms(source, &mut read).expect("previously resolved source");
+        read.forms.into_boxed_slice()
     }
 }
 

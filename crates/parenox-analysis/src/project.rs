@@ -636,6 +636,7 @@ pub struct Session {
     specs: SpecCache,
     externs: ExternCache,
     query_globals: Option<Arc<Globals>>,
+    navigation_namespaces: OnceLock<BTreeMap<Box<str>, Option<Box<str>>>>,
     snapshot: u64,
 }
 
@@ -700,6 +701,7 @@ impl Session {
 
     /// Discard cached data for a path. The next check uses the supplied source.
     pub fn forget_file(&mut self, path: &str) {
+        self.navigation_namespaces.take();
         self.files.remove(path);
     }
 
@@ -940,6 +942,7 @@ impl Session {
             .take()
             .filter(|_| matches!(mode, SnapshotMode::Check { .. }));
         self.snapshot += 1;
+        self.navigation_namespaces.take();
         let count = sources.len();
         let checked_end = count + externs.len();
         let mut entries: Vec<_> = sources
@@ -1738,6 +1741,108 @@ fn diagnostic_order(a: &Diagnostic, b: &Diagnostic) -> std::cmp::Ordering {
 mod tests {
     use super::{Session, SnapshotMode, Source};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn reference_search_keeps_closed_callers_unloaded() {
+        let library = Source {
+            path: "library.clj",
+            source: "(ns library) (defn label [] :label)",
+        };
+        let aliased = Source {
+            path: "aliased.cljc",
+            source: "(ns aliased (:require [library :as lib :refer [label] :rename {label tag}]))
+                     (defn labels [] #?(:clj [(lib/label) (tag) #::lib{label 1}] :cljs []))",
+        };
+        let qualified = Source {
+            path: "qualified.clj",
+            source: "(ns qualified) (defn labels [] [(library/label) #:library{label 1}])",
+        };
+        let unrelated = Source {
+            path: "unrelated.clj",
+            source: "(ns unrelated) (def label :unrelated)",
+        };
+        let sources = [library, aliased, qualified, unrelated];
+        let paths = BTreeSet::from([library.path]);
+        let mode = SnapshotMode::Check {
+            paths: Some(&paths),
+            prune_absent_files: true,
+            compact_closed_forms: true,
+        };
+        let mut compact = Session::default();
+        compact.check_snapshot(&sources, &[], &[], mode);
+        let offset = library.source.find("label").unwrap();
+        let references = compact.references(library.path, offset, true);
+        let mut eager = Session::default();
+        eager.check_project_documents(&sources, &[], &paths);
+        assert_eq!(references, eager.references(library.path, offset, true));
+        for (source, sites) in [
+            (
+                aliased,
+                &[
+                    ("lib/label", "lib/label"),
+                    ("(tag)", "tag"),
+                    ("#::lib{label", "label"),
+                ][..],
+            ),
+            (
+                qualified,
+                &[
+                    ("library/label", "library/label"),
+                    ("#:library{label", "label"),
+                ][..],
+            ),
+        ] {
+            for &(site, spelling) in sites {
+                let start = source.source.find(site).unwrap() + site.find(spelling).unwrap();
+                assert!(
+                    references.iter().any(|reference| {
+                        reference.path == source.path
+                            && reference.span.start.offset == start
+                            && reference.span.end.offset == start + spelling.len()
+                    }),
+                    "missing {site} in {}",
+                    source.path
+                );
+            }
+            assert!(!compact.files[source.path].forms.is_loaded());
+        }
+        assert!(
+            references
+                .iter()
+                .all(|reference| reference.path != unrelated.path)
+        );
+        assert!(!compact.files[unrelated.path].forms.is_loaded());
+    }
+
+    #[test]
+    fn namespace_provider_index_follows_removed_sources_and_new_snapshots() {
+        let first = Source {
+            path: "first.clj",
+            source: "(ns library) (defn label [] :first)",
+        };
+        let second = Source {
+            path: "second.clj",
+            source: "(ns library) (defn label [] :second)",
+        };
+        let caller = Source {
+            path: "caller.clj",
+            source: "(ns caller (:require [library :as lib])) (lib/label)",
+        };
+        let offset = caller.source.rfind("label").unwrap();
+        let mut session = Session::default();
+        session.check_project(&[first, second, caller], None);
+        assert!(session.definition(caller.path, offset).is_none());
+        session.forget_file(second.path);
+        assert_eq!(
+            session.definition(caller.path, offset).unwrap().path,
+            first.path
+        );
+        session.check_project(&[second, caller], None);
+        assert_eq!(
+            session.definition(caller.path, offset).unwrap().path,
+            second.path
+        );
+    }
 
     #[test]
     fn closed_forms_can_be_released_while_checks_and_symbols_remain_available() {

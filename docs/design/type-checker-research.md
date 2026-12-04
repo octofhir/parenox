@@ -1764,3 +1764,18 @@ Diagnostic publications matched in every run. The complete protocol
 responses also matched in a pair that included definition, hover, and
 reference requests. The slower reference search reflects reconstruction
 of closed trees in source files visited by the lexical search.
+
+Reference search now uses a per-snapshot namespace index and filters
+candidates by the target namespace and each file's aliases and referrals.
+Workers visit the remaining files in parallel and release temporary trees
+after the traversal.
+
+Three paired release runs for each request compared against the initial
+closed-file storage change. Both LSP transcripts produced identical
+responses. The table reports medians. RSS growth measures the difference
+immediately before and after the reference request.
+
+| Target | Reference search before | Reference search after | RSS growth before | RSS growth after |
+| --- | ---: | ---: | ---: | ---: |
+| `metabase.util.i18n/deferred-tru` | 146 ms | 47 ms | 35 MiB | 24 MiB |
+| `metabase.util.date-2/format` | 1,029 ms | 49 ms | 275 MiB | 23 MiB |

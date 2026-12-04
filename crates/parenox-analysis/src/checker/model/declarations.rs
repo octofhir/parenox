@@ -407,6 +407,14 @@ impl Declarations {
         self.names.aliases.get(name).map_or(name, String::as_str)
     }
 
+    /// A reference can inherit its namespace from the reader or the ns form.
+    pub(crate) fn can_resolve_external_reference(&self, namespace: &str, qualified: &str) -> bool {
+        self.namespace() == namespace
+            || self.names.aliases.values().any(|alias| alias == namespace)
+            || self.names.refers.values().any(|refer| refer == qualified)
+            || self.referrals_to(qualified).next().is_some()
+    }
+
     pub(crate) fn test_declarations<'a>(
         &'a self,
         forms: &'a [Form],

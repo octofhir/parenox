@@ -1,8 +1,9 @@
 //! Static usages resolved by the same lexical traversal as source navigation.
 use std::collections::BTreeMap;
 
-use crate::checker::{DocumentReferences, ProjectCall, ScopedReference};
-use crate::reader::Span;
+use crate::checker::{Declarations, DocumentReferences, ProjectCall, ScopedReference};
+use crate::project::check_batch;
+use crate::reader::{Form, Span};
 
 use super::{Definition, FileCache, Provider, Session, SourceTarget, symbol_at};
 
@@ -35,9 +36,9 @@ impl Session {
         else {
             return Vec::new();
         };
-        let Some((_, _)) = file.navigation_source() else {
+        if file.navigation_declarations().is_none() {
             return Vec::new();
-        };
+        }
         let mut providers = BTreeMap::new();
         let standard_test = self.has_standard_test();
         let origin = self.collect_file_references(path, file, standard_test, false, &mut providers);
@@ -72,52 +73,116 @@ impl Session {
                     .source_var(provider_forms, target.name, true)
                     .is_some();
                 let qualified = format!("{}/{}", target.namespace, target.name);
-                for (candidate_path, candidate) in &self.files {
-                    if candidate.snapshot != self.snapshot
-                        || (document_only && candidate_path != path)
-                        || (!public && candidate_path != target.path)
-                        || !candidate.source.contains(target.name)
-                    {
-                        continue;
-                    }
-                    let Some(caller) = candidate.navigation_declarations() else {
-                        continue;
-                    };
-                    let other;
-                    let occurrences = if candidate_path == path {
-                        &origin
-                    } else {
-                        other = self.collect_file_references(
-                            candidate_path,
-                            candidate,
-                            standard_test,
-                            false,
-                            &mut providers,
-                        );
-                        &other
-                    };
-                    for &(span, reference) in &occurrences.uses {
-                        let matches = match reference {
-                            ScopedReference::Local(_) => false,
-                            ScopedReference::Referred(namespace, name) => {
-                                namespace == target.namespace && name == target.name
-                            }
-                            ScopedReference::InNamespace(name) => {
-                                candidate_path == target.path
-                                    && name == target.name
-                                    && provider
-                                        .source_var_before(provider_forms, name, span.start.offset)
-                                        .is_some()
-                            }
+                let candidates: Vec<_> = self
+                    .files
+                    .iter()
+                    .filter_map(|(candidate_path, candidate)| {
+                        if candidate.snapshot != self.snapshot
+                            || (document_only && candidate_path != path)
+                            || (!public && candidate_path != target.path)
+                            || !candidate.source.contains(target.name)
+                        {
+                            return None;
+                        }
+                        let caller = candidate.navigation_declarations()?;
+                        // A fully qualified symbol or a namespaced map can
+                        // name the provider without a require declaration.
+                        (candidate.source.contains(target.namespace)
+                            || caller.can_resolve_external_reference(target.namespace, &qualified))
+                        .then_some((candidate_path, candidate, caller))
+                    })
+                    .collect();
+                let workers = if candidates
+                    .iter()
+                    .map(|(_, file, _)| file.source.len())
+                    .sum::<usize>()
+                    >= 256 * 1024
+                {
+                    check_batch::worker_count(candidates.len().div_ceil(8))
+                } else {
+                    1
+                };
+                let origin = &origin;
+                let qualified = &qualified;
+                let result_by_file = check_batch::run(candidates, workers, || {
+                    let mut providers = providers.clone();
+                    move |(candidate_path, candidate, caller): (
+                        &String,
+                        &FileCache,
+                        &Declarations,
+                    )| {
+                        let matches_in = |occurrences: &DocumentReferences<'_>| {
+                            let spans = occurrences.uses.iter().filter_map(|&(span, reference)| {
+                                let matches = match reference {
+                                    ScopedReference::Local(_) => false,
+                                    ScopedReference::Referred(namespace, name) => {
+                                        namespace == target.namespace && name == target.name
+                                    }
+                                    ScopedReference::InNamespace(name) => {
+                                        candidate_path == target.path
+                                            && name == target.name
+                                            && provider
+                                                .source_var_before(
+                                                    provider_forms,
+                                                    name,
+                                                    span.start.offset,
+                                                )
+                                                .is_some()
+                                    }
+                                };
+                                matches.then_some(span)
+                            });
+                            spans
+                                .chain(caller.referrals_to(qualified))
+                                .map(|span| Definition {
+                                    path: candidate_path.clone(),
+                                    span,
+                                })
+                                .collect::<Vec<_>>()
                         };
-                        if matches {
-                            push(candidate_path, span);
+                        if candidate_path == path {
+                            return matches_in(origin);
+                        }
+                        let own_provider = self
+                            .navigation_namespaces()
+                            .get(caller.namespace())
+                            .and_then(Option::as_deref)
+                            .is_some_and(|provider| provider == candidate_path);
+                        let mut collect = |forms: &[Form]| {
+                            let occurrences = caller.collect_references(
+                                forms,
+                                standard_test,
+                                false,
+                                |namespace, name, actual| {
+                                    if own_provider && namespace == caller.namespace() {
+                                        caller
+                                            .source_function_call(forms, name, actual, false)
+                                            .with_source_proof(
+                                                self.query_globals.as_deref(),
+                                                namespace,
+                                                name,
+                                            )
+                                    } else {
+                                        self.reference_call(
+                                            candidate_path,
+                                            namespace,
+                                            name,
+                                            actual,
+                                            &mut providers,
+                                        )
+                                    }
+                                },
+                            );
+                            matches_in(&occurrences)
+                        };
+                        if let Some(fallback) = &candidate.navigation_fallback {
+                            collect(&fallback.forms)
+                        } else {
+                            candidate.forms.with_slice(collect)
                         }
                     }
-                    for span in caller.referrals_to(&qualified) {
-                        push(candidate_path, span);
-                    }
-                }
+                });
+                result.extend(result_by_file.into_iter().flatten());
             }
             None => {}
         }
@@ -125,6 +190,7 @@ impl Session {
             a.path
                 .cmp(&b.path)
                 .then(a.span.start.offset.cmp(&b.span.start.offset))
+                .then(a.span.end.offset.cmp(&b.span.end.offset))
         });
         result.dedup();
         result

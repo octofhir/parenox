@@ -19,6 +19,7 @@ mod test_tree;
 mod usages;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub use archive::ArchiveDeclarations;
@@ -487,11 +488,23 @@ impl Session {
     }
 
     pub(super) fn has_source_namespace(&self, namespace: &str) -> bool {
-        self.files.values().any(|file| {
-            file.snapshot == self.snapshot
-                && file
-                    .navigation_declarations()
-                    .is_some_and(|declarations| declarations.namespace() == namespace)
+        self.navigation_namespaces().contains_key(namespace)
+    }
+
+    fn navigation_namespaces(&self) -> &BTreeMap<Box<str>, Option<Box<str>>> {
+        self.navigation_namespaces.get_or_init(|| {
+            let mut namespaces = BTreeMap::new();
+            for (path, file) in &self.files {
+                if file.snapshot == self.snapshot
+                    && let Some(declarations) = file.navigation_declarations()
+                {
+                    namespaces
+                        .entry(declarations.namespace().into())
+                        .and_modify(|provider| *provider = None)
+                        .or_insert_with(|| Some(path.as_str().into()));
+                }
+            }
+            namespaces
         })
     }
 
@@ -544,17 +557,8 @@ impl Session {
     }
 
     fn navigation_provider(&self, namespace: &str) -> Option<Provider<'_>> {
-        let mut providers = self.files.iter().filter_map(|(path, candidate)| {
-            if candidate.snapshot != self.snapshot {
-                return None;
-            }
-            let provider = candidate.navigation_declarations()?;
-            (provider.namespace() == namespace).then_some((path.as_str(), candidate))
-        });
-        let (path, candidate) = providers.next()?;
-        if providers.next().is_some() {
-            return None;
-        }
+        let path = self.navigation_namespaces().get(namespace)?.as_deref()?;
+        let candidate = self.current_file(path)?;
         let (declarations, forms) = candidate.navigation_source()?;
         Some((path, candidate, declarations, forms))
     }
