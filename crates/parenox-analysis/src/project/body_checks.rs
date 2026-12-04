@@ -68,7 +68,7 @@ pub(super) fn check_files(
                 &file.forms,
                 model,
                 &mut globals,
-                source.source,
+                &file.source,
                 &methods.offsets,
             );
             (

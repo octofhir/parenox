@@ -1483,6 +1483,26 @@ Across 40 alternating release checks, Clojure LSP took 160.83 and 86.49 ms
 median analyzer time, and Malli took 66.20 and 51.57 ms. Their diagnostics
 and coverage matched in both builds.
 
+## Reusing unannotated bodies after an edit within a file
+
+For edits within existing single-arity definitions, the checker compares
+the top-level forms and function headers and checks that the file's declared
+interface still matches. The body cache records which local helpers were
+specialized. Editing one of those helpers invalidates the caller. A clean
+body can move, and findings are checked again when their source positions
+or the positions of their helpers move.
+
+In five alternating release runs with 13 snapshots per phase, adding
+4,096 functions to the edited file made a single body edit recheck 4,129
+bodies before and one after. Median edit time was 43.00 and 23.49 ms, and
+p95 was 51.43 and 25.07 ms. In the smaller workload the edit rechecked 33
+bodies before and one after, with medians of 9.87 and 9.54 ms. Reports and
+coverage matched in each comparison.
+
+Across 120 alternating edits to a `clojure.string/split` call in the pinned
+Clojure LSP checkout, each edit rechecked 13 and six bodies. Every checkpoint
+matched a fresh check. On the overflow edit, p95 was 5.74 and 5.21 ms.
+
 ## JVM return nullness from class files
 
 The class reader extracts explicit JetBrains `@NotNull` and JSpecify

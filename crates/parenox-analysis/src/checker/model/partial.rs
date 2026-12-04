@@ -1,4 +1,6 @@
 //! Definite call-site findings in function bodies without a checked signature.
+mod source_edits;
+
 use super::contracts::function_parts;
 use super::declarations::symbols_match;
 use super::externs::ExternalDeclaration;
@@ -16,6 +18,8 @@ use crate::{ContractKind, ContractOrigin, Diagnostic};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
+
+use source_edits::BodySource;
 
 const STRING_OPERATORS: &[&str] = &[
     "upper-case",
@@ -46,10 +50,12 @@ const CORE_METHOD_OPERATORS: &[&str] = &[
 struct CheckedBody {
     diagnostics: Box<[Diagnostic]>,
     published_sources: Arc<SourceReads>,
+    local_helpers: Box<[String]>,
 }
 
-/// Body results for one unchanged model and source, indexed in report order.
+/// Cached body results indexed by their source positions in report order.
 pub(crate) struct UnannotatedBodies {
+    source: BodySource,
     bodies: BTreeMap<(bool, usize), CheckedBody>,
     wildcard_sources: SourceReads,
     published_sources: SourceReads,
@@ -58,7 +64,12 @@ pub(crate) struct UnannotatedBodies {
 }
 
 impl UnannotatedBodies {
-    fn new(declarations: &Declarations, globals: &mut Globals) -> Self {
+    fn new(
+        declarations: &Declarations,
+        model: &Model,
+        globals: &mut Globals,
+        source: &Arc<str>,
+    ) -> Self {
         // A new public Var can change an unqualified name's resolution in
         // this file even when a previous body check did not read that Var.
         let ((), wildcard_sources) = globals.record_source_reads(|globals| {
@@ -67,12 +78,25 @@ impl UnannotatedBodies {
             }
         });
         Self {
+            source: BodySource::new(model, source),
             bodies: BTreeMap::new(),
             wildcard_sources,
             published_sources: SourceReads::default(),
             method_gap: None,
             needs_check: true,
         }
+    }
+
+    pub(crate) fn retain_after_edit(&mut self, model: &Model, source: &Arc<str>) -> bool {
+        if !self
+            .source
+            .retain_after_edit(model, source, &mut self.bodies)
+        {
+            return false;
+        }
+        self.method_gap = None;
+        self.needs_check = true;
+        true
     }
 
     pub(crate) fn invalidate(&mut self, changes: &BodyInputChanges) {
@@ -111,12 +135,12 @@ impl UnannotatedBodies {
         forms: &[Form],
         model: &Model,
         globals: &mut Globals,
-        source: &str,
+        source: &Arc<str>,
         checked_methods: &BTreeSet<usize>,
     ) -> usize {
         // Contracted method offsets come from this model's syntax and contracts.
         cached
-            .get_or_insert_with(|| Self::new(declarations, globals))
+            .get_or_insert_with(|| Self::new(declarations, model, globals, source))
             .refresh(declarations, forms, model, globals, source, checked_methods)
     }
 
@@ -158,9 +182,10 @@ impl UnannotatedBodies {
                 let Some(clauses) = untyped_clauses(form, method) else {
                     continue;
                 };
-                let (diagnostics, published_sources) = globals.record_source_reads(|globals| {
-                    check_unannotated_body(form, method, &clauses, model, globals, source)
-                });
+                let ((diagnostics, local_helpers), published_sources) = globals
+                    .record_source_reads(|globals| {
+                        check_unannotated_body(form, method, &clauses, model, globals, source)
+                    });
                 let published_sources =
                     reads.get(&published_sources).cloned().unwrap_or_else(|| {
                         let shared = Arc::new(published_sources);
@@ -170,6 +195,7 @@ impl UnannotatedBodies {
                 entry.insert(CheckedBody {
                     diagnostics,
                     published_sources,
+                    local_helpers,
                 });
                 rechecked += 1;
             }
@@ -208,7 +234,7 @@ fn check_unannotated_body(
     model: &Model,
     globals: &Globals,
     source: &str,
-) -> Box<[Diagnostic]> {
+) -> (Box<[Diagnostic]>, Box<[String]>) {
     let mut checker = Checker::new(model, globals, source);
     let env = if method {
         untyped_method_scope(form, clauses)
@@ -218,7 +244,12 @@ fn check_unannotated_body(
     for clause in clauses.values() {
         checker.check_untyped_clause(clause, &env, true);
     }
-    checker
+    let helpers: BTreeSet<_> = checker
+        .specializations
+        .into_keys()
+        .map(|(name, _, _)| name)
+        .collect();
+    let diagnostics = checker
         .diagnostics
         .into_iter()
         .filter(|diagnostic| {
@@ -231,7 +262,8 @@ fn check_unannotated_body(
                 || retained_java_finding(diagnostic)
                 || retained_body_coverage(diagnostic)
         })
-        .collect()
+        .collect();
+    (diagnostics, helpers.into_iter().collect())
 }
 
 impl Declarations {

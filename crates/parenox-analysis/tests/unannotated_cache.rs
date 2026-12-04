@@ -131,6 +131,95 @@ fn unchanged_bodies_reuse_findings_and_edited_file_is_rechecked() {
 }
 
 #[test]
+fn a_body_edit_reuses_shifted_clean_results_and_refreshes_moved_findings() {
+    let source = r#"(ns consumer)
+        (defn edited [] (Math/abs (aget (int-array [-5]) 0)))
+        (defn retained [] (Math/abs (aget (int-array [7]) 0)))
+        (defn marked [] (inc "bad"))"#;
+    let input = Source {
+        path: "consumer.clj",
+        source,
+    };
+    let mut incremental = session();
+    let before = incremental.check_project(&[input], None);
+    assert_eq!(before.stats.checked_functions, 3);
+    let changed = source.replace("[-5]", "[-12345]");
+    let input = Source {
+        source: &changed,
+        ..input
+    };
+    let edited = incremental.check_project(&[input], None);
+    assert_eq!(edited.stats.checked_functions, 2);
+    assert_eq!(edited.stats.reused_functions, 1);
+    assert!(has_error(&edited, input.path));
+    assert_ne!(findings(&before), findings(&edited));
+    assert_eq!(
+        findings(&edited),
+        findings(&session().check_project(&[input], None))
+    );
+}
+
+#[test]
+fn editing_a_local_helper_rechecks_its_transitive_unannotated_callers() {
+    let source = r#"(ns consumer)
+        (defn- helper [x] (identity x))
+        (defn- indirect [x] (helper x))
+        (defn caller [] (indirect "bad"))
+        (defn unaffected [] (Math/abs (aget (int-array [7]) 0)))"#;
+    let input = Source {
+        path: "consumer.clj",
+        source,
+    };
+    let mut incremental = session();
+    let before = incremental.check_project(&[input], None);
+    assert!(!has_error(&before, input.path), "{before:#?}");
+    let changed = source.replace("(identity x)", "(inc x)");
+    let input = Source {
+        source: &changed,
+        ..input
+    };
+    let edited = incremental.check_project(&[input], None);
+    assert_eq!(edited.stats.checked_functions, 3);
+    assert_eq!(edited.stats.reused_functions, 1);
+    assert!(has_error(&edited, input.path), "{edited:#?}");
+    assert_eq!(
+        findings(&edited),
+        findings(&session().check_project(&[input], None))
+    );
+}
+
+#[test]
+fn changing_an_alias_rechecks_bodies_with_identical_source_text() {
+    let left = Source {
+        path: "left.clj",
+        source: "(ns left) (def setting 7)",
+    };
+    let right = Source {
+        path: "right.clj",
+        source: r#"(ns right) (def setting "bad")"#,
+    };
+    let consumer = Source {
+        path: CONSUMER.path,
+        source: "(ns consumer (:require [left :as p])) (defn read-setting [] (inc p/setting))",
+    };
+    let mut incremental = session();
+    let before = incremental.check_project(&[left, right, consumer], None);
+    assert!(!has_error(&before, consumer.path), "{before:#?}");
+    let changed = Source {
+        source: "(ns consumer (:require [right :as p])) (defn read-setting [] (inc p/setting))",
+        ..consumer
+    };
+    let inputs = [left, right, changed];
+    let after = incremental.check_project(&inputs, None);
+    assert_eq!(after.stats.checked_functions, 1);
+    assert!(has_error(&after, changed.path), "{after:#?}");
+    assert_eq!(
+        findings(&after),
+        findings(&session().check_project(&inputs, None))
+    );
+}
+
+#[test]
 fn a_changed_provider_invalidates_even_a_consumer_not_checked_in_that_snapshot() {
     let mut incremental = session();
     let cold = incremental.check_project(&[PROVIDER, CONSUMER, SIDE], None);

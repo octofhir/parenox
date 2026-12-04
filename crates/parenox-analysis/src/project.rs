@@ -243,6 +243,9 @@ impl FileCache {
     }
 
     fn read_with_syntax(&mut self, source: &str, path: &str, kind: FileKind, capture_syntax: bool) {
+        if kind != FileKind::Source || self.kind != FileKind::Source {
+            self.unannotated_bodies = None;
+        }
         self.source = Arc::from(source);
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
@@ -251,7 +254,6 @@ impl FileCache {
         self.kind = kind;
         self.model = None;
         self.partial_diagnostics = None;
-        self.unannotated_bodies = None;
         self.test_bodies = None;
         self.parse_error = None;
         self.editor_syntax = None;
@@ -325,8 +327,12 @@ impl FileCache {
                 }
                 self.declarations = declarations;
                 self.forms = read.forms.into();
+                if self.declarations.is_none() {
+                    self.unannotated_bodies = None;
+                }
             }
             Err(error) => {
+                self.unannotated_bodies = None;
                 self.forms = Arc::default();
                 if kind == FileKind::Source && !self.reader_table {
                     if !reader_failed {
@@ -1040,15 +1046,22 @@ impl Session {
                         .as_mut()
                         .is_none_or(|model| !model.refresh_external_inputs(&globals))
                     {
-                        cache.unannotated_bodies = None;
                         cache.test_bodies = None;
-                        cache.model = Some(Model::build(
+                        let model = Model::build(
                             declarations,
                             &cache.forms,
                             &cache.source,
                             source.path,
                             &globals,
-                        ));
+                        );
+                        if cache
+                            .unannotated_bodies
+                            .as_mut()
+                            .is_some_and(|bodies| !bodies.retain_after_edit(&model, &cache.source))
+                        {
+                            cache.unannotated_bodies = None;
+                        }
+                        cache.model = Some(model);
                     }
                     cache
                         .model
@@ -1334,7 +1347,7 @@ impl Session {
                             &cache.forms,
                             model,
                             &mut globals,
-                            source.source,
+                            &cache.source,
                             &methods.offsets,
                         )
                     });

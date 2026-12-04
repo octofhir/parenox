@@ -33,6 +33,9 @@ struct Options {
     /// Add this many unchanged functions to the file that reads the edited contract.
     #[arg(long, requires = "contract_edit", default_value_t = 0)]
     extra_consumer_functions: usize,
+    /// Add this many unchanged bodies to the file with the array edit.
+    #[arg(long, conflicts_with_all = ["pilot_report", "typed_arrays", "contract_edit"], default_value_t = 0)]
+    extra_edited_file_functions: usize,
     /// Alternate a real split limit edit and its restoration in one Session.
     #[arg(long, requires = "pilot_report", conflicts_with = "reports")]
     soak: bool,
@@ -440,6 +443,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             options.shared_provider,
             options.extra_consumer_functions,
         );
+    }
+    for function in 0..options.extra_edited_file_functions {
+        writeln!(
+            sources[index].1,
+            "(defn unchanged-{function} [] (Math/abs (aget (int-array [-12]) 0)))"
+        )?;
     }
     let input: Vec<_> = sources
         .iter()
