@@ -90,6 +90,11 @@ pub(super) enum ResultGuard {
         index: Selector,
         result: PresenceResult,
     },
+    StringPredicate {
+        receiver: Selector,
+        needle: String,
+        matches: fn(&str, &str) -> bool,
+    },
     /// The initializer returns its first `or` operand when the gate
     /// selects that arm and the operand is truthy.
     GuardedOr {

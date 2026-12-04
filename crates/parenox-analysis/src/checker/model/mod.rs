@@ -367,8 +367,10 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "instance?"
                 | "map"
                 | "vector"
-        ) | ("clojure.string", "split")
-            | ("clojure.pprint", "simple-dispatch" | "code-dispatch")
+        ) | (
+            "clojure.string",
+            "split" | "starts-with?" | "ends-with?" | "includes?" | "index-of" | "last-index-of"
+        ) | ("clojure.pprint", "simple-dispatch" | "code-dispatch")
             | ("clojure.spec.alpha", "check-asserts")
     )
 }

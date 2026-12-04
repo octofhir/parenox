@@ -1707,8 +1707,12 @@ arguments and reports nil as an invalid input. `false` is a non-nil
 value. `clojure.string/blank?` accepts String, nil, and false in the
 modeled subset. A false result implies the argument is truthy. `trim`
 requires a String in the modeled subset.
-The checker computes literal `starts-with?` and `ends-with?` results
-and tracks the UTF-16 indices returned by `index-of` and `last-index-of`.
+With a literal search string, `starts-with?`, `ends-with?`, and `includes?`
+can narrow a receiver's set of possible string literals in both branches.
+The same refinement follows the predicate's Boolean result through local
+bindings. It applies to the receiver the search actually read.
+The checker accepts other JVM `CharSequence` values where the stock functions
+accept them and tracks the UTF-16 indices from `index-of` and `last-index-of`.
 After a successful direct search in an `if` test, `let` initializer, or
 conditional binding, the checker can treat its lexically tracked receiver
 as non-nil.

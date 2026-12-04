@@ -477,6 +477,147 @@ fn string_search_reports_a_definitely_invalid_receiver_and_arity() {
 }
 
 #[test]
+fn string_predicates_filter_literal_alternatives_in_both_branches() {
+    let source = r#"
+(ns demo (:require [clojure.string :as str]))
+(defn archive {:t/sig '[#{"dep.jar"} :-> #{:archive}]} [path] :archive)
+(defn source {:t/sig '[#{"src.clj"} :-> #{:source}]} [path] :source)
+(defn dispatch {:t/sig '[#{"dep.jar" "src.clj"} :-> #{:archive :source}]} [path]
+  (cond
+    (str/starts-with? path "dep.") (archive path)
+    (str/ends-with? path ".clj") (source path)
+    :else (inc "unreachable")))
+(defn with-selector {:t/sig '[{:path #{"dep.jar" "src.clj"}} :-> #{:archive :source}]} [item]
+  (let [path (:path item)]
+    (if (str/includes? path ".jar") (archive (:path item)) (source path))))
+(defn unicode {:t/sig '[#{"a😀x" "b😀y"} :-> #{true}]} [text]
+  (apply str/includes? [text "😀"]))
+(defn open {:t/sig '[string? :-> boolean?]} [text]
+  (str/includes? text ".jar"))
+(defn reachable {:t/sig '[string? :-> t/any]} [text]
+  (if (str/includes? text ".jar") (inc "reachable") :other))
+"#;
+    let report = Session::default().check("search.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "\"reachable\""
+    );
+}
+
+#[test]
+fn a_saved_string_predicate_refines_its_original_receiver() {
+    let source = r#"
+(ns demo (:require [clojure.string :as str]))
+(defn map-constructor {:t/sig '[#{"map->Widget"} :-> #{:map}]} [name] :map)
+(defn positional-constructor {:t/sig '[#{"->Widget"} :-> #{:positional}]} [name] :positional)
+(defn classify {:t/sig '[#{"map->Widget" "->Widget" "widget"} :-> #{:map :positional :other}]} [name]
+  (let [map->? (str/starts-with? name "map->")
+        ->? (str/starts-with? name "->")]
+    (cond
+      map->? (map-constructor name)
+      ->? (positional-constructor name)
+      :else :other)))
+(defn renamed-binding {:t/sig '[{:name #{"map->Widget" "->Widget"}} :-> #{:map :positional}]} [item]
+  (let [original (:name item)
+        map->? (str/includes? original "map->")
+        keep? map->?
+        item :unrelated]
+    (if (false? keep?)
+      (positional-constructor original)
+      (map-constructor original))))
+(defn new-binding {:t/sig '[#{"map->Widget" "->Widget"} boolean? :-> #{:map :other}]} [name pick]
+  (let [map->? (str/starts-with? name "map->")
+        name (if pick "map->Widget" "->Widget")]
+    (if map->? (map-constructor name) :other)))
+(defn non-nil-is-not-true {:t/sig '[#{"map->Widget" "->Widget"} :-> #{:map :other}]} [name]
+  (let [map->? (str/starts-with? name "map->")]
+    (if-some [_ map->?] (map-constructor name) :other)))
+"#;
+    let report = Session::default().check("classification.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .collect();
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(findings, [(23, "PNX2322"), (26, "PNX2322")], "{report:#?}");
+}
+
+#[test]
+fn includes_accepts_char_sequences_and_rejects_invalid_needles() {
+    let source = r#"
+(ns demo (:require [clojure.string :as str]))
+(defn buffers {:t/sig '[:-> boolean?]} []
+  (str/includes? (StringBuilder. "abc") (StringBuffer. "b")))
+(defn bad-needle {:t/sig '[:-> boolean?]} [] (str/includes? "abc" \b))
+(defn nil-needle {:t/sig '[:-> boolean?]} [] (str/includes? "abc" nil))
+(defn bad-arity {:t/sig '[:-> boolean?]} [] (str/includes? "abc"))
+"#;
+    let report = Session::default().check("search.clj", source);
+    let diagnostics: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                &source[finding.span.start.offset..finding.span.end.offset],
+            )
+        })
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [
+            ("PNX2322", "\\b"),
+            ("PNX2322", "nil"),
+            ("PNX2554", "(str/includes? \"abc\")")
+        ],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn string_predicate_root_changes_invalidate_cached_branch_checks() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader (:require [clojure.string :as str]))
+          (defn classify {:t/sig '[#{"archive.jar"} :-> #{:archive}]} [path]
+            (let [archive? (str/includes? path ".jar")]
+              (if archive? :archive (inc "branch"))))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: r#"(ns writer (:require [clojure.string]))
+          (alter-var-root #'clojure.string/includes? (constantly (constantly false)))"#,
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[reader], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let changed = session.check_project(&[reader, writer], None);
+    assert!(
+        changed.files[0]
+            .diagnostics
+            .iter()
+            .any(|finding| finding.message.contains("explicit root write")),
+        "{changed:#?}"
+    );
+    assert!(
+        changed.files[0].diagnostics.iter().any(|finding| {
+            finding.code == "PNX2322"
+                && &reader.source[finding.span.start.offset..finding.span.end.offset]
+                    == "\"branch\""
+        }),
+        "{changed:#?}"
+    );
+    let restored = session.check_project(&[reader], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
 fn unmodeled_jvm_forms_keep_their_syntax_and_eager_operand_resolution() {
     let source = r#"(ns demo)
 (defn member {:t/sig '[t/any :-> t/any]} [file] (.getName file))

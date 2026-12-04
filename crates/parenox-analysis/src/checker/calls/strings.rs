@@ -12,11 +12,35 @@ const MAX_CONCATENATED_STRING_BYTES: usize = 1024;
 pub(in crate::checker) fn is_string_search(name: &str) -> bool {
     matches!(
         name,
-        "clojure.string/starts-with?"
-            | "clojure.string/ends-with?"
-            | "clojure.string/index-of"
-            | "clojure.string/last-index-of"
-    )
+        "clojure.string/index-of" | "clojure.string/last-index-of"
+    ) || string_predicate(name).is_some()
+}
+
+pub(in crate::checker) fn string_predicate(name: &str) -> Option<fn(&str, &str) -> bool> {
+    match name {
+        "clojure.string/starts-with?" => Some(|text, needle| text.starts_with(needle)),
+        "clojure.string/ends-with?" => Some(|text, needle| text.ends_with(needle)),
+        "clojure.string/includes?" => Some(|text, needle| text.contains(needle)),
+        _ => None,
+    }
+}
+
+fn literal_predicate_result(
+    ty: &Type,
+    needle: &str,
+    matches: fn(&str, &str) -> bool,
+) -> Option<bool> {
+    match ty {
+        Type::Str(text) => Some(matches(text, needle)),
+        Type::Union(parts) => {
+            let mut results = parts
+                .iter()
+                .map(|part| literal_predicate_result(part, needle, matches));
+            let first = results.next()??;
+            results.all(|result| result == Some(first)).then_some(first)
+        }
+        _ => None,
+    }
 }
 
 pub(in crate::checker) fn concatenate_literal_strings(
@@ -38,43 +62,34 @@ impl Checker<'_> {
         let [(receiver, receiver_span), (needle, needle_span), tail @ ..] = args else {
             unreachable!("string search arity was checked");
         };
-        let edge = name.ends_with('?');
-        let needle_type = if edge {
-            Type::String
+        let predicate = string_predicate(name);
+        let receiver_invalid = self.reject_search_text(receiver, *receiver_span, name);
+        let needle_invalid = if name == "clojure.string/includes?" {
+            self.reject_search_text(needle, *needle_span, name)
         } else {
-            Type::union([Type::String, Type::Character])
+            let expected = if predicate.is_some() {
+                Type::String
+            } else {
+                Type::union([Type::String, Type::Character])
+            };
+            self.expect(needle, &expected, *needle_span, name);
+            needle.known.known_intersection(&expected) == Some(Type::Never)
         };
-        // A CharSequence implementation other than String can also return normally.
-        let receiver_invalid = (receiver.literal_container.is_some()
-            || has_closed_scalar_class(&receiver.known)
-            || matches!(receiver.known, Type::JvmArray(_)))
-            && receiver.known.known_intersection(&Type::String) == Some(Type::Never);
-        if receiver_invalid {
-            self.diagnostics.push(Diagnostic::type_mismatch(
-                *receiver_span,
-                name,
-                "Non-nil CharSequence".into(),
-                receiver.ty.to_string(),
-            ));
-        }
-        self.expect(needle, &needle_type, *needle_span, name);
         if let [(index, span)] = tail {
             self.expect(index, &Type::Number, *span, name);
         }
         if receiver_invalid
-            || needle.known.known_intersection(&needle_type) == Some(Type::Never)
+            || needle_invalid
             || tail.iter().any(|(index, _)| excludes_number(index))
         {
             self.may_throw();
             return Type::Never;
         }
-        if edge {
-            if let (Type::Str(text), Type::Str(needle)) = (&receiver.known, &needle.known) {
-                return Type::Bool(if name == "clojure.string/starts-with?" {
-                    text.starts_with(needle)
-                } else {
-                    text.ends_with(needle)
-                });
+        if let Some(predicate) = predicate {
+            if let Type::Str(needle) = &needle.known
+                && let Some(result) = literal_predicate_result(&receiver.known, needle, predicate)
+            {
+                return Type::Bool(result);
             }
             self.may_throw();
             return Type::Boolean;
@@ -96,6 +111,23 @@ impl Checker<'_> {
         }
         self.may_throw();
         Type::Integral(IntegerType::FIXED_INT32).nilable()
+    }
+
+    fn reject_search_text(&mut self, value: &Value, span: Span, name: &str) -> bool {
+        // Other CharSequence implementations can also return normally.
+        let invalid = (value.literal_container.is_some()
+            || has_closed_scalar_class(&value.known)
+            || matches!(value.known, Type::JvmArray(_)))
+            && value.known.known_intersection(&Type::String) == Some(Type::Never);
+        if invalid {
+            self.diagnostics.push(Diagnostic::type_mismatch(
+                span,
+                name,
+                "Non-nil CharSequence".into(),
+                value.ty.to_string(),
+            ));
+        }
+        invalid
     }
 
     pub(super) fn str_result(&mut self, args: &[(Value, Span)]) -> Type {

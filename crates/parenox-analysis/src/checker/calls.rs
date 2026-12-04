@@ -37,7 +37,7 @@ pub(super) use identifiers::identifier_name;
 pub(super) use sequences::{
     counted_type, iteration_may_throw, narrow_emptiness, narrow_seq_emptiness, sequence_lengths,
 };
-pub(super) use strings::{concatenate_literal_strings, is_string_search};
+pub(super) use strings::{concatenate_literal_strings, is_string_search, string_predicate};
 
 use super::flow::{Conditional, has_closed_scalar_class};
 use super::{
@@ -2382,6 +2382,7 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
         | "clojure.core/select-keys"
         | "clojure.string/starts-with?"
         | "clojure.string/ends-with?"
+        | "clojure.string/includes?"
         | "clojure.core/zipmap" => &[Arity::Fixed(2)],
         name if array_constructor(name).is_some_and(|class| class != JvmArrayClass::Reference) => {
             &[Arity::Fixed(1), Arity::Fixed(2)]

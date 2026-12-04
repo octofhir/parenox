@@ -13,6 +13,7 @@ use super::bindings::{dotted_binding_error, raw_local_symbol};
 use super::calls::{
     CORE_IDENTICAL, CORE_INSTANCE, QualifiedIdentifier, callable_predicate, definitely_noncallable,
     is_builtin, is_string_search, narrow_emptiness, narrow_vector_predicate, predicate_type,
+    string_predicate,
 };
 use super::env::{GuardedKey, PresenceResult, ResultGuard};
 use super::maps::{narrow_key_presence, narrow_map_predicate};
@@ -49,6 +50,23 @@ fn compact_discarded_vectors(value: &mut Value) {
         vector
     };
     value.narrow(known);
+}
+
+fn narrow_string_predicate(
+    ty: &Type,
+    needle: &str,
+    matches: fn(&str, &str) -> bool,
+    truth: bool,
+) -> Type {
+    let refine = |part: &Type| match part {
+        Type::Str(text) if matches(text, needle) != truth => Type::Never,
+        // Other CharSequence implementations can take either branch.
+        _ => part.without_nil(),
+    };
+    match ty {
+        Type::Union(parts) => Type::union(parts.iter().map(refine)),
+        _ => refine(ty),
+    }
 }
 
 fn known_nonnumeric_scalar(ty: &Type) -> bool {
@@ -1177,22 +1195,56 @@ impl Checker<'_> {
     }
 
     pub(super) fn narrow_completed_string_search(&self, form: &Form, env: &mut Env) {
+        self.narrow_string_search(form, None, env);
+    }
+
+    fn stock_string_search(&self, head: &Form, env: &Env) -> Option<String> {
+        if self.globals.project_namespaces.contains("clojure.string") {
+            return None;
+        }
+        let op = self.unshadowed_operation(head, env)?;
+        (is_string_search(&op) && !self.model.has_unavailable_wildcard_scope(head.symbol()?))
+            .then_some(op)
+    }
+
+    fn narrow_string_search(&self, form: &Form, truth: Option<bool>, env: &mut Env) {
         let Kind::List(items) = &form.kind else {
             return;
         };
-        let [head, receiver, _, tail @ ..] = items.as_slice() else {
+        let [head, receiver, needle, tail @ ..] = items.as_slice() else {
             return;
         };
-        if !self.globals.project_namespaces.contains("clojure.string")
-            && let Some(op) = self.unshadowed_operation(head, env)
-            && is_string_search(&op)
-            && !self
-                .model
-                .has_unavailable_wildcard_scope(head.symbol().unwrap())
+        if let Some(op) = self.stock_string_search(head, env)
             && (tail.is_empty() || (!op.ends_with('?') && tail.len() == 1))
         {
-            self.narrow_subject(receiver, env, Type::without_nil);
+            if let Some((truth, matches)) = truth.zip(string_predicate(&op))
+                && let Kind::String(needle) = &needle.kind
+            {
+                self.narrow_subject(receiver, env, |ty| {
+                    narrow_string_predicate(ty, needle, matches, truth)
+                });
+            } else {
+                self.narrow_subject(receiver, env, Type::without_nil);
+            }
         }
+    }
+
+    fn string_predicate_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.kind else {
+            return None;
+        };
+        let [head, receiver, needle] = items.as_slice() else {
+            return None;
+        };
+        let Kind::String(needle) = &needle.kind else {
+            return None;
+        };
+        let matches = string_predicate(&self.stock_string_search(head, env)?)?;
+        Some(ResultGuard::StringPredicate {
+            receiver: self.selector(receiver, env)?,
+            needle: needle.clone(),
+            matches,
+        })
     }
 
     fn guarded_argument<'form>(
@@ -1244,6 +1296,7 @@ impl Checker<'_> {
         if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
+            .or_else(|| self.string_predicate_guard(form, env))
             .or_else(|| self.capture_guarded_or(form, env))
         {
             return Some(Arc::new(guard));
@@ -1300,6 +1353,7 @@ impl Checker<'_> {
         } else if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
+            .or_else(|| self.string_predicate_guard(form, env))
         {
             Self::apply_result_guard(&guard, test, env);
         } else if test.proves_non_nil()
@@ -1350,6 +1404,17 @@ impl Checker<'_> {
                     env.set_vector_membership(vector.clone(), index.clone(), present);
                 }
             }
+            ResultGuard::StringPredicate {
+                receiver,
+                needle,
+                matches,
+            } => {
+                if let ResultTest::Truthy(truth) | ResultTest::Boolean(truth) = test {
+                    refine_owner(receiver, env, |ty| {
+                        narrow_string_predicate(ty, needle, *matches, truth)
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1388,7 +1453,7 @@ impl Checker<'_> {
             return;
         }
         match (op.as_str(), args) {
-            (op, _) if is_string_search(op) => self.narrow_completed_string_search(test, env),
+            (op, _) if is_string_search(op) => self.narrow_string_search(test, Some(truth), env),
             ("clojure.core/<" | "clojure.core/<=" | "clojure.core/>" | "clojure.core/>=", _) => {
                 self.narrow_integer_order(head, &op, args, truth, env);
             }
