@@ -17,16 +17,42 @@ pub(crate) struct RuntimeLoads(Option<Arc<RuntimeLoadGraph>>);
 struct RuntimeLoadGraph {
     requires: BTreeMap<String, BTreeSet<String>>,
     unavailable: BTreeSet<String>,
-    unverified_resources: Vec<String>,
+    unverified_resources: BTreeMap<String, Vec<String>>,
 }
 
 impl RuntimeLoadGraph {
     fn resource_unavailable(&self, namespace: &str) -> bool {
-        self.unavailable.contains(namespace)
-            || self
+        if self.unavailable.contains(namespace) {
+            return true;
+        }
+        if self.unverified_resources.is_empty() {
+            return false;
+        }
+        #[cfg(windows)]
+        if namespace.contains(':') {
+            // A drive-relative resource can have a different final
+            // component from the namespace spelling.
+            return self
                 .unverified_resources
-                .iter()
-                .any(|path| RuntimeLoads::matches_source_resource(path, namespace))
+                .values()
+                .flatten()
+                .any(|path| RuntimeLoads::matches_source_resource(path, namespace));
+        }
+        let leaf = namespace
+            .rsplit_once('.')
+            .map_or(namespace, |(_, leaf)| leaf);
+        let stem = if leaf.contains('-') {
+            Cow::Owned(leaf.replace('-', "_"))
+        } else {
+            Cow::Borrowed(leaf)
+        };
+        self.unverified_resources
+            .get(stem.as_ref())
+            .is_some_and(|paths| {
+                paths
+                    .iter()
+                    .any(|path| RuntimeLoads::matches_source_resource(path, namespace))
+            })
     }
 }
 
@@ -36,18 +62,33 @@ impl RuntimeLoads {
     ) -> Self {
         let mut requires = BTreeMap::new();
         let mut unavailable = BTreeSet::new();
-        let mut unverified_resources = Vec::new();
+        let mut unverified_resources = BTreeMap::<String, Vec<String>>::new();
+        let mut record_unverified = |path: &str| {
+            let resource = Path::new(path);
+            if matches!(
+                resource.extension().and_then(|ext| ext.to_str()),
+                Some("clj" | "cljc")
+            ) && let Some(stem) = resource.file_stem().and_then(|stem| stem.to_str())
+            {
+                // Namespace matching can only reach resources with this
+                // final component. Keep the full path to verify the suffix.
+                unverified_resources
+                    .entry(stem.to_owned())
+                    .or_default()
+                    .push(path.to_owned());
+            }
+        };
         for (path, source, checked) in sources {
             let Some((declarations, forms)) =
                 source.filter(|(declarations, _)| declarations.has_namespace_declaration())
             else {
-                unverified_resources.push(path.to_owned());
+                record_unverified(path);
                 continue;
             };
             let namespace = declarations.namespace();
             if !checked || !Self::matches_source_resource(path, namespace) {
                 unavailable.insert(namespace.to_owned());
-                unverified_resources.push(path.to_owned());
+                record_unverified(path);
                 continue;
             }
             if !declarations.names.required_libraries.is_empty()

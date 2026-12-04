@@ -1657,3 +1657,10 @@ edit check took 246 ms. These measurements use an existing in-memory session.
 just bench-project /path/to/metabase /tmp/metabase-report.json \
   src/metabase/util/string.clj '(- max-length 3)' '(- max-length 4)' 5
 ```
+
+The edit profile spent much of its time checking whether an unreadable
+source could shadow a namespace resource. The checker now groups those
+sources by their normalized file stem and checks the full path suffix
+within that group. Two 40-edit runs in opposite build order moved median
+edit times from 254 and 257 ms to 126 and 129 ms. The original and edited
+reports matched across both builds, including diagnostic IDs.

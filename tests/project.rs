@@ -250,6 +250,44 @@ fn transitive_requires_withhold_unavailable_provider_contracts() {
 }
 
 #[test]
+fn unreadable_resources_only_block_aliases_with_the_matching_namespace_suffix() {
+    let app = Source {
+        path: "app.clj",
+        source: "(ns app (:require [loader] [demo.math-core :as-alias math]))
+                 (defn run {:t/sig '[:-> int?]} [] (math/render 42))",
+    };
+    let loader = Source {
+        path: "loader.clj",
+        source: "(ns loader (:require [demo.math-core]))",
+    };
+    let target = Source {
+        path: "src/demo/math_core.cljc",
+        source: "(ns demo.math-core) (defn render {:t/sig '[int? :-> int?]} [n] n)",
+    };
+    let mut session = Session::default();
+    for (path, unavailable) in [
+        ("shadow/other/math_core.clj", false),
+        ("shadow/demo/math_core.clj", true),
+        ("shadow/demo/math_core.cljc", true),
+        ("shadow/prefix-demo/math_core.clj", false),
+    ] {
+        let unreadable = Source { path, source: "(" };
+        let report = session.check_project(&[app, loader, target, unreadable], None);
+        let app = &report.files[0];
+        if unavailable {
+            assert!(
+                app.diagnostics
+                    .iter()
+                    .any(|finding| finding.code == "PNX9003"),
+                "{app:#?}"
+            );
+        } else {
+            assert!(app.ok && app.complete, "{app:#?}");
+        }
+    }
+}
+
+#[test]
 fn deftype_factories_navigate_and_check_only_positional_arity() {
     let provider = Source {
         path: "cell.clj",
