@@ -6,6 +6,7 @@ use super::{
     declarations::{static_namespace_prelude, symbols_match},
     require::known_core_var,
     source_exports::{BodyInputChanges, SourceReads},
+    test_templates,
 };
 use crate::Diagnostic;
 use crate::checker::{
@@ -236,6 +237,10 @@ impl Checker<'_> {
                     reaches_next: true,
                 }
             }
+            Some(("clojure.test", "are")) => TestBody {
+                covered: self.check_assertion_rows(&items[1..], env, shadowed),
+                reaches_next: true,
+            },
             Some(("clojure.core", "let"))
                 if self.standard_core_name(head, env).is_some()
                     && !self.globals.has_root_write("clojure.core", "let")
@@ -308,6 +313,22 @@ impl Checker<'_> {
             .all(|(value, _)| value.is_rejected() || !value.known.contains_unknown());
         let invoked = call_returns(&args);
         self.call_prepared(&callable, args, form.span, env, invoked);
+        covered
+    }
+
+    fn check_assertion_rows(
+        &mut self,
+        args: &[Form],
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+    ) -> bool {
+        if !test_templates::standard_expansion(self.globals) {
+            return false;
+        }
+        let start = self.diagnostics.len();
+        let covered =
+            test_templates::check_rows(args, |row| self.check_assertion(row, env, shadowed));
+        self.dedup_diagnostics(start);
         covered
     }
 }

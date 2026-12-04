@@ -91,7 +91,7 @@ fn unsupported_assertions_keep_the_deftest_gap_and_only_proven_errors() {
     for unsupported in [
         "(t/is (= true (opaque/value)))",
         r#"(t/is (thrown-with-msg? Exception #"message" 1))"#,
-        "(t/are [x] (= x x) :value)",
+        "(t/are [x] (= {:value x} {:value x}) :value)",
         "(t/is true (str \"computed message\"))",
         "(t/is)",
     ] {
@@ -156,6 +156,43 @@ fn thrown_assertions_allow_proven_expected_runtime_failures() {
         &source[finding.span.start.offset..finding.span.end.offset],
         r#""unexpected cast failure""#
     );
+}
+
+#[test]
+fn table_assertions_report_the_invalid_row_operand() {
+    let source = r#"
+(ns demo.checked-table (:require [clojure.test :as t] [clojure.string :as s]))
+(t/deftest checked
+  (t/are [candidate expected] (= expected (s/trim candidate))
+    " a " "a"
+    42 "b"
+    " c " "c"))
+"#;
+    let report = Session::default().check("table_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "42"
+    );
+}
+
+#[test]
+fn table_assertions_substitute_before_evaluating_expressions() {
+    let source = r#"
+(ns demo.checked-table (:require [clojure.test :as t] [clojure.string :as s]))
+(t/deftest checked
+  (let [word "example"]
+    (t/are [text expected unused] (= expected (s/trim text))
+      (str " " word) word (opaque/not-evaluated)))
+  (t/are [item] (= 'item item) :example)
+  (t/are [] (opaque/no-rows)))
+"#;
+    let report = Session::default().check("table_test.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
 }
 
 #[test]

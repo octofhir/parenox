@@ -15,6 +15,7 @@ mod source_exports;
 mod spec_navigation;
 mod specs;
 mod test_bodies;
+mod test_templates;
 mod type_forms;
 mod type_queries;
 mod vars;
