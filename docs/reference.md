@@ -1464,6 +1464,8 @@ element type. `filter` keeps elements whose predicate result is truthy.
 `remove` keeps elements whose predicate result is nil or false. Stock
 predicates such as `map?` can narrow those elements. The checker accounts
 for deferred calls when a consumer such as `count` realizes the sequence.
+On fixed ordinary vectors, stock predicates can establish the exact
+positions and count of the surviving elements.
 `into []` also checks a `remove` transducer over a fixed ordinary vector,
 including inside a supported composition. Later stages see the surviving
 values with their updated positions.

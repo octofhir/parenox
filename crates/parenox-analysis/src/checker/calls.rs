@@ -2238,23 +2238,8 @@ impl<'model> Checker<'model> {
             ),
             "clojure.core/any?" => Type::Bool(true),
             "clojure.core/count" => return self.count(&args[0]),
-            "clojure.core/nil?" => {
-                if args[0].0.ty == Type::Nil {
-                    Type::Bool(true)
-                } else if nil_part(&args[0].0.ty) == Type::Never {
-                    Type::Bool(false)
-                } else {
-                    Type::Boolean
-                }
-            }
-            "clojure.core/some?" => {
-                if args[0].0.ty == Type::Nil {
-                    Type::Bool(false)
-                } else if nil_part(&args[0].0.ty) == Type::Never {
-                    Type::Bool(true)
-                } else {
-                    Type::Boolean
-                }
+            "clojure.core/nil?" | "clojure.core/some?" => {
+                nil_test_result(&args[0].0.ty, name == "clojure.core/nil?")
             }
             CORE_IDENTICAL => identity_result(&args[0].0.known, &args[1].0.known, written),
             // These predicates test JVM object identity with the canonical Booleans.
@@ -2562,6 +2547,16 @@ fn boolean_cast_result(actual: &Type) -> Type {
             .map_or(Type::Boolean, boolean_cast_result),
         Type::Union(parts) => Type::union(parts.iter().map(boolean_cast_result)),
         _ => Type::Bool(true),
+    }
+}
+
+fn nil_test_result(actual: &Type, matches_nil: bool) -> Type {
+    if *actual == Type::Nil {
+        Type::Bool(matches_nil)
+    } else if nil_part(actual) == Type::Never {
+        Type::Bool(!matches_nil)
+    } else {
+        Type::Boolean
     }
 }
 

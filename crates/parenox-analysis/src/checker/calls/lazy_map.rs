@@ -1,9 +1,10 @@
 //! Deferred callbacks for lazy sequence operations.
+use super::super::maps::map_predicate;
 use super::{
     CORE_IDENTITY, CORE_VECTOR, Callable, Checker, Env, LiteralContainer, PreparedCallable, Value,
-    call_returns, nil_part, predicate_type,
+    call_returns, nil_part, nil_test_result, predicate_result, predicate_type,
     sequences::{bounded_sequence_value, definitely_not_seqable},
-    vectors::{VectorOperation, element_type, selection_possibilities},
+    vectors::{VectorOperation, element_type, selection_possibilities, vector_predicate},
 };
 use crate::ContractKind;
 use crate::reader::{Form, Span};
@@ -62,24 +63,86 @@ fn callback_index(max_length: Option<usize>) -> Type {
     })
 }
 
+// These stock callbacks can test an item without invoking user code.
+enum PureSelection {
+    Identity,
+    NilTest { matches_nil: bool },
+    Map,
+    Vector,
+    Scalar(Type),
+}
+
+impl PureSelection {
+    fn from_callable(callable: &PreparedCallable<'_, '_>) -> Option<Self> {
+        let Callable::Builtin(name) = &callable.kind else {
+            return None;
+        };
+        Some(match name.as_str() {
+            CORE_IDENTITY => Self::Identity,
+            "clojure.core/nil?" | "clojure.core/some?" => Self::NilTest {
+                matches_nil: name == "clojure.core/nil?",
+            },
+            "clojure.core/map?" => Self::Map,
+            "clojure.core/vector?" => Self::Vector,
+            _ => Self::Scalar(predicate_type(name)?),
+        })
+    }
+
+    fn result(&self, item: &Type, proof: Option<&LiteralContainer>) -> Option<bool> {
+        let result = match self {
+            Self::Identity if *item == Type::Never => return None,
+            Self::Identity if item.falsey() == Type::Never => return Some(true),
+            Self::Identity => return (item.truthy() == Type::Never).then_some(false),
+            Self::NilTest { matches_nil } => nil_test_result(item, *matches_nil),
+            Self::Map => map_predicate(item),
+            Self::Vector if matches!(proof, Some(LiteralContainer::Map(_))) => Type::Bool(false),
+            Self::Vector => vector_predicate(item),
+            Self::Scalar(expected) => predicate_result(item, expected),
+        };
+        match result {
+            Type::Bool(keeps) => Some(keeps),
+            _ => None,
+        }
+    }
+}
+
 fn selection_can_prove_empty(callable: &PreparedCallable<'_, '_>, input: &Value) -> bool {
-    let Callable::Builtin(name) = &callable.kind else {
-        return false;
-    };
-    let pure_predicate = matches!(
-        name.as_str(),
-        CORE_IDENTITY
-            | "clojure.core/nil?"
-            | "clojure.core/some?"
-            | "clojure.core/map?"
-            | "clojure.core/vector?"
-    ) || predicate_type(name).is_some();
-    pure_predicate
+    PureSelection::from_callable(callable).is_some()
         && (matches!(input.known, Type::Nil | Type::Str(_) | Type::String)
             || input
                 .literal_container
                 .as_ref()
                 .is_some_and(|proof| proof.proves_ordinary_collection_class(&input.known)))
+}
+
+fn fixed_lazy_selection(
+    callable: &PreparedCallable<'_, '_>,
+    input: &Value,
+    keep_truthy: bool,
+) -> Option<Value> {
+    let (Type::Tuple(items), Some(container @ LiteralContainer::Vector(_))) =
+        (&input.known, &input.literal_container)
+    else {
+        return None;
+    };
+    let predicate = PureSelection::from_callable(callable)?;
+    let mut retained = Vec::with_capacity(items.len());
+    let mut children = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let proof = container
+            .position_child(index)
+            .filter(|proof| proof.matches_type(item));
+        if predicate.result(item, proof)? == keep_truthy {
+            retained.push(item.clone());
+            children.push(proof.cloned());
+        }
+    }
+    let mut result = Value::with_notes(
+        Type::SeqTuple(retained.into_boxed_slice()),
+        input.notes.clone(),
+    );
+    result.literal_container = Some(LiteralContainer::Positions(children.into()));
+    Some(result)
 }
 
 impl Checker<'_> {
@@ -138,8 +201,13 @@ impl Checker<'_> {
             // Constructing the lazy sequence evaluates the operands, but does
             // not traverse them or invoke the callback.
             let enclosing = checker.throws.take();
-            let result = checker
-                .fixed_lazy_transform(operation, &callable, &inputs, sources, span, scope)
+            let result = operation
+                .keeps_truthy()
+                .and_then(|keep_truthy| fixed_lazy_selection(&callable, &inputs[0].0, keep_truthy))
+                .or_else(|| {
+                    checker
+                        .fixed_lazy_transform(operation, &callable, &inputs, sources, span, scope)
+                })
                 .unwrap_or_else(|| {
                     checker
                         .lazy_transform_items(operation, &callable, selected, inputs, span, scope)
@@ -158,6 +226,13 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Option<Value> {
+        let vector_operation = match operation {
+            LazyTransform::Map => VectorOperation::Map,
+            LazyTransform::MapIndexed => VectorOperation::MapIndexed,
+            LazyTransform::Filter | LazyTransform::Remove => return None,
+            LazyTransform::Keep => VectorOperation::Keep,
+            LazyTransform::KeepIndexed => VectorOperation::KeepIndexed,
+        };
         let name = match &callable.kind {
             Callable::Builtin(name) => name.as_str(),
             Callable::Value(value) if matches!(value.known, Type::Function(_)) => value
@@ -168,24 +243,21 @@ impl Checker<'_> {
                 .as_str(),
             _ => return None,
         };
-        // These callbacks perform no user code when given the selected
-        // arguments. Their fixed results can describe a deferred traversal.
+        // Fixed results describe deferred traversal when callbacks cannot
+        // run user code for these arguments.
         if name != CORE_VECTOR
             && !(name == CORE_IDENTITY && !operation.indexed() && inputs.len() == 1)
         {
             return None;
         }
-        let operation = match operation {
-            LazyTransform::Map => VectorOperation::Map,
-            LazyTransform::MapIndexed => VectorOperation::MapIndexed,
-            LazyTransform::Filter | LazyTransform::Remove => return None,
-            LazyTransform::Keep => VectorOperation::Keep,
-            LazyTransform::KeepIndexed => VectorOperation::KeepIndexed,
-        };
         let result =
-            self.transform_fixed_vectors(callable, inputs, sources, operation, span, env)?;
-        let Type::Tuple(items) = result.known else {
-            return Some(result);
+            self.transform_fixed_vectors(callable, inputs, sources, vector_operation, span, env)?;
+        let items = match result.known {
+            Type::Tuple(items) => items,
+            // Optional positions still produce a lazy sequence with
+            // bounds, which the general traversal analysis can compute.
+            Type::Vector(_) => return None,
+            _ => return Some(result),
         };
         let children = result
             .literal_container

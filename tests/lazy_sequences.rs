@@ -226,6 +226,46 @@ fn lazy_remove_keeps_the_source_types_and_falsey_results() {
 }
 
 #[test]
+fn stock_lazy_selectors_keep_the_positions_of_definite_survivors() {
+    for (expression, result) in [
+        ("(first (filter some? [nil false :last]))", "#{false}"),
+        ("(count (remove nil? [nil false :last nil]))", "#{2}"),
+        (
+            "(:id (first (filter map? [false {:id 7} {:id 8}])))",
+            "#{7}",
+        ),
+        ("(nth (remove nil? [nil false nil :last]) 1)", "#{:last}"),
+    ] {
+        let report = check(expression, result);
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn fixed_lazy_selection_does_not_exhaust_the_eager_callback_limit() {
+    let items = ["nil", ":ready"].repeat(16).join(" ");
+    let selectors = format!("(filter some? [{items}]) ").repeat(5);
+    let expression = format!("(do {selectors} (first (mapv identity [1])))");
+    let report = check(&expression, "#{1}");
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn lazy_selection_with_optional_positions_still_returns_a_sequence() {
+    let source = r#"
+      (ns demo (:require [clojure.spec.alpha :as s]))
+      (defn kept
+        {:t/sig '[(s/nilable keyword?) :-> (s/coll-of keyword? :kind seq? :max-count 1)]}
+        [item] (keep identity [item]))
+      (defn remaining
+        {:t/sig '[(s/nilable keyword?) :-> (s/coll-of keyword? :kind seq? :max-count 1)]}
+        [item] (remove nil? [item]))
+    "#;
+    let report = Session::default().check("lazy_selection.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
 fn counting_a_lazy_selection_can_realize_a_throwing_predicate() {
     let deferred = check(
         r#"(try
