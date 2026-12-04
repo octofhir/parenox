@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use super::{
-    Declarations, Globals, Model,
+    Declarations, DeclaredValue, Globals, Model,
     declarations::{static_namespace_prelude, symbols_match},
     require::known_core_var,
     source_exports::{BodyInputChanges, SourceReads},
@@ -265,13 +265,75 @@ impl Checker<'_> {
         let Kind::List(items) = &form.kind else {
             return unsupported;
         };
-        let [head, operand, rest @ ..] = items.as_slice() else {
+        let Some((head, operands)) = items.split_first() else {
             return unsupported;
         };
+        match head.symbol() {
+            Some("do") if operands.is_empty() => {
+                return TestBody {
+                    covered: true,
+                    reaches_next: true,
+                };
+            }
+            Some("do") => return self.check_assertions(operands, env, shadowed),
+            Some("if") => {
+                if let [condition, consequent, alternative @ ..] = operands
+                    && alternative.len() <= 1
+                {
+                    return self.check_test_condition(
+                        condition,
+                        std::slice::from_ref(consequent),
+                        alternative,
+                        env,
+                        shadowed,
+                    );
+                }
+                return unsupported;
+            }
+            _ => {}
+        }
         if head.symbol().is_some_and(|name| env.contains_key(name)) {
             return unsupported;
         }
+        let [operand, rest @ ..] = operands else {
+            return self
+                .check_test_setup(form, head, env)
+                .unwrap_or(unsupported);
+        };
         match trusted_name(self.model, shadowed, head) {
+            Some(("clojure.core", macro_name @ ("when" | "when-not")))
+                if self.standard_core_name(head, env).is_some()
+                    && !self.globals.has_root_write("clojure.core", macro_name) =>
+            {
+                let (when_true, when_false) = if macro_name == "when" {
+                    (rest, &[][..])
+                } else {
+                    (&[][..], rest)
+                };
+                self.check_test_condition(operand, when_true, when_false, env, shadowed)
+            }
+            Some((
+                "clojure.core",
+                macro_name @ ("if-let" | "when-let" | "if-some" | "when-some"),
+            )) if !self.globals.has_root_write("clojure.core", macro_name)
+                && !self.globals.has_root_write("clojure.core", "destructure")
+                && let Some(operator) = self.standard_core_name(head, env) =>
+            {
+                let mut covered = true;
+                let branches = self.check_binding_conditional_paths(
+                    items,
+                    form.span,
+                    env,
+                    &operator,
+                    |checker, scope, body, _| {
+                        checker.check_test_branch(body, scope, shadowed, &mut covered)
+                    },
+                );
+                TestBody {
+                    covered,
+                    reaches_next: branches.iter().any(|value| !value.stops_evaluation()),
+                }
+            }
             Some(("clojure.test", "testing")) if operand.is_string() => {
                 self.check_assertions(rest, env, shadowed)
             }
@@ -339,8 +401,68 @@ impl Checker<'_> {
                     reaches_next: !value.stops_evaluation(),
                 }
             }
-            _ => unsupported,
+            _ => self
+                .check_test_setup(form, head, env)
+                .unwrap_or(unsupported),
         }
+    }
+
+    fn check_test_condition(
+        &mut self,
+        condition: &Form,
+        when_true: &[Form],
+        when_false: &[Form],
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+    ) -> TestBody {
+        let mut covered = true;
+        let branches = self.check_if_paths(condition, env, true, |checker, scope, truth| {
+            let body = if truth { when_true } else { when_false };
+            checker.check_test_branch(body, scope, shadowed, &mut covered)
+        });
+        TestBody {
+            covered,
+            reaches_next: branches.iter().any(|value| !value.stops_evaluation()),
+        }
+    }
+
+    fn check_test_branch(
+        &mut self,
+        body: &[Form],
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+        covered: &mut bool,
+    ) -> Value {
+        if body.is_empty() {
+            return Value::new(Type::Nil);
+        }
+        let mut branch_covered = false;
+        let value = self.check_scoped_test_body(body, env, shadowed, &mut branch_covered);
+        *covered &= branch_covered;
+        value
+    }
+
+    fn check_test_setup(&mut self, form: &Form, head: &Form, env: &Env) -> Option<TestBody> {
+        let name = head.symbol()?;
+        let Some(DeclaredValue::Function(contract)) =
+            self.model
+                .declared_value(name, self.globals, head.span.start.offset)
+        else {
+            return None;
+        };
+        let (namespace, local) = contract.origin.name.split_once('/')?;
+        if (namespace != self.model.namespace() && !self.model.names.loads_library(namespace))
+            || self.globals.has_root_write(namespace, local)
+            || (namespace == "clojure.test"
+                && matches!(local, "deftest" | "deftest-" | "is" | "testing" | "are"))
+        {
+            return None;
+        }
+        let value = self.infer(form, env);
+        Some(TestBody {
+            covered: value.is_rejected() || !value.known.contains_unknown(),
+            reaches_next: !value.stops_evaluation(),
+        })
     }
 
     fn check_scoped_test_body(

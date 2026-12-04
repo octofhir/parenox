@@ -1731,7 +1731,9 @@ assignments as coverage gaps.
 
 Source checking analyzes standard `clojure.test/deftest` bodies containing
 `is` assertions, nested `testing` groups with literal string descriptions,
-and lexical `let`, `letfn` or `doseq` bindings around those forms. `doseq`
+and lexical `let`, `letfn` or `doseq` bindings around those forms. It follows
+`do`, `if`, `when`, `when-not`, `if-let`, `when-let`, `if-some`, and `when-some`
+around assertions and checks ordinary setup calls with resolved contracts. `doseq`
 supports destructured elements and binding modifiers. A failing initializer
 can stop the test before later assertions. Standard `are`
 substitutes each row into the assertion template and reports operand errors at the

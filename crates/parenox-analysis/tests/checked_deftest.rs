@@ -82,6 +82,46 @@ fn ordinary_assertions_check_core_predicates_and_short_circuit_expressions() {
 }
 
 #[test]
+fn conditional_test_bodies_narrow_locals_and_check_reached_setup_calls() {
+    let source = r#"(ns demo.conditional-tests
+        (:require [clojure.test :as t] [clojure.string :as s] [clojure.spec.alpha :as spec]))
+      (defn prepare {:t/sig '[string? :-> string?]} [value] (s/trim value))
+      (defn optional {:t/sig '[boolean? :-> (spec/nilable string?)]} [ready?]
+        (when ready? " ready "))
+      (t/deftest conditionals
+        (do
+          (prepare "ready")
+          (let [value (optional true)]
+            (if (some? value)
+              (t/is (= "ready" (s/trim value)))
+              (t/is (nil? value))))
+          (when false (t/is (= "" (s/trim :dead-when))))
+          (when true (t/is (= "" (s/trim :live-when))))
+          (if-let [ready (optional true)]
+            (t/is (= "ready" (s/trim ready)))
+            (t/is true))
+          (when-let [flag false] (t/is (= "" (s/trim :dead-when-let))))
+          (when-some [flag false] (t/is (= "" (s/trim flag))))
+          (prepare :bad-setup)))
+      (t/deftest stops
+        (when-not false
+          (let [ignored (throw (ex-info "stop" {}))]
+            (t/is (= "" (s/trim :dead-after-throw)))))
+        (t/is (= "" (s/trim :dead-after-condition))))"#;
+    let report = Session::default().check("conditional_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let mismatches: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.code, "PNX2322");
+            &source[finding.span.start.offset..finding.span.end.offset]
+        })
+        .collect();
+    assert_eq!(mismatches, [":live-when", "flag", ":bad-setup"]);
+}
+
+#[test]
 fn two_assertions_report_distinct_argument_occurrences() {
     let source = r#"
 (ns demo.checked-test (:require [clojure.test :as t] [vendor :as v]))
