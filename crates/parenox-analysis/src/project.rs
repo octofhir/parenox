@@ -5,6 +5,7 @@ mod dependency_cycles;
 mod extern_export;
 mod function_checks;
 mod navigation;
+mod reference_checks;
 mod spec_proposals;
 mod symbols;
 
@@ -123,6 +124,8 @@ pub fn compare_externs(before: ExternSnapshot<'_>, after: ExternSnapshot<'_>) ->
 #[derive(Default)]
 struct FileCache {
     source: Arc<str>,
+    // Reference results can identify the parsed source without retaining its text.
+    source_revision: Arc<()>,
     source_hash: u64,
     snapshot: u64,
     parsed: bool,
@@ -149,12 +152,7 @@ struct FileCache {
     partial_diagnostics: Option<Vec<Diagnostic>>,
     unannotated_bodies: Option<UnannotatedBodies>,
     test_bodies: Option<CheckedTestBodies>,
-}
-
-struct FileReferences {
-    index: usize,
-    calls: BTreeMap<usize, Vec<Diagnostic>>,
-    diagnostics: Vec<Diagnostic>,
+    references: Option<reference_checks::CheckedReferences>,
 }
 
 type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
@@ -245,6 +243,7 @@ impl FileCache {
         self.model = None;
         self.unannotated_bodies = None;
         self.test_bodies = None;
+        self.references = None;
         self.known_var_surface.take();
         self.static_macro_surface.take();
     }
@@ -261,6 +260,9 @@ impl FileCache {
         if kind != FileKind::Source || self.kind != FileKind::Source {
             self.unannotated_bodies = None;
         }
+        if self.parsed {
+            self.source_revision = Arc::new(());
+        }
         self.source = Arc::from(source);
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
@@ -270,6 +272,7 @@ impl FileCache {
         self.model = None;
         self.partial_diagnostics = None;
         self.test_bodies = None;
+        self.references = None;
         self.parse_error = None;
         self.editor_syntax = None;
         self.suppressions = Suppressions::default();
@@ -1062,6 +1065,7 @@ impl Session {
                         .is_none_or(|model| !model.refresh_external_inputs(&globals))
                     {
                         cache.test_bodies = None;
+                        cache.references = None;
                         let model = Model::build(
                             declarations,
                             &cache.forms,
@@ -1102,8 +1106,11 @@ impl Session {
                 BTreeMap::new()
             };
         if self.check_unannotated
-            || entries.iter().any(|(_, cache)| cache.test_bodies.is_some())
-            || self.files.values().any(|cache| cache.test_bodies.is_some())
+            || entries
+                .iter()
+                .map(|(_, cache)| cache)
+                .chain(self.files.values())
+                .any(|cache| cache.test_bodies.is_some() || cache.references.is_some())
         {
             let changes = previous
                 .as_deref()
@@ -1118,6 +1125,7 @@ impl Session {
                     .values_mut()
                     .chain(entries.iter_mut().map(|(_, cache)| cache))
                 {
+                    cache.references = None;
                     if let Some(bodies) = &mut cache.unannotated_bodies {
                         bodies.invalidate(&changes);
                     }
@@ -1131,8 +1139,8 @@ impl Session {
                 }
             }
         }
+        let cache_reference_results = previous.is_some();
         drop(previous);
-        let mut top_level_calls = BTreeMap::new();
         let check_sources = matches!(mode, SnapshotMode::Check { .. });
         let standard_test = globals.standard_test_macros();
         let standard_assertions = check_sources
@@ -1145,136 +1153,20 @@ impl Session {
                     .as_ref()
                     .is_some_and(|item| item.refers_to_assert_expr)
             });
-        if check_sources {
-            const MIN_PARALLEL_FILES: usize = 16;
-            const MIN_PARALLEL_BYTES: usize = 256 * 1024;
-            const FILES_PER_WORKER: usize = 8;
-
-            let provider = |namespace: &str| {
-                let &index = namespaces.get(namespace)?;
-                let (_, file) = &entries[index];
-                let declarations = file.declarations.as_ref()?;
-                (built[index] && file.snapshot == self.snapshot && !ambiguous.contains(namespace))
-                    .then_some((file, declarations))
-            };
-            let known_provider = |namespace: &str| {
-                provider(namespace).filter(|(file, declarations)| {
-                    !globals.has_incomplete_var_inventory(namespace)
-                        && *file
-                            .known_var_surface
-                            .get_or_init(|| declarations.has_known_var_surface(&file.forms))
-                })
-            };
-            let check = |(index, (source, file)): (usize, &(Source<'_>, FileCache))| {
-                let declarations = file.declarations.as_ref()?;
-                let model = file.model.as_ref()?;
-                let calls = declarations.top_level_call_diagnostics(
-                    &file.forms,
-                    !namespaces.contains_key("clojure.core"),
-                    |namespace, name| {
-                        provider(namespace)
-                            .is_some_and(|(_, declarations)| declarations.source_macro(name, None))
-                    },
-                    |namespace, name, actual| {
-                        let Some((file, declarations)) = provider(namespace) else {
-                            return ProjectCall::Unknown;
-                        };
-                        let call = declarations.project_call(&file.forms, name, actual);
-                        // An arity mismatch needs a known provider Var surface.
-                        if matches!(
-                            call,
-                            ProjectCall::Function {
-                                expected_arity: Some(_),
-                                ..
-                            }
-                        ) && known_provider(namespace).is_none()
-                        {
-                            ProjectCall::Unknown
-                        } else {
-                            call.with_source_proof(Some(&globals), namespace, name)
-                        }
-                    },
-                    |form, name, source_macro| {
-                        model.check_top_level_contract_call(
-                            form,
-                            name,
-                            &globals,
-                            source.source,
-                            source_macro,
-                        )
-                    },
-                );
-                let mut diagnostics = declarations.check_referrals(|namespace, local| {
-                    known_provider(namespace).is_some_and(|(provider, declarations)| {
-                        declarations.missing_public_var(&provider.forms, local)
-                    })
-                });
-                diagnostics.extend(declarations.check_untyped_references(
-                    &file.forms,
-                    model,
-                    &globals,
-                    standard_test,
-                    |namespace, local, actual| {
-                        known_provider(namespace).map_or(
-                            ProjectCall::Unknown,
-                            |(provider, declarations)| {
-                                declarations
-                                    .project_call(&provider.forms, local, actual)
-                                    .with_source_proof(Some(&globals), namespace, local)
-                            },
-                        )
-                    },
-                ));
-                Some(FileReferences {
-                    index,
-                    calls,
-                    diagnostics,
-                })
-            };
-            let append = |result: FileReferences| {
-                let FileReferences {
-                    index,
-                    calls,
-                    diagnostics,
-                } = result;
-                if !calls.is_empty() {
-                    top_level_calls.insert(index, calls);
-                }
-                reports[index].diagnostics.extend(diagnostics);
-            };
-            let jobs = entries[..count]
-                .iter()
-                .enumerate()
-                .filter(|(_, (source, _))| mode.reports(source.path));
-            let requested = match mode {
-                SnapshotMode::Check {
-                    paths: Some(paths), ..
-                } => paths.len().min(count),
-                _ => count,
-            };
-            let workers = if requested >= MIN_PARALLEL_FILES
-                && jobs
-                    .clone()
-                    .map(|(_, (source, _))| source.source.len())
-                    .sum::<usize>()
-                    >= MIN_PARALLEL_BYTES
-            {
-                check_batch::worker_count(requested.div_ceil(FILES_PER_WORKER))
-            } else {
-                1
-            };
-            if workers > 1 {
-                let mut jobs: Vec<_> = jobs.collect();
-                jobs.sort_unstable_by_key(|(_, (source, _))| source.source.len());
-                let workers = workers.min(jobs.len().div_ceil(FILES_PER_WORKER));
-                check_batch::run(jobs, workers, || &check)
-                    .into_iter()
-                    .flatten()
-                    .for_each(append);
-            } else {
-                jobs.filter_map(check).for_each(append);
+        let top_level_calls = if check_sources {
+            reference_checks::ReferenceInputs {
+                namespaces: &namespaces,
+                ambiguous: &ambiguous,
+                built: &built,
+                globals: &globals,
+                snapshot: self.snapshot,
+                standard_test,
+                cache_results: cache_reference_results,
             }
-        }
+            .check_files(&mut entries[..count], mode, &mut reports[..count])
+        } else {
+            BTreeMap::new()
+        };
         let mut prepared_bodies =
             if check_sources && (self.check_unannotated || standard_assertions) {
                 body_checks::check_files(

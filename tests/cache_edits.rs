@@ -263,7 +263,14 @@ fn a_large_reference_batch_matches_a_selected_document_and_follows_provider_edit
     );
 
     let mut session = Session::default();
+    let cold = session.check_project(&sources, None);
     let batch = session.check_project(&sources, None);
+    for (before, after) in cold.files.iter().zip(&batch.files) {
+        assert_eq!(
+            serde_json::to_value(&before.diagnostics).unwrap(),
+            serde_json::to_value(&after.diagnostics).unwrap()
+        );
+    }
     let errors: Vec<_> = batch
         .files
         .iter()
@@ -282,6 +289,28 @@ fn a_large_reference_batch_matches_a_selected_document_and_follows_provider_edit
         serde_json::to_value(&actual.diagnostics).unwrap(),
         serde_json::to_value(&expected.diagnostics).unwrap()
     );
+
+    let fixed_consumer = consumers[17].replace("(p/accepts-one))", "(p/accepts-one 1))");
+    sources[18].source = &fixed_consumer;
+    let edited = session.check_project(&sources, None);
+    for (before, after) in batch.files.iter().zip(&edited.files) {
+        if after.path == path {
+            assert_eq!(
+                after
+                    .diagnostics
+                    .iter()
+                    .map(|finding| finding.code.as_str())
+                    .collect::<Vec<_>>(),
+                ["PNX9002"],
+                "{after:#?}"
+            );
+        } else {
+            assert_eq!(
+                serde_json::to_value(&before.diagnostics).unwrap(),
+                serde_json::to_value(&after.diagnostics).unwrap()
+            );
+        }
+    }
 
     sources[0].source = "(ns provider) (defn accepts-one ([] nil) ([x] x))";
     let fixed = session.check_project(&sources, None);

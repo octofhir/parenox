@@ -1477,6 +1477,23 @@ In 40 alternating checks of each pinned project, all findings and coverage
 matched. Median analyzer time was 165.36 and 161.19 ms on Clojure LSP and
 68.19 and 67.18 ms on Malli.
 
+## Reusing source reference checks across edits
+
+After the first snapshot, the session retains each file's reference findings
+and the revisions of the provider files it consulted. A source edit invalidates
+that file's results and any results tied to its previous revision. Changes to the
+published project inputs invalidate the cached reference pass across files.
+The first report avoids retaining reference results or tracking provider revisions.
+
+On the 512-consumer workload, the median warm check fell from 7.83 to 3.64 ms
+and the median one-consumer edit from 7.86 to 3.71 ms. Cold checks took 30.71
+and 30.55 ms. Peak resident memory moved from 72.89 to 74.00 MiB. Five
+alternating release runs checked 21 snapshots per scenario. Both pinned projects
+kept their findings and coverage in 40 paired runs in each checker mode.
+Across three 240-edit runs on the pinned Clojure LSP sources, p95 for the
+overflow edit fell from 5.29 to 4.13 ms. Each run matched 26 complete
+checkpoint reports against fresh checks.
+
 ## Parallel checks for unannotated bodies
 
 In opt-in unannotated checking, large batches of files with pending bodies
