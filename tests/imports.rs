@@ -67,8 +67,8 @@ fn validates_import_shape_conflicts_and_known_nonthrowable_classes() {
     }
     let report = Session::default().check(
         "imports.clj",
-        "(ns unknown (:import java.time.Instant))
-         (defn run {:t/sig '[:-> number?]} [] (try 1 (catch Instant e 2)))",
+        "(ns unknown (:import fixture.UnavailableException))
+         (defn run {:t/sig '[:-> number?]} [] (try 1 (catch UnavailableException e 2)))",
     );
     assert!(!report.complete, "{report:#?}");
     assert!(

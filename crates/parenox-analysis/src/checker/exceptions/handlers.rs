@@ -1,90 +1,10 @@
 //! Clojure try, catch and finally scopes.
-use super::{ExceptionMessage, THROWN_WITH_MSG, Throws};
+use super::{ExceptionClass, ExceptionMessage, THROWN_WITH_MSG, Throws};
 use crate::checker::bindings::dotted_binding_error;
 use crate::checker::{Checker, Env, LiteralContainer, Value, metadata::JavaTypeHint};
 use crate::reader::{Form, Kind};
-use crate::types::Type;
+use crate::types::{Compatibility, Type};
 use crate::{ContractOrigin, Diagnostic};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExceptionClass {
-    Throwable,
-    Error,
-    AssertionError,
-    Exception,
-    RuntimeException,
-    IllegalArgumentException,
-    ArityException,
-    IllegalStateException,
-    ClassCastException,
-    NullPointerException,
-    NegativeArraySizeException,
-    ArithmeticException,
-    IndexOutOfBoundsException,
-    ArrayIndexOutOfBoundsException,
-    ArrayStoreException,
-    ExceptionInfo,
-    IOException,
-    FileNotFoundException,
-}
-
-impl ExceptionClass {
-    pub(super) fn known_jvm_class(name: &str) -> Option<Self> {
-        if name.contains('.') {
-            Self::resolve(name)
-        } else {
-            None
-        }
-    }
-
-    fn resolve(name: &str) -> Option<Self> {
-        match name {
-            "ExceptionInfo" | "clojure.lang.ExceptionInfo" => return Some(Self::ExceptionInfo),
-            "clojure.lang.ArityException" => return Some(Self::ArityException),
-            _ => {}
-        }
-        match name {
-            "java.io.IOException" => return Some(Self::IOException),
-            "java.io.FileNotFoundException" => return Some(Self::FileNotFoundException),
-            _ => {}
-        }
-        match name.strip_prefix("java.lang.").unwrap_or(name) {
-            "Throwable" => Some(Self::Throwable),
-            "Error" => Some(Self::Error),
-            "AssertionError" => Some(Self::AssertionError),
-            "Exception" => Some(Self::Exception),
-            "RuntimeException" => Some(Self::RuntimeException),
-            "IllegalArgumentException" => Some(Self::IllegalArgumentException),
-            "IllegalStateException" => Some(Self::IllegalStateException),
-            "ClassCastException" => Some(Self::ClassCastException),
-            "NullPointerException" => Some(Self::NullPointerException),
-            "NegativeArraySizeException" => Some(Self::NegativeArraySizeException),
-            "ArithmeticException" => Some(Self::ArithmeticException),
-            "IndexOutOfBoundsException" => Some(Self::IndexOutOfBoundsException),
-            "ArrayIndexOutOfBoundsException" => Some(Self::ArrayIndexOutOfBoundsException),
-            "ArrayStoreException" => Some(Self::ArrayStoreException),
-            _ => None,
-        }
-    }
-
-    fn parent(self) -> Option<Self> {
-        match self {
-            Self::Throwable => None,
-            Self::Error | Self::Exception => Some(Self::Throwable),
-            Self::AssertionError => Some(Self::Error),
-            Self::ArityException => Some(Self::IllegalArgumentException),
-            Self::ArrayIndexOutOfBoundsException => Some(Self::IndexOutOfBoundsException),
-            Self::RuntimeException | Self::IOException => Some(Self::Exception),
-            Self::FileNotFoundException => Some(Self::IOException),
-            _ => Some(Self::RuntimeException),
-        }
-    }
-
-    pub(super) fn catches(self, class: Option<Self>) -> bool {
-        self == Self::Throwable
-            || class.is_some_and(|class| self == class || self.catches(class.parent()))
-    }
-}
 
 struct Handler<'a> {
     class: Option<ExceptionClass>,
@@ -105,7 +25,7 @@ impl Checker<'_> {
         class
             .is_none_or(|class| {
                 ExceptionClass::resolve(class)
-                    .is_some_and(|hint| hint.catches(Some(ExceptionClass::ExceptionInfo)))
+                    .is_some_and(|hint| hint.catches(Some(&ExceptionClass::ExceptionInfo)))
             })
             .then(|| message.result_type())
     }
@@ -119,7 +39,7 @@ impl Checker<'_> {
     ) -> bool {
         let Some(handler) = class
             .symbol()
-            .and_then(|name| ExceptionClass::resolve(self.model.class_name(name)))
+            .and_then(|name| self.exception_class(name).ok())
         else {
             return false;
         };
@@ -132,14 +52,14 @@ impl Checker<'_> {
         // and multi-expression bodies where their origin can be ambiguous.
         if body.len() == 1
             && value.stops_evaluation()
-            && thrown.all_caught_by(handler)
+            && thrown.all_caught_by(&handler)
             && matches!(&self.diagnostics[start..], [finding] if matches!(finding.code.as_str(), "PNX2322" | "PNX2801"))
         {
             self.diagnostics.truncate(start);
         }
         let covered = value.is_rejected() || !value.known.contains_unknown();
         if let Some(pattern) = pattern {
-            let message = thrown.caught_message(handler);
+            let message = thrown.caught_message(&handler);
             let enclosing = self.throws.take();
             let regex = self.infer_path(pattern, env, message.is_some(), false);
             self.throws = enclosing;
@@ -260,28 +180,24 @@ impl Checker<'_> {
             self.diagnostics.push(diagnostic);
             return None;
         }
-        let qualified = self.model.class_name(name);
-        let resolved = ExceptionClass::resolve(qualified);
-        if resolved.is_none() {
-            match qualified.strip_prefix("java.lang.").unwrap_or(qualified) {
-                "Object" | "String" | "Number" | "Boolean" | "Character" | "Long" | "Integer" => {
-                    self.error(
-                        "PNX1001",
-                        class.span,
-                        format!("Catch class {name} must extend Throwable"),
-                    );
-                    return None;
-                }
-                _ => {
-                    self.unsupported(
-                        class.span,
-                        format!(
-                            "Catch class {name} is outside the supported JVM exception classes"
-                        ),
-                    );
-                }
+        let resolved = match self.exception_class(name) {
+            Ok(class) => Some(class),
+            Err(Compatibility::Mismatch) => {
+                self.error(
+                    "PNX1001",
+                    class.span,
+                    format!("Catch class {name} must extend Throwable"),
+                );
+                return None;
             }
-        }
+            Err(_) => {
+                self.unsupported(
+                    class.span,
+                    format!("Catch class {name} is outside the supported JVM exception classes"),
+                );
+                None
+            }
+        };
         Some(Handler {
             class: resolved,
             class_name: name,
@@ -303,10 +219,11 @@ impl Checker<'_> {
         let mut pending = self.throws.replace(Throws::default()).unwrap();
         let mut handled = Vec::<ExceptionClass>::new();
         for handler in handlers {
-            let caught = if handled.iter().any(|class| class.catches(handler.class)) {
+            let class = handler.class.as_ref();
+            let caught = if handled.iter().any(|previous| previous.catches(class)) {
                 None
             } else {
-                pending.take_matching(handler.class)
+                pending.take_matching(class)
             };
             let reachable = caught.is_some();
             let mut value = Value::new(Type::Never);

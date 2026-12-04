@@ -1,4 +1,5 @@
 //! Explicit exceptional exits and Clojure's structured exception data.
+mod classes;
 mod effects;
 mod handlers;
 mod resources;
@@ -12,7 +13,7 @@ use super::flow::has_closed_scalar_class;
 use super::{Checker, Env, LiteralContainer, Value};
 use crate::reader::{Form, Span};
 use crate::types::{Compatibility, ExtraFields, MapType, Type};
-use handlers::ExceptionClass;
+use classes::ExceptionClass;
 
 pub(super) const THROWABLE_DESCRIPTOR: &str = "Ljava/lang/Throwable;";
 

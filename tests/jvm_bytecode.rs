@@ -260,6 +260,55 @@ fn throw_checks_nominal_classes_and_keeps_unknown_exception_paths_reachable() {
 }
 
 #[test]
+fn classpath_catches_follow_the_exception_hierarchy_and_type_the_binding() {
+    let classes = Classpath::new("nominal-catches");
+    classes.write("java/lang/Throwable", Some("java/lang/Object"), &[], &[]);
+    classes.write(
+        "fixtures/ParentFault",
+        Some("java/lang/Throwable"),
+        &[],
+        &[(1, "status", "()I")],
+    );
+    classes.write(
+        "fixtures/LeafFault",
+        Some("fixtures/ParentFault"),
+        &[],
+        &[(1, "<init>", "()V")],
+    );
+    classes.write("fixtures/OtherFault", Some("java/lang/Throwable"), &[], &[]);
+    classes.write("fixtures/PlainObject", Some("java/lang/Object"), &[], &[]);
+    let source = r#"(ns demo
+        (:require [clojure.test :as t])
+        (:import [fixtures ParentFault LeafFault OtherFault PlainObject]))
+      (defn exact {:t/sig '[:-> number?]} []
+        (let [error (LeafFault.)]
+          (try (throw error)
+               (catch OtherFault _ (inc "unreachable"))
+               (catch ParentFault caught (.status caught)))))
+      (defn open {:t/sig '[t/any :-> number?]} [value]
+        (try (throw value)
+             (catch ParentFault caught (.status caught))
+             (catch Throwable _ 0)))
+      (defn wrong-class {:t/sig '[:-> number?]} []
+        (try 0 (catch PlainObject _ 1)))
+      (t/deftest inherited-assertion
+        (let [error (LeafFault.)]
+          (t/is (thrown? ParentFault (throw error)))))"#;
+    let report = classes.session().check("nominal_test.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX1001"),
+        ["PlainObject"],
+        "{report:#?}"
+    );
+    assert_eq!(
+        findings(source, &report, "PNX9004"),
+        ["value"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 2, "{report:#?}");
+}
+
+#[test]
 fn field_nullness_uses_outer_annotations_and_all_visible_declarations() {
     const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
     const NON_NULL: &str = "Lorg/jspecify/annotations/NonNull;";

@@ -1607,6 +1607,10 @@ an `ex-info` cause. A stock `(instance? Throwable value)` guard can supply
 the same proof in its true branch. For a thrown object with a known standard
 exception class, compatible `catch` clauses receive the object type. Open
 throws keep the possible handlers reachable.
+With a complete class hierarchy in the local bytecode, `catch` and the
+`thrown?` assertions can use application exception classes. A `catch` binding
+retains the class for checking JVM member calls. An unavailable hierarchy
+retains a coverage gap.
 `ex-message` returns a nullable string. Ordinary non-exception values such
 as nil, scalar values, and literal collections produce nil. A known
 `ex-info` message retains its nullness through local bindings and reachable

@@ -1,6 +1,5 @@
 //! Possible exceptions from the current try body or handler.
-use super::handlers::ExceptionClass;
-use super::{ExtraFields, map};
+use super::ExceptionClass;
 use crate::checker::Checker;
 use crate::types::{Compatibility, Type};
 
@@ -75,22 +74,22 @@ impl Throws {
         self.unknown || !self.known.is_empty()
     }
 
-    pub(super) fn all_caught_by(&self, handler: ExceptionClass) -> bool {
+    pub(super) fn all_caught_by(&self, handler: &ExceptionClass) -> bool {
         !self.unknown
             && !self.known.is_empty()
             && self
                 .known
                 .iter()
-                .all(|raised| handler.catches(Some(raised.class)))
+                .all(|raised| handler.catches(Some(&raised.class)))
     }
 
-    pub(super) fn caught_message(&self, handler: ExceptionClass) -> Option<ExceptionMessage> {
+    pub(super) fn caught_message(&self, handler: &ExceptionClass) -> Option<ExceptionMessage> {
         if self.unknown {
             return Some(ExceptionMessage::Unknown);
         }
         self.known
             .iter()
-            .filter(|raised| handler.catches(Some(raised.class)))
+            .filter(|raised| handler.catches(Some(&raised.class)))
             .map(|raised| raised.message)
             .reduce(ExceptionMessage::join)
     }
@@ -107,15 +106,11 @@ impl Throws {
 
     pub(super) fn take_matching(
         &mut self,
-        class: Option<ExceptionClass>,
+        class: Option<&ExceptionClass>,
     ) -> Option<(Type, ExceptionMessage)> {
         if self.unknown {
-            let bound = if class == Some(ExceptionClass::ExceptionInfo) {
-                Type::ExceptionInfo(Box::new(map(ExtraFields::Open)))
-            } else {
-                Type::Throwable
-            };
-            if class == Some(ExceptionClass::Throwable) {
+            let bound = class.map_or(Type::Throwable, ExceptionClass::catch_binding_type);
+            if class == Some(&ExceptionClass::Throwable) {
                 *self = Self::default();
             }
             return Some((bound, ExceptionMessage::Unknown));
@@ -127,7 +122,7 @@ impl Throws {
         };
         let mut caught = self
             .known
-            .extract_if(.., |raised| class.catches(Some(raised.class)));
+            .extract_if(.., |raised| class.catches(Some(&raised.class)));
         let first = caught.next()?;
         let mut message = first.message;
         let ty = Type::union(std::iter::once(first.value).chain(caught.map(|raised| {
@@ -145,24 +140,35 @@ impl Checker<'_> {
         message: ExceptionMessage,
         ordinary_collection: bool,
     ) {
-        let Some(throws) = &mut self.throws else {
+        if self.throws.is_none() {
             return;
-        };
+        }
         match ty {
             Type::Never => {}
             Type::Nil => self.null_pointer(),
             Type::ExceptionInfo(_) => {
-                throws.record_message(ExceptionClass::ExceptionInfo, ty.clone(), message);
+                self.throws.as_mut().unwrap().record_message(
+                    ExceptionClass::ExceptionInfo,
+                    ty.clone(),
+                    message,
+                );
             }
-            Type::JvmObject { class, exact: true }
-                if let Some(class) = ExceptionClass::known_jvm_class(class) =>
-            {
-                let value = if class == ExceptionClass::ExceptionInfo {
-                    Type::ExceptionInfo(Box::new(map(ExtraFields::Open)))
-                } else {
-                    ty.clone()
-                };
-                throws.record_message(class, value, message);
+            Type::JvmObject { class, exact: true } if class.contains('.') => {
+                match self.exception_class(class) {
+                    Ok(class) => {
+                        let value = if class == ExceptionClass::ExceptionInfo {
+                            class.catch_binding_type()
+                        } else {
+                            ty.clone()
+                        };
+                        self.throws
+                            .as_mut()
+                            .unwrap()
+                            .record_message(class, value, message);
+                    }
+                    Err(Compatibility::Mismatch) => self.class_cast(),
+                    Err(_) => self.may_throw(),
+                }
             }
             Type::Union(parts) => {
                 for part in parts {
