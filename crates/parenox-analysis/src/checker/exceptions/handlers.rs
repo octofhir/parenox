@@ -85,6 +85,35 @@ struct Handler<'a> {
 }
 
 impl Checker<'_> {
+    pub(in crate::checker) fn check_expected_exception(
+        &mut self,
+        class: &Form,
+        body: &[Form],
+        env: &Env,
+    ) -> bool {
+        let Some(handler) = class
+            .symbol()
+            .and_then(|name| ExceptionClass::resolve(self.model.class_name(name)))
+        else {
+            return false;
+        };
+        let start = self.diagnostics.len();
+        let enclosing = self.throws.replace(Throws::default());
+        let value = self.body(body, env, false);
+        let thrown = std::mem::replace(&mut self.throws, enclosing).unwrap();
+        // Suppress a deliberate error when a single expression is proved to
+        // fail with the expected exception. Keep findings in mixed paths
+        // and multi-expression bodies where their origin can be ambiguous.
+        if body.len() == 1
+            && value.stops_evaluation()
+            && thrown.all_caught_by(handler)
+            && matches!(&self.diagnostics[start..], [finding] if matches!(finding.code.as_str(), "PNX2322" | "PNX2801"))
+        {
+            self.diagnostics.truncate(start);
+        }
+        value.is_rejected() || !value.known.contains_unknown()
+    }
+
     pub(in crate::checker) fn try_form(&mut self, forms: &[Form], env: &Env, tail: bool) -> Value {
         let first_clause = forms
             .iter()

@@ -234,6 +234,14 @@ impl Checker<'_> {
         let Some((head, args)) = items.split_first() else {
             return false;
         };
+        // assert-expr dispatches on the written symbol before resolving
+        // lexical bindings in the resulting expression.
+        if head.symbol() == Some("thrown?") {
+            return match args {
+                [class, body @ ..] => self.check_expected_exception(class, body, env),
+                _ => false,
+            };
+        }
         if head.symbol().is_some_and(|name| env.contains_key(name)) {
             return false;
         }

@@ -1962,6 +1962,7 @@ impl<'model> Checker<'model> {
                     | "clojure.core/rest"
                     | "clojure.core/keys"
                     | "clojure.core/vals"
+                    | "clojure.core/select-keys"
                     | "clojure.core/zipmap"
                     | "clojure.core/reduced"
                     | "clojure.core/reduced?"
@@ -2076,7 +2077,24 @@ impl<'model> Checker<'model> {
             "clojure.core/find" => {
                 return self.find_entry(&args[0], &args[1], written);
             }
-            "clojure.core/select-keys" => return self.select_keys(&args[0], &args[1]),
+            "clojure.core/select-keys" => {
+                // A definitely non-seqable selector fails in reduce's seq
+                // fallback before the code uses any keys from the input.
+                if self.throws.is_some()
+                    && (!sequences::definitely_not_seqable(&args[1].0.known)
+                        || self.globals.has_core_root_writes()
+                        || self
+                            .globals
+                            .project_namespaces
+                            .contains("clojure.core.protocols")
+                        || ["coll-reduce", "seq-reduce"].iter().any(|name| {
+                            self.globals.has_root_write("clojure.core.protocols", name)
+                        }))
+                {
+                    self.may_throw();
+                }
+                return self.select_keys(&args[0], &args[1]);
+            }
             "clojure.core/zipmap" => return self.zipmap(&args[0], &args[1], span),
             "clojure.lang.MapEntry/create" => {
                 let mut value = Value::new(Type::MapEntry(Box::new([

@@ -51,6 +51,15 @@ impl Throws {
         self.unknown || !self.known.is_empty()
     }
 
+    pub(super) fn all_caught_by(&self, handler: ExceptionClass) -> bool {
+        !self.unknown
+            && !self.known.is_empty()
+            && self
+                .known
+                .iter()
+                .all(|(class, _)| handler.catches(Some(*class)))
+    }
+
     pub(in crate::checker) fn extend(&mut self, other: Self) {
         if other.unknown {
             self.unknown();

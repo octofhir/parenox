@@ -1685,11 +1685,13 @@ assignments as coverage gaps.
 Source checking analyzes standard `clojure.test/deftest` bodies containing
 `is` assertions, nested `testing` groups with literal string descriptions,
 and lexical `let` bindings around those forms.
-Modeled assertions include scalar literals and selected core predicates.
-Operands use the same contracts and source diagnostics as checked function
-bodies. The runtime test command reports assertion outcomes. Computed
-messages, custom assertion dispatch, `are`, and exception assertions remain
-coverage gaps.
+Modeled assertions include scalar literals, selected core predicates, and
+`thrown?` with a recognized JVM exception class. Operands use the same
+contracts and source diagnostics as checked function bodies. A single
+expression that is proved to fail with the expected exception can omit the
+corresponding type or bounds diagnostic. The runtime test command reports
+assertion outcomes. Computed messages, custom assertion dispatch, `are`, and
+`thrown-with-msg?` remain coverage gaps.
 
 Unknown macros, runtime-created declarations, and unsupported reader or
 numeric semantics remain explicit coverage gaps. In checked code, an

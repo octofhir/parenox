@@ -88,7 +88,7 @@ fn two_assertions_report_distinct_argument_occurrences() {
 fn unsupported_assertions_keep_the_deftest_gap_and_only_proven_errors() {
     for unsupported in [
         "(t/is (= true (opaque/value)))",
-        "(t/is (thrown? Exception 1))",
+        r#"(t/is (thrown-with-msg? Exception #"message" 1))"#,
         "(t/are [x] (= x x) :value)",
         "(t/is true (str \"computed message\"))",
         "(t/is)",
@@ -122,6 +122,38 @@ fn unsupported_assertions_keep_the_deftest_gap_and_only_proven_errors() {
             "nil"
         );
     }
+}
+
+#[test]
+fn thrown_assertions_allow_proven_expected_runtime_failures() {
+    let source = r#"
+(ns demo.expected-failure (:require [clojure.test :as t]))
+(t/deftest expected
+  (t/is (thrown? ClassCastException (inc "deliberate cast failure")))
+  (t/is (thrown? IndexOutOfBoundsException (aget (int-array 0) 0)))
+  (t/is (thrown? java.lang.IllegalArgumentException (select-keys {:a 1} :a)))
+  (let [thrown? (constantly false)]
+    (t/is (thrown? RuntimeException (throw (ex-info "data" {:code :expected})))))
+  (t/is (thrown? Exception 1)))
+"#;
+    let report = Session::default().check("expected_failure_test.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+
+    let source = r#"
+(ns demo.expected-failure (:require [clojure.test :as t]))
+(t/deftest unexpected
+  (t/is (thrown? ArithmeticException (inc "unexpected cast failure"))))
+"#;
+    let report = Session::default().check("expected_failure_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        r#""unexpected cast failure""#
+    );
 }
 
 #[test]
@@ -251,9 +283,9 @@ fn covering_a_test_rechecks_a_function_whose_unknown_type_was_already_masked() {
     let opaque = r#"
 (ns demo.checked-test (:require [clojure.test :as t] [vendor :as v] [clojure.string :as str]))
 (defn example {:t/sig '[:-> string?]} [] (str/trim (v/value)))
-(t/deftest checking (t/is (thrown? Exception 0)))
+(t/deftest checking (t/is (thrown-with-msg? Exception #"message" 0)))
 "#;
-    let covered = opaque.replace("(thrown? Exception 0)", "false");
+    let covered = opaque.replace(r#"(thrown-with-msg? Exception #"message" 0)"#, "false");
     let externs = Source {
         source: "{vendor/value [:-> any?]}",
         ..VENDOR
