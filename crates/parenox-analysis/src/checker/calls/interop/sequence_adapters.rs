@@ -25,6 +25,28 @@ impl SequenceAdapter {
 }
 
 impl Checker<'_> {
+    pub(in crate::checker::calls) fn is_jvm_seqable(&self, class: &str) -> bool {
+        // These interfaces are accepted by RT.seqFrom. A raw Iterator needs
+        // iterator-seq, and Sequential alone is only a marker interface.
+        const INTERFACES: [(&str, &str); 4] = [
+            ("clojure.lang.Seqable", "clojure/lang/Seqable"),
+            ("java.lang.Iterable", "java/lang/Iterable"),
+            ("java.lang.CharSequence", "java/lang/CharSequence"),
+            ("java.util.Map", "java/util/Map"),
+        ];
+        INTERFACES.iter().any(|(name, _)| *name == class)
+            || self
+                .globals
+                .java
+                .as_ref()
+                .and_then(|java| java.surface(class, true))
+                .is_some_and(|surface| {
+                    INTERFACES
+                        .iter()
+                        .any(|(_, name)| surface.classes.contains(*name))
+                })
+    }
+
     pub(in crate::checker::calls) fn sequence_adapter(
         &mut self,
         name: &str,

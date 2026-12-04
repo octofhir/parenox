@@ -1140,6 +1140,12 @@ false through. A stable read of the original input keeps the non-nil type
 in later steps. A standard `seq` guard narrows a stable local or map lookup by
 emptiness. `when-first` makes the same nonempty refinement inside its body
 and binds the first element, which can itself be nil or false.
+
+Sequence operations such as `seq`, `first`, and `drop` use JVM class
+metadata to recognize `Iterable`, `CharSequence`, `Map`, and `Seqable`
+sources. The element type is unknown without Clojure collection evidence.
+Use `iterator-seq` to adapt a raw Java iterator before traversal.
+
 A tuple spec checks indexed positions. Sequence and reduction operations
 require evidence of ordinary vector behavior before they use those positions.
 For a structural tuple with unconfirmed traversal, Parenox reports a coverage

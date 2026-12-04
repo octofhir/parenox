@@ -1678,3 +1678,10 @@ The checker reached the bodies of 6,201 of the 6,684 declarations. The
 remaining 483 used multiple arities or variadic parameters. Unknown inline
 schemas and expansion effects appear as coverage findings. The source report
 without these externs matched the preceding release, including diagnostic IDs.
+
+The configured check exposed a false `drop` type error in
+`metabase.graph.core/transitive` for a `LinkedHashSet`. Traversal
+now uses JVM class hierarchy evidence for the interfaces accepted by the
+stock Clojure sequence reader. The configured report removed six type
+errors and two coverage findings. A Clojure 1.13.0-alpha11 probe confirmed
+traversal on a linked hash set, a Java map, and a string buffer.

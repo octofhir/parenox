@@ -2029,6 +2029,44 @@ fn regex_text_buffers_match_the_pinned_clojure_jvm() {
 }
 
 #[test]
+fn sequence_traversal_accepts_jvm_sources_and_distinguishes_raw_iterators() {
+    let classes = Classpath::new("jvm-seqable");
+    classes.write(
+        "fixtures/Inputs",
+        Some("java/lang/Object"),
+        &[],
+        &[
+            (0x0009, "values", "()Ljava/lang/Iterable;"),
+            (0x0009, "chars", "()Ljava/lang/CharSequence;"),
+            (0x0009, "entries", "()Ljava/util/Map;"),
+            (0x0009, "custom", "()Lclojure/lang/Seqable;"),
+            (0x0009, "cursor", "()Ljava/util/Iterator;"),
+        ],
+    );
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as s]))
+(defn suffix
+  {:t/sig '[:-> (s/coll-of t/any :kind seq?)]}
+  [] (drop 1 (fixtures.Inputs/values)))
+(defn text-seq
+  {:t/sig '[:-> (s/nilable (s/coll-of t/any :kind seq?))]}
+  [] (seq (fixtures.Inputs/chars)))
+(defn map-rest
+  {:t/sig '[:-> (s/coll-of t/any :kind seq?)]}
+  [] (rest (fixtures.Inputs/entries)))
+(defn custom
+  {:t/sig '[:-> (s/nilable (s/coll-of t/any :kind seq?))]}
+  [] (seq (fixtures.Inputs/custom)))
+(defn raw-iterator {:t/sig '[:-> t/any]} [] (seq (fixtures.Inputs/cursor)))"#;
+    let report = classes.session().check("demo.clj", source);
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["(fixtures.Inputs/cursor)"],
+        "{report:#?}"
+    );
+    assert_eq!(report.diagnostics.len(), 1, "{report:#?}");
+}
+
+#[test]
 fn java_results_feed_chains_without_erasing_nil_or_compiler_dispatch() {
     let classes = Classpath::new("jvm-chains");
     classes.write(

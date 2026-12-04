@@ -2073,6 +2073,17 @@ impl Checker<'_> {
                 .map_or_else(|| op.open(&Type::Character, 2), |items| op.fixed(&items)),
             Type::String => op.open(&Type::Character, 0),
             Type::JvmArray(class) if reads_array(name) => op.open(&boxed_array_element(*class), 0),
+            Type::JvmObject { class, .. } if self.is_jvm_seqable(class) => {
+                self.may_throw();
+                let result = op.open(&Type::Unknown, 0);
+                if matches!(op, ReadSequence::Start | ReadSequence::Tail) {
+                    // An implementation of Seqable or ISeq can return an
+                    // empty ISeq object directly instead of returning nil.
+                    Type::union([Type::empty_seq(), result])
+                } else {
+                    result
+                }
+            }
             Type::Map(map) => self.read_map_sequence(op, map, name, span),
             Type::Union(parts) => Type::union(
                 parts
