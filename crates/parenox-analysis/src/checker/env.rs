@@ -95,9 +95,10 @@ pub(super) enum ResultGuard {
         needle: String,
         matches: fn(&str, &str) -> bool,
     },
-    NilPredicate {
+    TypePredicate {
         subject: Selector,
-        nil_when_true: bool,
+        expected: Type,
+        true_when_matching: bool,
     },
     ShortCircuit {
         truth: bool,

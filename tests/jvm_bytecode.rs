@@ -199,6 +199,37 @@ fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str>
 }
 
 #[test]
+fn scalar_predicates_keep_possible_classpath_interface_branches() {
+    let classes = Classpath::new("jvm-interface-scalar-guard");
+    classes.write(
+        "probe/Cell",
+        Some("java/lang/Object"),
+        &[],
+        &[(0x0009, "text", "()Ljava/lang/CharSequence;")],
+    );
+    let source = r#"
+(ns demo (:require [clojure.string :as str]))
+(defn direct {:t/sig '[:-> t/any]} []
+  (let [value (probe.Cell/text)]
+    (if (string? value) (inc "direct branch") :other)))
+(defn stored {:t/sig '[:-> t/any]} []
+  (let [value (probe.Cell/text) text? (string? value)]
+    (if text? (inc "saved branch") :other)))
+(defn render {:t/sig '[:-> string?]} []
+  (let [value (probe.Cell/text) text? (string? value)]
+    (if text? (str/upper-case value) "")))
+"#;
+    let report = classes.session().check("scalar_interface.clj", source);
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(report.diagnostics.len(), 2, "{report:#?}");
+    assert_eq!(
+        findings(source, &report, "PNX2322"),
+        ["\"direct branch\"", "\"saved branch\""],
+        "{report:#?}"
+    );
+}
+
+#[test]
 fn throw_checks_nominal_classes_and_keeps_unknown_exception_paths_reachable() {
     let classes = Classpath::new("throwable-operands");
     classes.write("java/lang/Throwable", Some("java/lang/Object"), &[], &[]);

@@ -22,7 +22,7 @@ use super::recur::bounded_state;
 use super::{Checker, Env, Value, has_evaluated_metadata, nil_part};
 use crate::expand::{self, Threading};
 use crate::reader::{Form, Kind, Span};
-use crate::types::Type;
+use crate::types::{Compatibility, Type};
 
 const MAX_THREAD_EXPANSION_DEPTH: usize = 32;
 const MAX_DISCARDED_VECTOR_ALTERNATIVES: usize = 16;
@@ -1255,24 +1255,30 @@ impl Checker<'_> {
         })
     }
 
-    fn nil_predicate_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+    fn unary_predicate_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
         let Kind::List(items) = &form.kind else {
             return None;
         };
         let [head, subject] = items.as_slice() else {
             return None;
         };
-        if self.model.has_unavailable_wildcard_scope(head.symbol()?) {
+        let spelling = head.symbol()?;
+        if self.model.has_unavailable_wildcard_scope(spelling) {
             return None;
         }
-        let nil_when_true = match self.unshadowed_operation(head, env)?.as_str() {
-            "clojure.core/nil?" => true,
-            "clojure.core/some?" => false,
+        let op = self.unshadowed_operation(head, env)?;
+        let (expected, true_when_matching) = match op.as_str() {
+            "clojure.core/nil?" => (Type::Nil, true),
+            "clojure.core/some?" => (Type::Nil, false),
+            _ if self.model.can_use_standard_core(spelling, self.globals) => {
+                (predicate_type(&op)?, true)
+            }
             _ => return None,
         };
-        Some(ResultGuard::NilPredicate {
+        Some(ResultGuard::TypePredicate {
             subject: self.selector(subject, env)?,
-            nil_when_true,
+            expected,
+            true_when_matching,
         })
     }
 
@@ -1334,7 +1340,7 @@ impl Checker<'_> {
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
-            .or_else(|| self.nil_predicate_guard(form, env))
+            .or_else(|| self.unary_predicate_guard(form, env))
         {
             return Some(Arc::new(guard));
         }
@@ -1417,7 +1423,7 @@ impl Checker<'_> {
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
-            .or_else(|| self.nil_predicate_guard(form, env))
+            .or_else(|| self.unary_predicate_guard(form, env))
         {
             Self::apply_result_guard(&guard, test, env);
         } else if test.proves_non_nil()
@@ -1479,16 +1485,22 @@ impl Checker<'_> {
                     });
                 }
             }
-            ResultGuard::NilPredicate {
+            ResultGuard::TypePredicate {
                 subject,
-                nil_when_true,
+                expected,
+                true_when_matching,
             } => {
                 if let Some(truth) = test.boolean_truth() {
+                    let matches = truth == *true_when_matching;
                     refine_owner(subject, env, |ty| {
-                        if truth == *nil_when_true {
-                            nil_part(ty)
+                        if *expected == Type::Nil {
+                            if matches {
+                                nil_part(ty)
+                            } else {
+                                ty.without_nil()
+                            }
                         } else {
-                            ty.without_nil()
+                            narrow_scalar_predicate(ty, expected, matches)
                         }
                     });
                 }
@@ -1711,12 +1723,35 @@ impl Checker<'_> {
                 self.narrow_int_range(lower, upper, operand, env);
             }
             (_, [operand]) => {
-                if let Some(wanted) = predicate_type(&op) {
-                    self.narrow_subject(operand, env, |ty| narrow_by_type(ty, &wanted, truth));
+                if let Some(wanted) = predicate_type(&op)
+                    && self
+                        .model
+                        .can_use_standard_core(head.symbol().unwrap(), self.globals)
+                {
+                    self.narrow_subject(operand, env, |ty| {
+                        narrow_scalar_predicate(ty, &wanted, truth)
+                    });
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn narrow_scalar_predicate(actual: &Type, wanted: &Type, truth: bool) -> Type {
+    match actual {
+        Type::Union(parts) => Type::union(
+            parts
+                .iter()
+                .map(|part| narrow_scalar_predicate(part, wanted, truth)),
+        ),
+        Type::JvmObject { .. }
+            if truth && actual.compatibility(wanted) == Compatibility::Unproven =>
+        {
+            // A JVM interface can include a value of the tested class.
+            wanted.clone()
+        }
+        _ => narrow_by_type(actual, wanted, truth),
     }
 }
 

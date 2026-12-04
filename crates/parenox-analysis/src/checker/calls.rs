@@ -1634,6 +1634,7 @@ impl<'model> Checker<'model> {
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
+                && predicate_type(resolved).is_none()
                 && !is_string_parser(resolved)
                 && SequenceAdapter::for_name(resolved).is_none())
                 || self.model.can_use_standard_core(spelling, self.globals))

@@ -308,6 +308,9 @@ impl Globals {
 }
 
 fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
+    if namespace == "clojure.core" && super::calls::scalar_predicate_type(name).is_some() {
+        return true;
+    }
     matches!(
         (namespace, name),
         (

@@ -174,6 +174,53 @@ fn saved_nil_tests_follow_the_inline_and_the_current_var_root() {
 }
 
 #[test]
+fn saved_scalar_checks_refine_the_original_value_and_short_circuit() {
+    let report = check(
+        r#"
+(defn complete-ordinary {:t/sig '[string? :-> string?]} [value]
+  (str/upper-case value))
+(defn complete {:t/sig '[#{:user "source" ":"} :-> string?]} [cursor-value]
+  (let [keyword-value? (or (keyword? cursor-value) (= ":" (str cursor-value)))]
+    (if keyword-value? "keyword" (complete-ordinary cursor-value))))
+(defn present {:t/sig '[#{:user "source" 3} :-> string?]} [value]
+  (let [text? (string? value)
+        identifier? (keyword? value)]
+    (cond
+      text? (str/lower-case value)
+      identifier? (name value)
+      :else (str (inc value)))))
+"#,
+    );
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_replaced_scalar_predicate_drops_its_saved_refinement() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader (:require [clojure.string :as str]))
+          (defn render {:t/sig '[#{:keyword "text"} :-> string?]} [value]
+            (let [text? (string? value)] (if text? (subs value 0) "")))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/string? (constantly (constantly true)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[reader], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let updated = session.check_project(&[reader, writer], None);
+    assert!(
+        updated.files[0].diagnostics.iter().any(|finding| {
+            finding.code == "PNX2322" && finding.actual.as_deref() == Some("String | :keyword")
+        }),
+        "{updated:#?}"
+    );
+    let restored = session.check_project(&[reader], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
 fn bindings_are_scoped_and_the_initializer_is_checked_once() {
     for body in [
         "(defn f {:t/sig '[:-> number?]} [] (let [x 1] (if-let [x false] x x)))",
