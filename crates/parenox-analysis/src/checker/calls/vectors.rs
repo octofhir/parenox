@@ -886,7 +886,7 @@ impl Checker<'_> {
         let element = match filtered {
             _ if !invoked => Type::Never,
             Some(_) if result.known.truthy() == Type::Never => Type::Never,
-            Some(element) => self.filtered_element(element, callback, env),
+            Some(element) => self.filtered_element(element, callback, env, true),
             None => result.known,
         };
         Value::new(Type::Vector(Box::new(element)))
@@ -998,7 +998,7 @@ impl Checker<'_> {
                     continue;
                 }
                 exact_positions &= result.known.falsey() == Type::Never;
-                let kept = self.filtered_element(item.known.clone(), form, env);
+                let kept = self.filtered_element(item.known.clone(), form, env, true);
                 item.narrow(kept);
                 output.push(item);
             } else {
@@ -1061,20 +1061,32 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn filtered_element(&self, element: Type, callback: &Form, env: &Env) -> Type {
+    pub(super) fn filtered_element(
+        &self,
+        element: Type,
+        callback: &Form,
+        env: &Env,
+        truth: bool,
+    ) -> Type {
         let Some(name) = self.standard_core_name(callback, env) else {
             return element;
         };
         match name.as_str() {
-            "clojure.core/some?" => element.without_nil(),
-            "clojure.core/nil?" => nil_part(&element),
-            "clojure.core/empty?" => narrow_emptiness(&element, true),
-            "clojure.core/not-empty" => narrow_seq_emptiness(&element, false),
-            "clojure.core/identity" => element.truthy(),
-            "clojure.core/map?" => narrow_map_predicate(&element, true),
-            "clojure.core/vector?" => narrow_vector_predicate(&element, true),
+            "clojure.core/some?" | "clojure.core/nil?" => {
+                if truth == (name == "clojure.core/nil?") {
+                    nil_part(&element)
+                } else {
+                    element.without_nil()
+                }
+            }
+            "clojure.core/empty?" => narrow_emptiness(&element, truth),
+            "clojure.core/not-empty" => narrow_seq_emptiness(&element, !truth),
+            "clojure.core/identity" if truth => element.truthy(),
+            "clojure.core/identity" => element.falsey(),
+            "clojure.core/map?" => narrow_map_predicate(&element, truth),
+            "clojure.core/vector?" => narrow_vector_predicate(&element, truth),
             _ => match predicate_type(&name) {
-                Some(wanted) => narrow_scalar_predicate(&element, &wanted, true),
+                Some(wanted) => narrow_scalar_predicate(&element, &wanted, truth),
                 None => element,
             },
         }

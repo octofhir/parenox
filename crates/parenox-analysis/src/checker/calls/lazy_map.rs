@@ -14,6 +14,7 @@ pub(super) enum LazyTransform {
     Map,
     MapIndexed,
     Filter,
+    Remove,
     Keep,
     KeepIndexed,
 }
@@ -24,6 +25,7 @@ impl LazyTransform {
             Self::Map => "map",
             Self::MapIndexed => "map-indexed",
             Self::Filter => "filter",
+            Self::Remove => "remove",
             Self::Keep => "keep",
             Self::KeepIndexed => "keep-indexed",
         }
@@ -31,6 +33,14 @@ impl LazyTransform {
 
     fn indexed(self) -> bool {
         matches!(self, Self::MapIndexed | Self::KeepIndexed)
+    }
+
+    fn keeps_truthy(self) -> Option<bool> {
+        match self {
+            Self::Filter => Some(true),
+            Self::Remove => Some(false),
+            _ => None,
+        }
     }
 
     fn removes_nil(self) -> bool {
@@ -52,7 +62,7 @@ fn callback_index(max_length: Option<usize>) -> Type {
     })
 }
 
-fn filter_can_prove_empty(callable: &PreparedCallable<'_, '_>, input: &Value) -> bool {
+fn selection_can_prove_empty(callable: &PreparedCallable<'_, '_>, input: &Value) -> bool {
     let Callable::Builtin(name) = &callable.kind else {
         return false;
     };
@@ -168,7 +178,7 @@ impl Checker<'_> {
         let operation = match operation {
             LazyTransform::Map => VectorOperation::Map,
             LazyTransform::MapIndexed => VectorOperation::MapIndexed,
-            LazyTransform::Filter => return None,
+            LazyTransform::Filter | LazyTransform::Remove => return None,
             LazyTransform::Keep => VectorOperation::Keep,
             LazyTransform::KeepIndexed => VectorOperation::KeepIndexed,
         };
@@ -197,8 +207,8 @@ impl Checker<'_> {
         span: Span,
         env: &Env,
     ) -> Value {
-        let exact_empty =
-            operation == LazyTransform::Filter && filter_can_prove_empty(callable, &inputs[0].0);
+        let selection = operation.keeps_truthy();
+        let exact_empty = selection.is_some() && selection_can_prove_empty(callable, &inputs[0].0);
         let mut lengths = LengthBounds {
             min: usize::MAX,
             max: None,
@@ -242,25 +252,35 @@ impl Checker<'_> {
             let max_length = if lengths_known { lengths.max } else { None };
             args.insert(0, (Value::new(callback_index(max_length)), source));
         }
-        let filter_input =
-            (operation == LazyTransform::Filter && can_invoke).then(|| args[0].0.known.clone());
+        let selection_input = selection
+            .filter(|_| can_invoke)
+            .map(|truth| (args[0].0.known.clone(), truth));
         let item = self.call_prepared(callable, args, span, env, can_invoke);
         if lengths_known && !unsupported && lengths.max == Some(0) {
             return Value::new(Type::empty_seq());
         }
-        if let Some(mut element) = filter_input {
+        if let Some((mut element, truth)) = selection_input {
             if !lengths_known || item.known == Type::Never || item.is_rejected() {
                 lengths = LengthBounds::UNBOUNDED;
-            } else if item.known.truthy() == Type::Never {
-                // A predicate can throw during realization before returning false.
-                lengths.min = 0;
-                if exact_empty {
-                    lengths.max = Some(0);
+            } else {
+                let may_be_truthy = item.known.truthy() != Type::Never;
+                let may_be_falsey = item.known.falsey() != Type::Never;
+                let (may_keep, may_drop) = if truth {
+                    (may_be_truthy, may_be_falsey)
+                } else {
+                    (may_be_falsey, may_be_truthy)
+                };
+                if !may_keep {
+                    // Realization can throw before the predicate returns.
+                    lengths.min = 0;
+                    if exact_empty {
+                        lengths.max = Some(0);
+                    }
+                    element = Type::Never;
+                } else if may_drop {
+                    lengths.min = 0;
+                    element = self.filtered_element(element, callback, env, truth);
                 }
-                element = Type::Never;
-            } else if item.known.falsey() != Type::Never {
-                lengths.min = 0;
-                element = self.filtered_element(element, callback, env);
             }
             return bounded_sequence_value(element, lengths, item.notes);
         }

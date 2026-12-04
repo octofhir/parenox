@@ -337,6 +337,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "enumeration-seq"
                 | "keep"
                 | "filter"
+                | "remove"
                 | "reduce-kv"
                 | "conj"
                 | "set"

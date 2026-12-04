@@ -1459,8 +1459,9 @@ Calls through the changed Var report a coverage gap.
 It keeps exact sizes for tuple shapes and map entries, and counts UTF-16
 code units in literal strings. Counting an open sequence can realize
 values and throw.
-Two-argument `filter` checks the predicate against the source element type
-and keeps the source elements whose predicate result is truthy. Stock
+Two-argument `filter` and `remove` check the predicate against the source
+element type. `filter` keeps elements whose predicate result is truthy.
+`remove` keeps elements whose predicate result is nil or false. Stock
 predicates such as `map?` can narrow those elements. The checker accounts
 for deferred calls when a consumer such as `count` realizes the sequence.
 

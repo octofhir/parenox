@@ -206,7 +206,27 @@ fn lazy_filter_keeps_the_source_types_and_truthy_values() {
 }
 
 #[test]
-fn counting_a_lazy_filter_can_realize_a_throwing_predicate() {
+fn lazy_remove_keeps_the_source_types_and_falsey_results() {
+    for (expression, result) in [
+        ("(first (remove nil? [nil false]))", "(s/nilable #{false})"),
+        ("(count (remove nil? [false 0]))", "#{2}"),
+        ("(seq (remove some? [:present false 0]))", "nil?"),
+        (
+            "(remove identity [nil false 0 :other])",
+            "(s/coll-of #{nil false} :kind seq?)",
+        ),
+        (
+            "(first (remove map? [nil false {:id 7}]))",
+            "(s/nilable #{false})",
+        ),
+    ] {
+        let report = check(expression, result);
+        assert!(report.ok && report.complete, "{expression}: {report:#?}");
+    }
+}
+
+#[test]
+fn counting_a_lazy_selection_can_realize_a_throwing_predicate() {
     let deferred = check(
         r#"(try
             (do (filter (fn [_] (throw (ex-info "late" {}))) [1]) :deferred)
@@ -215,22 +235,26 @@ fn counting_a_lazy_filter_can_realize_a_throwing_predicate() {
     );
     assert!(deferred.ok && deferred.complete, "{deferred:#?}");
 
-    let source = r#"
+    for (operation, predicate_result) in [("filter", "false"), ("remove", "true")] {
+        let source = format!(
+            r#"
 (ns demo)
-(defn consume {:t/sig '[boolean? :-> t/any]} [fail?]
+(defn consume {{:t/sig '[boolean? :-> t/any]}} [fail?]
   (try
-    (count (filter (fn [_] (if fail? (throw (ex-info "late" {})) false)) [1]))
+    (count ({operation} (fn [_] (if fail? (throw (ex-info "late" {{}})) {predicate_result})) [1]))
     (catch ExceptionInfo _ (inc "reachable"))))
-"#;
-    let report = Session::default().check("lazy_filter.clj", source);
-    let [finding] = report.diagnostics.as_slice() else {
-        panic!("{report:#?}");
-    };
-    assert_eq!(finding.code, "PNX2322");
-    assert_eq!(
-        &source[finding.span.start.offset..finding.span.end.offset],
-        "\"reachable\""
-    );
+"#
+        );
+        let report = Session::default().check("lazy_selection.clj", &source);
+        let [finding] = report.diagnostics.as_slice() else {
+            panic!("{operation}: {report:#?}");
+        };
+        assert_eq!(finding.code, "PNX2322");
+        assert_eq!(
+            &source[finding.span.start.offset..finding.span.end.offset],
+            "\"reachable\""
+        );
+    }
 }
 
 #[test]

@@ -124,6 +124,7 @@ pub(crate) fn known_core_function(name: &str) -> bool {
             | "re-matches"
             | "reduce"
             | "reduce-kv"
+            | "remove"
             | "rest"
             | "seq"
             | "set"

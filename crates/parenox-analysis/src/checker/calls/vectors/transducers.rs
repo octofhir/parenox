@@ -184,7 +184,12 @@ impl<'model> Checker<'model> {
                         continue 'items;
                     }
                     optional |= result.known.falsey() != Type::Never;
-                    retained.narrow(self.filtered_element(retained.known.clone(), predicate, env));
+                    retained.narrow(self.filtered_element(
+                        retained.known.clone(),
+                        predicate,
+                        env,
+                        true,
+                    ));
                     item = retained;
                     continue;
                 }
