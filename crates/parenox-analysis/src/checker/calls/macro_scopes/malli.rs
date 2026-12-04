@@ -78,7 +78,7 @@ impl Checker<'_> {
         lexical.unchecked_local_vars = self
             .globals
             .has_incomplete_var_inventory(self.model.namespace());
-        let result = lexical.function_body(&clause, values, env, None);
+        let result = lexical.check_function_body(&clause, values, env, None, return_type.is_none());
         if let Some(expected) = &return_type {
             let result_span = clause.body.last().map_or(clause.span, |form| form.span);
             lexical.expect_contract(

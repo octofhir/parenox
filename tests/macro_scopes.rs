@@ -342,6 +342,41 @@ fn malli_fn_like_accepts_inline_schemas_and_checks_known_returns() {
 }
 
 #[test]
+fn unchecked_malli_returns_keep_body_errors_and_postconditions() {
+    let external = Source {
+        path: "macros.edn",
+        source: "{malli.experimental/defn {:macro :malli-fn-like}}",
+    };
+    let steps = (0..8)
+        .map(|i| format!("(:flag{i} filters) (conj :key{i})\n"))
+        .collect::<String>();
+    let source = format!(
+        "(ns app (:require [malli.experimental :as mx]))
+         (mx/defn filters-to-conditions :- :domain/unmodeled [filters]
+           (cond-> []
+             {steps}
+             true (conj (subs 42 0))))
+         (mx/defn postcondition [filters]
+           {{:post [(subs (nth % 0) 0)]}}
+           (cond-> [42] {steps}))"
+    );
+    let app = Source {
+        path: "app.clj",
+        source: &source,
+    };
+    let report = Session::default().check_project(&[app], Some(external));
+    let diagnostics = &report.files[0].diagnostics;
+    let errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|finding| finding.code == "PNX2322")
+        .map(|finding| &source[finding.span.start.offset..finding.span.end.offset])
+        .collect();
+    assert_eq!(errors, ["42", "(nth % 0)"], "{report:#?}");
+    assert!(diagnostics.iter().any(|finding| finding.code == "PNX9009"
+        && finding.message == "This inline Malli schema is unchecked"));
+}
+
+#[test]
 fn inline_schema_scope_can_describe_a_generated_macro_in_an_incomplete_provider() {
     let external = Source {
         path: "macros.edn",

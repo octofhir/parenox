@@ -1711,3 +1711,16 @@ forms. In five paired release runs with the Malli externs, median peak
 RSS fell from 1.46 GiB to 1.34 GiB and wall time from 6.37 s to 6.35 s.
 Three pairs with built-in contracts moved from 1.21 GiB to 1.10 GiB.
 Diagnostic IDs, positions, and coverage matched in both modes.
+
+### Conditional threading in Malli bodies
+
+Checking `filters->where` in Metabase's session management namespace
+briefly needed about 165 MiB to represent the vector alternatives of a
+single `cond->` chain. The inline schema adapter can now compact terminal
+vector-building steps when it cannot use a return schema. Body errors,
+postconditions, and primitive return checks still use the ordinary
+checker rules.
+
+Five paired release checks with the Malli externs moved median peak RSS
+from 1.34 GiB to 1.16 GiB and wall time from 6.36 s to 5.49 s. The
+full reports matched in diagnostics, IDs, positions, and coverage.
