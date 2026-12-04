@@ -12,6 +12,7 @@ use crate::Diagnostic;
 use crate::checker::{
     Checker, Env, Value,
     calls::{CORE_INSTANCE, call_returns, is_modeled_call},
+    exceptions::THROWN_WITH_MSG,
 };
 use crate::reader::{Form, Kind, Span};
 use crate::types::Type;
@@ -183,10 +184,14 @@ impl Declarations {
             let env = Env::new();
             let covered = checker.check_assertions(body, &env, &shadowed).covered
                 && !checker.has_unproven_expectation
-                && !checker
-                    .diagnostics
-                    .iter()
-                    .any(|item| item.code.starts_with("PNX9"));
+                && !checker.diagnostics.iter().any(|item| {
+                    item.code.starts_with("PNX9")
+                        && !(item.code == "PNX9001"
+                            && item
+                                .contract
+                                .as_ref()
+                                .is_some_and(|origin| origin.name == THROWN_WITH_MSG))
+                });
             if covered {
                 checked.insert(head.span.start.offset);
             }
@@ -352,7 +357,17 @@ impl Checker<'_> {
         match head.symbol() {
             Some("thrown?") => {
                 return match args {
-                    [class, body @ ..] => self.check_expected_exception(class, body, env),
+                    [class, body @ ..] => self.check_expected_exception(class, body, None, env),
+                    _ => false,
+                };
+            }
+            Some("thrown-with-msg?") => {
+                return match args {
+                    [class, pattern, body @ ..]
+                        if !self.globals.has_root_write("clojure.core", "re-find") =>
+                    {
+                        self.check_expected_exception(class, body, Some(pattern), env)
+                    }
                     _ => false,
                 };
             }

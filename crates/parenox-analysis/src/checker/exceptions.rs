@@ -3,11 +3,12 @@ mod effects;
 mod handlers;
 mod resources;
 
-pub(super) use effects::Throws;
+pub(super) use effects::{ExceptionMessage, Throws};
+pub(super) const THROWN_WITH_MSG: &str = "clojure.test/thrown-with-msg?";
 
 use std::collections::BTreeMap;
 
-use super::{Checker, Env, Value};
+use super::{Checker, Env, LiteralContainer, Value};
 use crate::reader::{Form, Span};
 use crate::types::{ExtraFields, MapType, Type};
 
@@ -20,7 +21,11 @@ impl Checker<'_> {
         let value = self.infer(exception, env);
         self.expect(&value, &Type::Throwable.nilable(), exception.span, "throw");
         if let Some(throws) = &mut self.throws {
-            throws.throw_value(&value.known);
+            let message = match value.literal_container {
+                Some(LiteralContainer::ExceptionMessage(message)) => message,
+                _ => ExceptionMessage::Unknown,
+            };
+            throws.throw_value(&value.known, message);
         }
         Value::new(Type::Never)
     }
@@ -45,10 +50,20 @@ impl Checker<'_> {
         if let Some((cause, span)) = args.get(2) {
             self.expect(cause, &cause_type, *span, "ex-info cause");
         }
-        Value::with_notes(
-            Type::ExceptionInfo(Box::new(exception_data(&data.known))),
-            data.notes.clone(),
-        )
+        let literal_container = if message.known == Type::Nil {
+            Some(LiteralContainer::ExceptionMessage(ExceptionMessage::Nil))
+        } else if message.known.subtype_of(&Type::String) {
+            Some(LiteralContainer::ExceptionMessage(ExceptionMessage::NonNil))
+        } else {
+            None
+        };
+        Value {
+            literal_container,
+            ..Value::with_notes(
+                Type::ExceptionInfo(Box::new(exception_data(&data.known))),
+                data.notes.clone(),
+            )
+        }
     }
 
     pub(super) fn ex_data(&mut self, value: &Value) -> Value {

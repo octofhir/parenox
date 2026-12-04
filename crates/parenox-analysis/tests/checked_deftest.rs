@@ -90,7 +90,7 @@ fn two_assertions_report_distinct_argument_occurrences() {
 fn unsupported_assertions_keep_the_deftest_gap_and_only_proven_errors() {
     for unsupported in [
         "(t/is (= true (opaque/value)))",
-        r#"(t/is (thrown-with-msg? Exception #"message" 1))"#,
+        r#"(t/is (thrown-with-msg? java.lang.SecurityException #"message" 1))"#,
         "(t/are [x] (= {:value x} {:value x}) :value)",
         "(t/is true (str \"computed message\"))",
         "(t/is)",
@@ -395,9 +395,12 @@ fn covering_a_test_rechecks_a_function_whose_unknown_type_was_already_masked() {
     let opaque = r#"
 (ns demo.checked-test (:require [clojure.test :as t] [vendor :as v] [clojure.string :as str]))
 (defn example {:t/sig '[:-> string?]} [] (str/trim (v/value)))
-(t/deftest checking (t/is (thrown-with-msg? Exception #"message" 0)))
+(t/deftest checking (t/is (thrown-with-msg? java.lang.SecurityException #"message" 0)))
 "#;
-    let covered = opaque.replace(r#"(thrown-with-msg? Exception #"message" 0)"#, "false");
+    let covered = opaque.replace(
+        r#"(thrown-with-msg? java.lang.SecurityException #"message" 0)"#,
+        "false",
+    );
     let externs = Source {
         source: "{vendor/value [:-> any?]}",
         ..VENDOR

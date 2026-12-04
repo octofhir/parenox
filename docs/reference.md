@@ -1730,12 +1730,15 @@ original row values. Templates can contain scalar forms, lists, vectors,
 and quotes with simple symbol parameters. Map and set templates and tables
 that exceed the checker's expansion limits retain a coverage gap.
 Modeled assertions include scalar literals, selected core predicates,
-`instance?`, and `thrown?` with a recognized JVM exception class. Operands use the same
-contracts and source diagnostics as checked function bodies. A single
-expression that is proved to fail with the expected exception can omit the
-corresponding type or bounds diagnostic. The runtime test command reports
-assertion outcomes. Computed messages, custom assertion dispatch, and
-`thrown-with-msg?` remain coverage gaps.
+`instance?`, and `thrown?` or `thrown-with-msg?` with a recognized JVM exception
+class. Operands use the same contracts and source diagnostics as checked
+function bodies. A message assertion checks the regex on paths where the
+exception can be caught. A nil exception message reports a type mismatch.
+When its nullness is unknown, the checker reports incomplete message coverage.
+A single expression proved to fail with the expected exception can omit
+the corresponding type or bounds diagnostic. The runtime test command reports
+assertion outcomes. Computed assertion labels and custom assertion dispatch
+remain coverage gaps.
 
 Unknown macros, runtime-created declarations, and unsupported reader or
 numeric semantics remain explicit coverage gaps. In checked code, an

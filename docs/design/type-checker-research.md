@@ -1547,3 +1547,17 @@ Five alternating release runs over 128 files and 4,097 JVM field calls
 measured cold medians of 25.75 and 25.05 ms, warm medians of 0.86 and
 0.83 ms, and edit medians of 1.02 and 0.99 ms. The 40 alternating checks
 on each pinned project matched in diagnostics and coverage.
+
+## Exception message assertions
+
+The stock `thrown-with-msg?` assertion evaluates its pattern after catching
+the specified class. A modeled `ex-info` call keeps evidence about whether
+its message is nil. This lets the checker validate a caught message and
+report an explicit coverage gap where the message has an unknown nullness.
+
+Four generic test coverage findings in a fixture became two type errors
+and one message coverage finding. The JVM run confirmed the evaluation
+order and assertion outcomes on Clojure 1.13.0-alpha11. In 40 alternating
+release checks, diagnostics and coverage matched on both pinned projects.
+Their analyzer medians were 125.27 and 127.06 ms for Clojure LSP and 80.51
+and 76.69 ms for Malli.

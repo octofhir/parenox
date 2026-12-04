@@ -1,9 +1,10 @@
 //! Clojure try, catch and finally scopes.
-use super::Throws;
+use super::{ExceptionMessage, THROWN_WITH_MSG, Throws};
 use crate::checker::bindings::dotted_binding_error;
 use crate::checker::{Checker, Env, Value, metadata::JavaTypeHint};
 use crate::reader::{Form, Kind};
 use crate::types::Type;
+use crate::{ContractOrigin, Diagnostic};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExceptionClass {
@@ -89,6 +90,7 @@ impl Checker<'_> {
         &mut self,
         class: &Form,
         body: &[Form],
+        pattern: Option<&Form>,
         env: &Env,
     ) -> bool {
         let Some(handler) = class
@@ -111,7 +113,44 @@ impl Checker<'_> {
         {
             self.diagnostics.truncate(start);
         }
-        value.is_rejected() || !value.known.contains_unknown()
+        let covered = value.is_rejected() || !value.known.contains_unknown();
+        if let Some(pattern) = pattern {
+            let message = thrown.caught_message(handler);
+            let enclosing = self.throws.take();
+            let regex = self.infer_path(pattern, env, message.is_some(), false);
+            self.throws = enclosing;
+            if let Some(message) = message
+                && !regex.stops_evaluation()
+            {
+                self.expect(
+                    &regex,
+                    &Type::Pattern,
+                    pattern.span,
+                    "thrown-with-msg? pattern",
+                );
+                if regex.known.subtype_of(&Type::Pattern) {
+                    match message {
+                        ExceptionMessage::Nil => self.expect(
+                            &Value::new(Type::Nil),
+                            &Type::String,
+                            class.span,
+                            "thrown-with-msg? exception message",
+                        ),
+                        ExceptionMessage::Unknown if covered => {
+                            let mut finding = Diagnostic::analysis_gap(
+                                "PNX9001",
+                                class.span,
+                                "thrown-with-msg? cannot prove the caught exception has a non-nil message",
+                            );
+                            finding.contract = Some(ContractOrigin::builtin(THROWN_WITH_MSG));
+                            self.diagnostics.push(finding);
+                        }
+                        ExceptionMessage::Unknown | ExceptionMessage::NonNil => {}
+                    }
+                }
+            }
+        }
+        covered
     }
 
     pub(in crate::checker) fn try_form(&mut self, forms: &[Form], env: &Env, tail: bool) -> Value {

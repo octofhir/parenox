@@ -4,10 +4,30 @@ use super::{ExtraFields, map};
 use crate::checker::Checker;
 use crate::types::Type;
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::checker) enum ExceptionMessage {
+    Unknown,
+    Nil,
+    NonNil,
+}
+
+impl ExceptionMessage {
+    fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unknown }
+    }
+}
+
+#[derive(Clone)]
+struct Raised {
+    class: ExceptionClass,
+    value: Type,
+    message: ExceptionMessage,
+}
+
 #[derive(Clone, Default)]
 pub(in crate::checker) struct Throws {
     unknown: bool,
-    known: Vec<(ExceptionClass, Type)>,
+    known: Vec<Raised>,
 }
 
 impl Throws {
@@ -17,30 +37,43 @@ impl Throws {
     }
 
     fn record(&mut self, class: ExceptionClass, ty: Type) {
-        if self.unknown
-            || self
-                .known
-                .iter()
-                .any(|(previous, value)| *previous == class && *value == ty)
+        self.record_message(class, ty, ExceptionMessage::Unknown);
+    }
+
+    fn record_message(&mut self, class: ExceptionClass, value: Type, message: ExceptionMessage) {
+        if self.unknown {
+            return;
+        }
+        if let Some(previous) = self
+            .known
+            .iter_mut()
+            .find(|previous| previous.class == class && previous.value == value)
         {
+            previous.message = previous.message.join(message);
             return;
         }
         if self.known.len() >= 32 {
             self.unknown();
         } else {
-            self.known.push((class, ty));
+            self.known.push(Raised {
+                class,
+                value,
+                message,
+            });
         }
     }
 
-    pub(super) fn throw_value(&mut self, ty: &Type) {
+    pub(super) fn throw_value(&mut self, ty: &Type, message: ExceptionMessage) {
         match ty {
             Type::Never => {}
             Type::Throwable | Type::Unknown => self.unknown(),
-            Type::ExceptionInfo(_) => self.record(ExceptionClass::ExceptionInfo, ty.clone()),
+            Type::ExceptionInfo(_) => {
+                self.record_message(ExceptionClass::ExceptionInfo, ty.clone(), message);
+            }
             Type::Nil => self.record(ExceptionClass::NullPointerException, Type::Throwable),
             Type::Union(parts) => {
                 for part in parts {
-                    self.throw_value(part);
+                    self.throw_value(part, message);
                 }
             }
             _ => self.record(ExceptionClass::ClassCastException, Type::Throwable),
@@ -57,15 +90,26 @@ impl Throws {
             && self
                 .known
                 .iter()
-                .all(|(class, _)| handler.catches(Some(*class)))
+                .all(|raised| handler.catches(Some(raised.class)))
+    }
+
+    pub(super) fn caught_message(&self, handler: ExceptionClass) -> Option<ExceptionMessage> {
+        if self.unknown {
+            return Some(ExceptionMessage::Unknown);
+        }
+        self.known
+            .iter()
+            .filter(|raised| handler.catches(Some(raised.class)))
+            .map(|raised| raised.message)
+            .reduce(ExceptionMessage::join)
     }
 
     pub(in crate::checker) fn extend(&mut self, other: Self) {
         if other.unknown {
             self.unknown();
         } else {
-            for (class, ty) in other.known {
-                self.record(class, ty);
+            for raised in other.known {
+                self.record_message(raised.class, raised.value, raised.message);
             }
         }
     }
@@ -87,8 +131,8 @@ impl Throws {
         };
         let caught = Type::union(
             self.known
-                .extract_if(.., |(thrown, _)| class.catches(Some(*thrown)))
-                .map(|(_, ty)| ty),
+                .extract_if(.., |raised| class.catches(Some(raised.class)))
+                .map(|raised| raised.value),
         );
         (caught != Type::Never).then_some(caught)
     }

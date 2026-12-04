@@ -206,6 +206,46 @@ fn a_changed_traversal_var_invalidates_cached_doseq_assertions() {
 }
 
 #[test]
+fn message_assertions_check_patterns_only_when_the_expected_class_can_be_caught() {
+    let source = r#"(ns demo.messages (:require [clojure.test :as t]))
+        (t/deftest valid
+          (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"failure"
+                  (let [failure (ex-info "failure" {})] (throw failure)))))
+        (t/deftest wrong-pattern
+          (t/is (thrown-with-msg? clojure.lang.ExceptionInfo "plain"
+                  (throw (ex-info "failure" {})))))
+        (t/deftest pattern-not-reached
+          (t/is (thrown-with-msg? clojure.lang.ExceptionInfo (inc "unreached") (throw nil)))
+          (t/is (thrown-with-msg? clojure.lang.ExceptionInfo (inc "unreached") :normal)))"#;
+    let report = Session::default().check("messages_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    let range = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[range], r#""plain""#);
+}
+
+#[test]
+fn message_assertions_distinguish_a_nil_message_from_an_unproven_message() {
+    let source = r#"(ns demo.messages (:require [clojure.test :as t]))
+        (t/deftest no-message
+          (t/is (thrown-with-msg? clojure.lang.ExceptionInfo #"failure"
+                  (throw (ex-info nil {})))))
+        (t/deftest may-have-message
+          (t/is (thrown-with-msg? IndexOutOfBoundsException #"failure" (aget (int-array 0) 0))))"#;
+    let report = Session::default().check("messages_test.clj", source);
+    let [missing, unchecked] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(missing.code, "PNX2322");
+    assert_eq!(missing.actual.as_deref(), Some("Nil"));
+    assert_eq!(unchecked.code, "PNX9001");
+    assert!(unchecked.message.contains("non-nil message"));
+}
+
+#[test]
 fn nested_test_bindings_fit_on_a_checker_thread() {
     let nested = 120;
     for binding in ["(let [] ", "(letfn [] ", "(doseq [] "] {

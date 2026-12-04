@@ -15,7 +15,7 @@ mod quote;
 mod recur;
 
 use env::Env;
-use exceptions::Throws;
+use exceptions::{ExceptionMessage, Throws};
 pub(crate) use model::{
     BodyInputChanges, CheckedMethodBodies, CheckedTestBodies, Contract, Declarations,
     DocumentReferences, EncodeError, ExternCache, Function, Globals, InterfaceKey, Model,
@@ -102,6 +102,7 @@ impl Model {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LiteralContainer {
     ArrayLength(usize),
+    ExceptionMessage(ExceptionMessage),
     Map(Option<Arc<BTreeMap<Type, LiteralContainer>>>),
     Set(Option<Arc<[Type]>>),
     Vector(Option<Arc<[Option<LiteralContainer>]>>),
@@ -145,6 +146,7 @@ impl LiteralContainer {
     fn matches_type(&self, ty: &Type) -> bool {
         match (self, ty) {
             (Self::ArrayLength(_), Type::JvmArray(_)) => true,
+            (Self::ExceptionMessage(_), Type::ExceptionInfo(_)) => true,
             (Self::Map(_), Type::Map(_)) => true,
             (Self::Set(_), Type::Set(_)) | (Self::GroupBuckets, Type::Map(_)) => true,
             (Self::NonemptyVector, Type::Tuple(items)) => !items.is_empty(),
