@@ -1615,6 +1615,9 @@ retains a coverage gap.
 as nil, scalar values, and literal collections produce nil. A known
 `ex-info` message retains its nullness through local bindings and reachable
 `catch` clauses, including when read through the JVM `getMessage` method.
+`ex-cause` and JVM `getCause` retain the cause type of a known `ex-info`
+value through those same scopes. For an arbitrary Throwable, `ex-cause`
+returns a nullable Throwable. Proven non-exception values produce nil.
 Explicit imports and the pinned Clojure/JVM default imports resolve as class
 values, which report a type analysis coverage gap.
 [JVM default import table](https://github.com/clojure/clojure/blob/cbf52795e0b8767c93980e73c437212cf8a29a36/src/jvm/clojure/lang/RT.java#L40-L147)

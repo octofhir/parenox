@@ -34,7 +34,7 @@ Parenox checks Clojure source without loading namespaces or running project code
 | Nullable generic results | `(s/nilable a)` preserves a known parameter type alongside `nil`, for example in a dictionary lookup. A nullable callback result alone cannot witness a parameter. |
 | Macro scopes | An EDN `:let-like` description supplies sequential lexical bindings for an external macro. Result, effects and tail positions remain explicitly unchecked. |
 | Compatibility | Structural checks distinguish a proven match, a mismatch and an unproven comparison. An unknown field cannot hide a known mismatch elsewhere. Recursive specs still report a gap. Function compatibility checks variance for matching arities. |
-| Diagnostics | Parenox exposes spans, stable rule codes, occurrence IDs, the contract source and a `complete` flag. Occurrence IDs are stable for repeated checks of the same snapshot, not across source moves. Source comments can suppress one rule for one form without changing the inferred type. Trust baselines and coverage are not yet supported. |
+| Diagnostics | Parenox exposes spans, stable rule codes, occurrence IDs, the contract source and a `complete` flag. Repeated checks of the same snapshot keep the occurrence IDs. A source comment can suppress a rule for one form. A CLI baseline can accept matching type findings while keeping them visible in JSON and SARIF. |
 
 ## What to borrow from other languages
 
@@ -47,6 +47,14 @@ Parenox checks Clojure source without loading namespaces or running project code
 | [Python typing and typeshed](https://typing.python.org/en/latest/spec/distributing.html) and [Sorbet RBI](https://sorbet.org/docs/rbi) | Keep externs inert, record each contract's origin, and report conflicts instead of silently replacing core. A declaration for project code must supply inputs for checking its body, not hide the body. | Loading a library to discover types during `check`, or treating a library signature as proof of its implementation. |
 | [Sorbet check levels](https://sorbet.org/docs/static) and [TypeScript project references](https://www.typescriptlang.org/docs/handbook/project-references.html) | Change diagnostic policy independently from type semantics. Keep exported types separate from diagnostic completeness and trust; compare warm results with a clean check after every kind of interface edit. | A new build graph or daemon before measuring the session we already have; counting annotations as coverage. |
 | [Koka](https://arxiv.org/abs/1406.2061) | Extend the existing exception analysis with the distinction between effects now and effects when a returned callback or lazy value runs. A handler only removes the exceptions it can catch. | A general effect language, runtime handlers or a single `pure` flag. |
+
+The analysis session records which Vars and project inputs each cached check
+reads. An edit reruns checks whose inputs changed. The language server can
+return an unchanged diagnostic report when the client already has its result
+ID. A CLI baseline supports adopting type checking on existing projects.
+These choices follow ideas described by Astral's ty. [Incremental language
+server](https://docs.astral.sh/ty/features/language-server/#fine-grained-incrementality),
+[diagnostic baselines](https://docs.astral.sh/ty/suppression/#baselines).
 
 ## Crabjure: a Rust reference for Clojure analysis
 
@@ -1597,3 +1605,14 @@ order and assertion outcomes on Clojure 1.13.0-alpha11. In 40 alternating
 release checks, diagnostics and coverage matched on both pinned projects.
 Their analyzer medians were 125.27 and 127.06 ms for Clojure LSP and 80.51
 and 76.69 ms for Malli.
+
+The same exception evidence carries the cause type established by a stock
+`ex-info` constructor into reachable handlers. Both `ex-cause` and the JVM
+`getCause` method can use that type. Open virtual calls can still raise an
+exception through an override.
+
+Thirty-one paired release checks of 4,000 functions constructing and catching
+`ex-info` matched after removing timing and counters. Median analyzer time
+was 36.17 and 35.55 ms. The pinned Clojure fixture verified cause identity,
+message and cause access through a handler, and exceptions from an overridden
+cause accessor.

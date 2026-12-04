@@ -4,10 +4,11 @@ mod effects;
 mod handlers;
 mod resources;
 
-pub(super) use effects::{ExceptionMessage, Throws};
+pub(super) use effects::{ExceptionFacts, ExceptionMessage, Throws};
 pub(super) const THROWN_WITH_MSG: &str = "clojure.test/thrown-with-msg?";
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::flow::has_closed_scalar_class;
 use super::{Checker, Env, LiteralContainer, Value};
@@ -32,11 +33,11 @@ impl Checker<'_> {
             "throw",
             compatibility,
         );
-        let message = match value.literal_container {
-            Some(LiteralContainer::ExceptionMessage(message)) => message,
-            _ => ExceptionMessage::Unknown,
+        let facts = match &value.literal_container {
+            Some(LiteralContainer::ExceptionInfo(facts)) => Some(facts),
+            _ => None,
         };
-        self.record_thrown_value(&value.known, message, ordinary_collection(&value));
+        self.record_thrown_value(&value.known, facts, ordinary_collection(&value));
         Value::new(Type::Never)
     }
 
@@ -58,18 +59,28 @@ impl Checker<'_> {
         }
         self.expect(message, &message_type, *message_span, "ex-info message");
         self.expect(data, &data_type, *data_span, "ex-info data");
-        if let Some((cause, span, proof)) = cause {
+        let cause = if let Some((cause, span, proof)) = cause {
             self.expect_compatibility(cause, &cause_type, span, "ex-info cause", proof);
-        }
-        let literal_container = if message.known == Type::Nil {
-            Some(LiteralContainer::ExceptionMessage(ExceptionMessage::Nil))
-        } else if message.known.subtype_of(&Type::String) {
-            Some(LiteralContainer::ExceptionMessage(ExceptionMessage::NonNil))
+            if proof == Compatibility::Proven {
+                cause.known.clone()
+            } else {
+                cause_type
+            }
         } else {
-            None
+            Type::Nil
+        };
+        let message = if message.known == Type::Nil {
+            ExceptionMessage::Nil
+        } else if message.known.subtype_of(&Type::String) {
+            ExceptionMessage::NonNil
+        } else {
+            ExceptionMessage::Unknown
         };
         Value {
-            literal_container,
+            literal_container: Some(LiteralContainer::ExceptionInfo(Arc::new(ExceptionFacts {
+                message,
+                cause,
+            }))),
             ..Value::with_notes(
                 Type::ExceptionInfo(Box::new(exception_data(&data.known))),
                 data.notes.clone(),
@@ -137,37 +148,48 @@ impl Checker<'_> {
     }
 
     pub(super) fn ex_message(&mut self, value: &Value) -> Value {
-        let ty = match value.literal_container {
-            Some(LiteralContainer::ExceptionMessage(message)) => message.result_type(),
-            _ if ordinary_collection(value) => Type::Nil,
-            _ => self.exception_message_type(&value.known),
+        self.exception_accessor(value, Type::String, |facts| facts.message.result_type())
+    }
+
+    pub(super) fn ex_cause(&mut self, value: &Value) -> Value {
+        self.exception_accessor(value, Type::Throwable, |facts| facts.cause.clone())
+    }
+
+    fn exception_accessor(
+        &mut self,
+        value: &Value,
+        result: Type,
+        exact: impl FnOnce(&ExceptionFacts) -> Type,
+    ) -> Value {
+        if let Some(LiteralContainer::ExceptionInfo(facts)) = &value.literal_container {
+            return Value::with_notes(exact(facts), value.notes.clone());
+        }
+        let ty = if ordinary_collection(value) {
+            Type::Nil
+        } else {
+            self.exception_accessor_type(&value.known, &result)
         };
-        if self.throws.is_some()
-            && ty != Type::Nil
-            && ty != Type::Never
-            && !matches!(
-                value.literal_container,
-                Some(LiteralContainer::ExceptionMessage(_))
-            )
-        {
+        if ty != Type::Nil && ty != Type::Never {
             self.may_throw();
         }
         Value::with_notes(ty, value.notes.clone())
     }
 
-    fn exception_message_type(&self, ty: &Type) -> Type {
+    fn exception_accessor_type(&self, ty: &Type, result: &Type) -> Type {
         match ty {
             Type::Never => Type::Never,
             Type::Nil => Type::Nil,
-            Type::Union(parts) => {
-                Type::union(parts.iter().map(|part| self.exception_message_type(part)))
-            }
+            Type::Union(parts) => Type::union(
+                parts
+                    .iter()
+                    .map(|part| self.exception_accessor_type(part, result)),
+            ),
             Type::Parameter(parameter) => parameter.upper.as_ref().map_or_else(
-                || Type::String.nilable(),
-                |upper| self.exception_message_type(upper),
+                || result.clone().nilable(),
+                |upper| self.exception_accessor_type(upper, result),
             ),
             ty if self.throwable_compatibility(ty) == Compatibility::Mismatch => Type::Nil,
-            _ => Type::String.nilable(),
+            _ => result.clone().nilable(),
         }
     }
 }

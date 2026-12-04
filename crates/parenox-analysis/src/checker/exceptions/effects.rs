@@ -1,4 +1,6 @@
 //! Possible exceptions from the current try body or handler.
+use std::sync::Arc;
+
 use super::ExceptionClass;
 use crate::checker::Checker;
 use crate::types::{Compatibility, Type};
@@ -11,7 +13,7 @@ pub(in crate::checker) enum ExceptionMessage {
 }
 
 impl ExceptionMessage {
-    pub(in crate::checker) fn join(self, other: Self) -> Self {
+    fn join(self, other: Self) -> Self {
         if self == other { self } else { Self::Unknown }
     }
 
@@ -24,11 +26,37 @@ impl ExceptionMessage {
     }
 }
 
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(in crate::checker) struct ExceptionFacts {
+    pub(super) message: ExceptionMessage,
+    pub(super) cause: Type,
+}
+
+impl ExceptionFacts {
+    pub(in crate::checker) fn join(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
+        if left == right {
+            return left;
+        }
+        Arc::new(Self {
+            message: left.message.join(right.message),
+            cause: Type::union([left.cause.clone(), right.cause.clone()]),
+        })
+    }
+}
+
+fn joined_facts(
+    left: Option<Arc<ExceptionFacts>>,
+    right: Option<Arc<ExceptionFacts>>,
+) -> Option<Arc<ExceptionFacts>> {
+    left.zip(right)
+        .map(|(left, right)| ExceptionFacts::join(left, right))
+}
+
 #[derive(Clone)]
 struct Raised {
     class: ExceptionClass,
     value: Type,
-    message: ExceptionMessage,
+    facts: Option<Arc<ExceptionFacts>>,
 }
 
 #[derive(Clone, Default)]
@@ -44,10 +72,15 @@ impl Throws {
     }
 
     fn record(&mut self, class: ExceptionClass, ty: Type) {
-        self.record_message(class, ty, ExceptionMessage::Unknown);
+        self.record_facts(class, ty, None);
     }
 
-    fn record_message(&mut self, class: ExceptionClass, value: Type, message: ExceptionMessage) {
+    fn record_facts(
+        &mut self,
+        class: ExceptionClass,
+        value: Type,
+        facts: Option<Arc<ExceptionFacts>>,
+    ) {
         if self.unknown {
             return;
         }
@@ -56,7 +89,7 @@ impl Throws {
             .iter_mut()
             .find(|previous| previous.class == class && previous.value == value)
         {
-            previous.message = previous.message.join(message);
+            previous.facts = joined_facts(previous.facts.take(), facts);
             return;
         }
         if self.known.len() >= 32 {
@@ -65,7 +98,7 @@ impl Throws {
             self.known.push(Raised {
                 class,
                 value,
-                message,
+                facts,
             });
         }
     }
@@ -90,7 +123,12 @@ impl Throws {
         self.known
             .iter()
             .filter(|raised| handler.catches(Some(&raised.class)))
-            .map(|raised| raised.message)
+            .map(|raised| {
+                raised
+                    .facts
+                    .as_ref()
+                    .map_or(ExceptionMessage::Unknown, |facts| facts.message)
+            })
             .reduce(ExceptionMessage::join)
     }
 
@@ -99,7 +137,7 @@ impl Throws {
             self.unknown();
         } else {
             for raised in other.known {
-                self.record_message(raised.class, raised.value, raised.message);
+                self.record_facts(raised.class, raised.value, raised.facts);
             }
         }
     }
@@ -107,29 +145,27 @@ impl Throws {
     pub(super) fn take_matching(
         &mut self,
         class: Option<&ExceptionClass>,
-    ) -> Option<(Type, ExceptionMessage)> {
+    ) -> Option<(Type, Option<Arc<ExceptionFacts>>)> {
         if self.unknown {
             let bound = class.map_or(Type::Throwable, ExceptionClass::catch_binding_type);
             if class == Some(&ExceptionClass::Throwable) {
                 *self = Self::default();
             }
-            return Some((bound, ExceptionMessage::Unknown));
+            return Some((bound, None));
         }
         let Some(class) = class else {
-            return self
-                .can_throw()
-                .then_some((Type::Throwable, ExceptionMessage::Unknown));
+            return self.can_throw().then_some((Type::Throwable, None));
         };
         let mut caught = self
             .known
             .extract_if(.., |raised| class.catches(Some(&raised.class)));
         let first = caught.next()?;
-        let mut message = first.message;
+        let mut facts = first.facts;
         let ty = Type::union(std::iter::once(first.value).chain(caught.map(|raised| {
-            message = message.join(raised.message);
+            facts = joined_facts(facts.take(), raised.facts);
             raised.value
         })));
-        Some((ty, message))
+        Some((ty, facts))
     }
 }
 
@@ -137,7 +173,7 @@ impl Checker<'_> {
     pub(super) fn record_thrown_value(
         &mut self,
         ty: &Type,
-        message: ExceptionMessage,
+        facts: Option<&Arc<ExceptionFacts>>,
         ordinary_collection: bool,
     ) {
         if self.throws.is_none() {
@@ -147,10 +183,10 @@ impl Checker<'_> {
             Type::Never => {}
             Type::Nil => self.null_pointer(),
             Type::ExceptionInfo(_) => {
-                self.throws.as_mut().unwrap().record_message(
+                self.throws.as_mut().unwrap().record_facts(
                     ExceptionClass::ExceptionInfo,
                     ty.clone(),
-                    message,
+                    facts.cloned(),
                 );
             }
             Type::JvmObject { class, exact: true } if class.contains('.') => {
@@ -161,10 +197,7 @@ impl Checker<'_> {
                         } else {
                             ty.clone()
                         };
-                        self.throws
-                            .as_mut()
-                            .unwrap()
-                            .record_message(class, value, message);
+                        self.throws.as_mut().unwrap().record(class, value);
                     }
                     Err(Compatibility::Mismatch) => self.class_cast(),
                     Err(_) => self.may_throw(),
@@ -172,11 +205,11 @@ impl Checker<'_> {
             }
             Type::Union(parts) => {
                 for part in parts {
-                    self.record_thrown_value(part, message, ordinary_collection);
+                    self.record_thrown_value(part, facts, ordinary_collection);
                 }
             }
             Type::Parameter(parameter) if let Some(upper) = &parameter.upper => {
-                self.record_thrown_value(upper, message, ordinary_collection);
+                self.record_thrown_value(upper, facts, ordinary_collection);
             }
             ty if ordinary_collection
                 || self.throwable_compatibility(ty) == Compatibility::Mismatch =>

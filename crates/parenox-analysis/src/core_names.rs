@@ -74,6 +74,7 @@ pub(crate) fn known_core_function(name: &str) -> bool {
             | "even?"
             | "every?"
             | "ex-data"
+            | "ex-cause"
             | "ex-info"
             | "ex-message"
             | "filter"

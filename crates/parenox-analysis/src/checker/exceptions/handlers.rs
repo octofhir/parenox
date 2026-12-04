@@ -1,5 +1,5 @@
 //! Clojure try, catch and finally scopes.
-use super::{ExceptionClass, ExceptionMessage, THROWN_WITH_MSG, Throws};
+use super::{ExceptionClass, ExceptionMessage, THROWABLE_DESCRIPTOR, THROWN_WITH_MSG, Throws};
 use crate::checker::bindings::dotted_binding_error;
 use crate::checker::{Checker, Env, LiteralContainer, Value, metadata::JavaTypeHint};
 use crate::reader::{Form, Kind};
@@ -14,20 +14,26 @@ struct Handler<'a> {
 }
 
 impl Checker<'_> {
-    pub(in crate::checker) fn exception_message_member_type(
+    pub(in crate::checker) fn exception_member_result(
         &self,
         receiver: &Value,
         class: Option<&str>,
-    ) -> Option<Type> {
-        let Some(LiteralContainer::ExceptionMessage(message)) = receiver.literal_container else {
+        member: &str,
+    ) -> Option<(Type, &'static str)> {
+        let Some(LiteralContainer::ExceptionInfo(facts)) = &receiver.literal_container else {
             return None;
         };
-        class
-            .is_none_or(|class| {
-                ExceptionClass::resolve(class)
-                    .is_some_and(|hint| hint.catches(Some(&ExceptionClass::ExceptionInfo)))
-            })
-            .then(|| message.result_type())
+        if !class.is_none_or(|class| {
+            ExceptionClass::resolve(class)
+                .is_some_and(|hint| hint.catches(Some(&ExceptionClass::ExceptionInfo)))
+        }) {
+            return None;
+        }
+        match member {
+            "getMessage" => Some((facts.message.result_type(), "Ljava/lang/String;")),
+            "getCause" => Some((facts.cause.clone(), THROWABLE_DESCRIPTOR)),
+            _ => None,
+        }
     }
 
     pub(in crate::checker) fn check_expected_exception(
@@ -227,11 +233,9 @@ impl Checker<'_> {
             };
             let reachable = caught.is_some();
             let mut value = Value::new(Type::Never);
-            if let Some((ty, message)) = caught {
+            if let Some((ty, facts)) = caught {
                 value = Value::new(ty);
-                if message != ExceptionMessage::Unknown {
-                    value.literal_container = Some(LiteralContainer::ExceptionMessage(message));
-                }
+                value.literal_container = facts.map(LiteralContainer::ExceptionInfo);
             }
             let mut local = env.clone();
             local.insert(handler.binding.to_owned(), value);

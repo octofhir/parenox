@@ -197,25 +197,66 @@ fn exception_messages_preserve_nullness_across_bindings_and_catches() {
 }
 
 #[test]
-fn a_root_write_invalidates_a_cached_exception_message_call() {
-    let reader = Source {
-        path: "reader.clj",
-        source: r#"(ns reader)
-          (defn message {:t/sig '[:-> nil?]} [] (ex-message (ex-info nil {})))"#,
+fn a_root_write_invalidates_a_cached_exception_accessor() {
+    for accessor in ["ex-message", "ex-cause"] {
+        let source = format!(
+            "(ns reader) (defn read-exception {{:t/sig '[:-> nil?]}} [] ({accessor} (ex-info nil {{}})))"
+        );
+        let writer_source = format!(
+            "(ns writer) (alter-var-root #'clojure.core/{accessor} (constantly (constantly :changed)))"
+        );
+        let reader = Source {
+            path: "reader.clj",
+            source: &source,
+        };
+        let writer = Source {
+            path: "writer.clj",
+            source: &writer_source,
+        };
+        let mut session = Session::default();
+        let stock = session.check_project(&[reader], None);
+        assert!(stock.ok && stock.complete, "{stock:#?}");
+        let changed = session.check_project(&[reader, writer], None);
+        let [finding] = changed.files[0].diagnostics.as_slice() else {
+            panic!("{changed:#?}");
+        };
+        assert_eq!(finding.code, "PNX9001");
+        assert!(finding.message.contains("explicit root write"));
+    }
+}
+
+#[test]
+fn exception_causes_retain_their_types_through_local_bindings_and_catches() {
+    let source = r#"(ns demo (:require [clojure.spec.alpha :as spec]))
+(defn non-exception {:t/sig '[:-> nil?]} []
+  (ex-cause {:cause :ordinary-map}))
+(defn missing-cause {:t/sig '[:-> nil?]} []
+  (ex-cause (ex-info "standalone" {})))
+(defn wrapped {:t/sig '[:-> #{:original}]} []
+  (let [cause (ex-info "original" {:code :original})
+        wrapper (ex-info "wrapper" {} cause)]
+    (:code (ex-data (apply ex-cause [wrapper])))))
+(defn caught {:t/sig '[boolean? :-> (spec/nilable #{:original})]} [flag]
+  (try
+    (if flag
+      (throw (ex-info "wrapper" {} (ex-info "original" {:code :original})))
+      (throw (ex-info "standalone" {})))
+    (catch RuntimeException error
+      (when-some [cause (.getCause error)]
+        (:code (ex-data cause))))))
+(defn an-override-can-throw {:t/sig '[t/any :-> t/any]} [error]
+  (try (ex-cause error)
+       (catch ExceptionInfo _ (inc "virtual catch"))))"#;
+    let report = Session::default().check("exception_causes.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
     };
-    let writer = Source {
-        path: "writer.clj",
-        source: "(ns writer) (alter-var-root #'clojure.core/ex-message (constantly (constantly :changed)))",
-    };
-    let mut session = Session::default();
-    let stock = session.check_project(&[reader], None);
-    assert!(stock.ok && stock.complete, "{stock:#?}");
-    let changed = session.check_project(&[reader, writer], None);
-    let [finding] = changed.files[0].diagnostics.as_slice() else {
-        panic!("{changed:#?}");
-    };
-    assert_eq!(finding.code, "PNX9001");
-    assert!(finding.message.contains("explicit root write"));
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "\"virtual catch\""
+    );
 }
 
 #[test]

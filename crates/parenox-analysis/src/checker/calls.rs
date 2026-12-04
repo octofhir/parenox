@@ -1630,6 +1630,7 @@ impl<'model> Checker<'model> {
                     | CORE_QUALIFIED_KEYWORD
                     | "clojure.core/ex-info"
                     | "clojure.core/ex-message"
+                    | "clojure.core/ex-cause"
                     | CORE_FORMAT
             ) && primitive_array_setter(resolved).is_none()
                 && arithmetic::integer_comparison(resolved).is_none()
@@ -1961,6 +1962,7 @@ impl<'model> Checker<'model> {
                     | "clojure.lang.MapEntry/create"
                     | "clojure.core/ex-data"
                     | "clojure.core/ex-message"
+                    | "clojure.core/ex-cause"
                     | "clojure.core/identity"
                     | "clojure.core/constantly"
                     | "clojure.core/="
@@ -2164,6 +2166,7 @@ impl<'model> Checker<'model> {
             "clojure.core/ex-info" => return self.ex_info(args),
             "clojure.core/ex-data" => return self.ex_data(&args[0].0),
             "clojure.core/ex-message" => return self.ex_message(&args[0].0),
+            "clojure.core/ex-cause" => return self.ex_cause(&args[0].0),
             "clojure.core/seq" | "clojure.core/first" | "clojure.core/last"
             | "clojure.core/next" | "clojure.core/rest" => {
                 return self.sequence_call(name, &args[0].0, args[0].1);
@@ -2693,6 +2696,7 @@ pub(super) fn is_builtin(name: &str) -> bool {
             | "clojure.core/ex-info"
             | "clojure.core/ex-data"
             | "clojure.core/ex-message"
+            | "clojure.core/ex-cause"
             | "clojure.core/re-pattern"
             | "clojure.string/upper-case"
             | "clojure.string/lower-case"

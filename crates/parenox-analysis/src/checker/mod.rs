@@ -15,7 +15,7 @@ mod quote;
 mod recur;
 
 use env::Env;
-use exceptions::{ExceptionMessage, Throws};
+use exceptions::{ExceptionFacts, Throws};
 pub(crate) use model::{
     BodyInputChanges, CheckedMethodBodies, CheckedTestBodies, Contract, Declarations,
     DocumentReferences, EncodeError, ExternCache, Function, Globals, InterfaceKey, Model,
@@ -103,7 +103,7 @@ impl Model {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LiteralContainer {
     ArrayLength(usize),
-    ExceptionMessage(ExceptionMessage),
+    ExceptionInfo(Arc<ExceptionFacts>),
     Map(Option<Arc<BTreeMap<Type, LiteralContainer>>>),
     Set(Option<Arc<[Type]>>),
     Vector(Option<Arc<[Option<LiteralContainer>]>>),
@@ -147,8 +147,8 @@ impl LiteralContainer {
     fn matches_type(&self, ty: &Type) -> bool {
         match (self, ty) {
             (Self::ArrayLength(_), Type::JvmArray(_)) => true,
-            (Self::ExceptionMessage(_), Type::ExceptionInfo(_)) => true,
-            (Self::ExceptionMessage(_), Type::Union(parts)) => {
+            (Self::ExceptionInfo(_), Type::ExceptionInfo(_)) => true,
+            (Self::ExceptionInfo(_), Type::Union(parts)) => {
                 parts.iter().all(|part| self.matches_type(part))
             }
             (Self::Map(_), Type::Map(_)) => true,
@@ -194,8 +194,8 @@ impl LiteralContainer {
 
     fn join(self, other: Self) -> Option<Self> {
         match (self, other) {
-            (Self::ExceptionMessage(left), Self::ExceptionMessage(right)) => {
-                Some(Self::ExceptionMessage(left.join(right)))
+            (Self::ExceptionInfo(left), Self::ExceptionInfo(right)) => {
+                Some(Self::ExceptionInfo(ExceptionFacts::join(left, right)))
             }
             (Self::Set(left), Self::Set(right)) => {
                 Some(Self::Set(if left == right { left } else { None }))
