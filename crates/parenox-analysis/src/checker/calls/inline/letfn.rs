@@ -32,6 +32,18 @@ impl Checker<'_> {
         env: &Env,
         tail: bool,
     ) -> Value {
+        self.check_letfn_body(forms, span, env, |checker, body, env| {
+            checker.body(body, env, tail)
+        })
+    }
+
+    pub(in crate::checker) fn check_letfn_body<'a>(
+        &mut self,
+        forms: &'a [Form],
+        span: Span,
+        env: &Env,
+        check: impl FnOnce(&mut Self, &'a [Form], &Env) -> Value,
+    ) -> Value {
         let [bindings, body @ ..] = forms else {
             self.error("PNX2554", span, "letfn requires binding definitions");
             return Value::new(Type::Unknown);
@@ -43,16 +55,27 @@ impl Checker<'_> {
             );
         };
         if specs.is_empty() {
-            return self.body(body, env, tail);
+            return check(self, body, env);
         }
 
+        let start = self.diagnostics.len();
+        let Some(local) = self.prepare_letfn_scope(specs, env) else {
+            return Value::new(Type::Unknown);
+        };
+        let result = check(self, body, &local);
+        self.dedup_diagnostics(start);
+        result
+    }
+
+    #[inline(never)]
+    fn prepare_letfn_scope(&mut self, specs: &[Form], env: &Env) -> Option<Env> {
         let mut local = env.clone();
         let mut definitions = Vec::with_capacity(specs.len());
         for spec in specs {
             let Some((name, _)) = letfn_definition(spec).and_then(|parts| parts.split_first())
             else {
                 self.error("PNX1001", spec.span, "Expected a named letfn definition");
-                return Value::new(Type::Unknown);
+                return None;
             };
             let Some(symbol) = name
                 .symbol()
@@ -63,11 +86,11 @@ impl Checker<'_> {
                     name.without_metadata().span,
                     "letfn requires an unqualified local name",
                 );
-                return Value::new(Type::Unknown);
+                return None;
             };
             if let Some(diagnostic) = dotted_binding_error(symbol, name.without_metadata().span) {
                 self.diagnostics.push(diagnostic);
-                return Value::new(Type::Unknown);
+                return None;
             }
             local.insert(symbol.to_owned(), Value::new(Type::Unknown));
             definitions.push((symbol.to_owned(), spec.clone()));
@@ -80,7 +103,6 @@ impl Checker<'_> {
             definitions: definitions.into_boxed_slice(),
         });
         group.bind_to(&mut local);
-        let start = self.diagnostics.len();
         for (index, (_, spec)) in group.definitions.iter().enumerate() {
             if !self.local_inline_step(spec.span) {
                 break;
@@ -96,8 +118,6 @@ impl Checker<'_> {
                 checker.call_inline(function, Vec::new(), spec.span, spec.span, &scope, false)
             });
         }
-        let result = self.body(body, &local, tail);
-        self.dedup_diagnostics(start);
-        result
+        Some(local)
     }
 }

@@ -249,13 +249,22 @@ impl Checker<'_> {
                 let mut covered = false;
                 let value =
                     self.check_let_body(items, form.span, env, false, |checker, body, env| {
-                        let body = checker.check_assertions(body, env, shadowed);
-                        covered = body.covered;
-                        Value::new(if body.reaches_next {
-                            Type::Nil
-                        } else {
-                            Type::Never
-                        })
+                        checker.check_scoped_test_body(body, env, shadowed, &mut covered)
+                    });
+                TestBody {
+                    covered,
+                    reaches_next: !value.stops_evaluation(),
+                }
+            }
+            Some(("clojure.core", "letfn"))
+                if self.standard_core_name(head, env).is_some()
+                    && !self.globals.has_root_write("clojure.core", "letfn")
+                    && !self.globals.has_root_write("clojure.core", "fn") =>
+            {
+                let mut covered = false;
+                let value =
+                    self.check_letfn_body(&items[1..], form.span, env, |checker, body, env| {
+                        checker.check_scoped_test_body(body, env, shadowed, &mut covered)
                     });
                 TestBody {
                     covered,
@@ -264,6 +273,22 @@ impl Checker<'_> {
             }
             _ => unsupported,
         }
+    }
+
+    fn check_scoped_test_body(
+        &mut self,
+        body: &[Form],
+        env: &Env,
+        shadowed: &BTreeSet<&str>,
+        covered: &mut bool,
+    ) -> Value {
+        let body = self.check_assertions(body, env, shadowed);
+        *covered = body.covered;
+        Value::new(if body.reaches_next {
+            Type::Nil
+        } else {
+            Type::Never
+        })
     }
 
     fn check_assertion(&mut self, form: &Form, env: &Env, shadowed: &BTreeSet<&str>) -> bool {

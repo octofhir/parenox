@@ -131,20 +131,46 @@ fn an_initializer_can_stop_a_test_body_but_is_catches_its_operand_failure() {
 }
 
 #[test]
+fn scoped_test_functions_use_peer_definitions_and_captured_bindings() {
+    let source = r#"
+(ns demo.local-tests (:require [clojure.test :as t] [clojure.string :as str]))
+(t/deftest local-functions
+  (let [prefix "prefix:"]
+    (letfn [(forward [input] (render input))
+            (render [value] (str (str/trim prefix) (str/trim value)))]
+      (let [prefix :shadowed]
+        (t/is (= "prefix:good" (forward " good ")))
+        (t/is (= "prefix:bad" (forward 42)))))))
+"#;
+    let report = Session::default().check("local_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(
+        finding.contract.as_ref().unwrap().name,
+        "clojure.string/trim"
+    );
+}
+
+#[test]
 fn nested_test_bindings_fit_on_a_checker_thread() {
     let nested = 120;
-    let source = format!(
-        "(ns demo.deep (:require [clojure.test :as t]))\n(t/deftest deep {}(t/is true){})",
-        "(let [] ".repeat(nested),
-        ")".repeat(nested)
-    );
-    let report = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || Session::default().check("deep_test.clj", &source))
-        .unwrap()
-        .join()
-        .unwrap();
-    assert!(report.ok && report.complete, "{report:#?}");
+    for binding in ["(let [] ", "(letfn [] "] {
+        let source = format!(
+            "(ns demo.deep (:require [clojure.test :as t]))\n(t/deftest deep {}(t/is true){})",
+            binding.repeat(nested),
+            ")".repeat(nested)
+        );
+        let report = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || Session::default().check("deep_test.clj", &source))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(report.ok && report.complete, "{binding}: {report:#?}");
+    }
 }
 
 fn app_report(report: &ProjectReport) -> &Report {
