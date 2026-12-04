@@ -1418,6 +1418,14 @@ the previous result, including nil or false.
 with the original arguments in that same order and returns their results
 in a vector. With a bounded number of functions, each position keeps its
 own result type.
+`some-fn` and `every-pred` also work as immediate callees and callbacks.
+Both evaluate their predicates at construction and stop invoking them when
+the result is determined. `every-pred` returns a Boolean. `some-fn` returns
+the first truthy value. If there are one to three arguments and one to three
+predicates, a search without a match returns the last falsey value. Searches
+with no arguments return nil, as do larger searches without a match.
+The checker follows Clojure's call order for fixed and variadic arguments
+and reports a coverage gap when it reaches the analysis step limit.
 
 Vector `:pre` conditions are checked after parameter binding and on each
 `recur` iteration. Vector `:post` conditions run after a normal return, with

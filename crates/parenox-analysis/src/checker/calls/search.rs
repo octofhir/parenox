@@ -3,7 +3,7 @@ use super::{Checker, Env, PreparedCallable, Value, sequences::iteration_may_thro
 use crate::reader::{Form, Span};
 use crate::types::Type;
 
-const MAX_SEARCH_STEPS: usize = 128;
+pub(super) const MAX_SEARCH_STEPS: usize = 128;
 
 #[derive(Clone, Copy)]
 pub(super) enum Search {
@@ -28,7 +28,7 @@ impl Search {
         &self.qualified()["clojure.core/".len()..]
     }
 
-    fn exhausted(self) -> Value {
+    pub(super) fn exhausted(self) -> Value {
         Value::new(match self {
             Self::Some => Type::Nil,
             Self::Every | Self::NotAny => Type::Bool(true),
@@ -36,14 +36,14 @@ impl Search {
         })
     }
 
-    fn unchecked_result(self) -> Value {
+    pub(super) fn unchecked_result(self) -> Value {
         Value::new(match self {
             Self::Some => Type::Unknown,
             Self::Every | Self::NotAny | Self::NotEvery => Type::Boolean,
         })
     }
 
-    fn step(self, mut value: Value) -> (Value, bool) {
+    pub(super) fn step(self, mut value: Value) -> (Value, bool) {
         let truthy = value.known.truthy();
         let can_be_falsey = value.known.falsey() != Type::Never;
         let can_be_truthy = truthy != Type::Never;

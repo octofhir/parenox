@@ -313,6 +313,8 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "atom"
                 | "constantly"
                 | "comp"
+                | "every-pred"
+                | "some-fn"
                 | "reset!"
                 | "add-watch"
                 | "prefer-method"

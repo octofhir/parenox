@@ -588,13 +588,12 @@ impl<'model> Checker<'model> {
             "clojure.core/partial" if self.model.can_use_standard_core(name, self.globals) => {
                 Some(InlineSyntax::Partial(parts))
             }
-            "clojure.core/comp" if self.model.can_use_standard_core(name, self.globals) => {
-                Some(InlineSyntax::Combiner(Combiner::Comp, parts))
+            resolved => {
+                let combiner = Combiner::resolve(resolved)?;
+                (self.model.can_use_standard_core(name, self.globals)
+                    && !self.globals.has_modeled_root_write(resolved))
+                .then_some(InlineSyntax::Combiner(combiner, parts))
             }
-            "clojure.core/juxt" if self.model.can_use_standard_core(name, self.globals) => {
-                Some(InlineSyntax::Combiner(Combiner::Juxt, parts))
-            }
-            _ => None,
         }
     }
 

@@ -1,4 +1,4 @@
-use parenox::{DocumentHover, Session};
+use parenox::{DocumentHover, Session, Source};
 
 #[test]
 fn comp_infers_the_value_passed_between_filter_callbacks() {
@@ -103,4 +103,70 @@ fn a_rejected_rightmost_arity_stops_composition() {
         };
         assert_eq!(finding.code, "PNX2554");
     }
+}
+
+#[test]
+fn predicate_combiners_follow_jvm_order_and_preserve_short_circuit_results() {
+    let source = include_str!("fixtures/predicate-combiners.clj");
+    let report = Session::default().check("predicate_combiners.clj", source);
+    assert!(report.ok && report.complete, "{report:#?}");
+}
+
+#[test]
+fn a_skipped_predicate_still_reports_a_compiler_error() {
+    let source = r#"(ns demo)
+        (defn f {:t/sig '[:-> #{:hit}]} []
+          ((some-fn (constantly :hit) (fn [_] unbound)) :input))"#;
+    let report = Session::default().check("predicate_combiners.clj", source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2304");
+    let range = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[range], "unbound");
+}
+
+#[test]
+fn a_large_predicate_product_reports_incomplete_coverage() {
+    let args = " :truthy".repeat(512);
+    let source = format!(
+        "(ns demo)
+         (defn f {{:t/sig '[:-> boolean?]}} []
+           ((every-pred identity identity){args}))"
+    );
+    let report = Session::default().check("predicate_combiners.clj", &source);
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert!(!report.complete);
+    assert_eq!(finding.code, "PNX9001");
+    assert!(finding.message.contains("every-pred step analysis limit"));
+}
+
+#[test]
+fn a_changed_predicate_combiner_root_invalidates_cached_calls() {
+    let user = Source {
+        path: "user.clj",
+        source: r#"(ns user)
+            (defn f {:t/sig '[:-> #{true}]} [] ((every-pred identity) :input))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: r#"(ns writer)
+            (alter-var-root #'clojure.core/every-pred (constantly (fn [& _] (constantly false))))"#,
+    };
+    let mut session = Session::default();
+    let stock = session.check_project(&[user], None);
+    assert!(stock.ok && stock.complete, "{stock:#?}");
+
+    let changed = session.check_project(&[user, writer], None);
+    let report = &changed.files[0];
+    assert_eq!(report.stats.checked_functions, 1);
+    assert!(!report.complete, "{report:#?}");
+    assert!(
+        report.diagnostics.iter().any(|finding| {
+            finding.code == "PNX9001" && finding.message.contains("explicit root write")
+        }),
+        "{report:#?}"
+    );
 }
