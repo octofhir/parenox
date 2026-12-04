@@ -1050,6 +1050,8 @@ Clojure truthiness distinguishes nil and false from zero and empty
 collections. Core `boolean` converts nil and boxed Boolean values with
 the JVM's Boolean conversion. A separately boxed false can pass an `if`
 test while `boolean` returns false for that value.
+Saved results from standard `nil?` and `some?` narrow the original value in
+Boolean tests. A saved `some?` result still treats `false` as present.
 A comparison of standard `count` with an integer literal can narrow a
 union of inputs with known lengths. Both branches keep only the alternatives
 whose count can satisfy the test. For a local collection with a proven

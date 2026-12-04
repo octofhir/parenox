@@ -152,6 +152,13 @@ impl ResultTest {
         matches!(self, Self::Truthy(true) | Self::NonNil(true))
     }
 
+    fn boolean_truth(self) -> Option<bool> {
+        match self {
+            Self::Truthy(truth) | Self::Boolean(truth) => Some(truth),
+            Self::NonNil(_) => None,
+        }
+    }
+
     fn presence(self, result: &PresenceResult) -> Option<bool> {
         match (result, self) {
             (_, Self::Truthy(value))
@@ -1248,6 +1255,27 @@ impl Checker<'_> {
         })
     }
 
+    fn nil_predicate_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.kind else {
+            return None;
+        };
+        let [head, subject] = items.as_slice() else {
+            return None;
+        };
+        if self.model.has_unavailable_wildcard_scope(head.symbol()?) {
+            return None;
+        }
+        let nil_when_true = match self.unshadowed_operation(head, env)?.as_str() {
+            "clojure.core/nil?" => true,
+            "clojure.core/some?" => false,
+            _ => return None,
+        };
+        Some(ResultGuard::NilPredicate {
+            subject: self.selector(subject, env)?,
+            nil_when_true,
+        })
+    }
+
     fn guarded_argument<'form>(
         &self,
         head: &Form,
@@ -1306,6 +1334,7 @@ impl Checker<'_> {
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
+            .or_else(|| self.nil_predicate_guard(form, env))
         {
             return Some(Arc::new(guard));
         }
@@ -1388,6 +1417,7 @@ impl Checker<'_> {
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
+            .or_else(|| self.nil_predicate_guard(form, env))
         {
             Self::apply_result_guard(&guard, test, env);
         } else if test.proves_non_nil()
@@ -1443,9 +1473,23 @@ impl Checker<'_> {
                 needle,
                 matches,
             } => {
-                if let ResultTest::Truthy(truth) | ResultTest::Boolean(truth) = test {
+                if let Some(truth) = test.boolean_truth() {
                     refine_owner(receiver, env, |ty| {
                         narrow_string_predicate(ty, needle, *matches, truth)
+                    });
+                }
+            }
+            ResultGuard::NilPredicate {
+                subject,
+                nil_when_true,
+            } => {
+                if let Some(truth) = test.boolean_truth() {
+                    refine_owner(subject, env, |ty| {
+                        if truth == *nil_when_true {
+                            nil_part(ty)
+                        } else {
+                            ty.without_nil()
+                        }
                     });
                 }
             }

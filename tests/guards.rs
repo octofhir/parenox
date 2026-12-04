@@ -1,4 +1,4 @@
-use parenox::{Report, Session};
+use parenox::{Report, Session, Source};
 
 fn check(body: &str) -> Report {
     let source =
@@ -93,6 +93,84 @@ fn binding_guards_follow_clojure_truthiness_and_preserve_nil_results() {
         &source[argument.span.start.offset..argument.span.end.offset],
         "value"
     );
+}
+
+#[test]
+fn saved_nil_tests_refine_the_original_value_and_keep_false_present() {
+    let source = r#"
+(ns demo (:require [clojure.spec.alpha :as s] [clojure.string :as str]))
+(defn render {:t/sig '[(s/nilable string?) :-> string?]} [value]
+  (let [missing? (nil? value) absent? missing?]
+    (if (false? absent?) (str/upper-case value) "")))
+(defn found {:t/sig '[#{false} :-> #{:found}]} [choice] :found)
+(defn select {:t/sig '[{:choice (s/nilable #{false})} :-> #{:found :absent}]} [item]
+  (let [selected? (some? (:choice item))]
+    (if selected? (found (:choice item)) :absent)))
+(defn enabled {:t/sig '[(s/nilable string?) boolean? :-> string?]} [value active]
+  (let [ready? (and (some? value) active)]
+    (if ready? (str/upper-case value) "")))
+(defn presence-of-flag {:t/sig '[(s/nilable string?) :-> string?]} [untested]
+  (let [missing? (nil? untested)]
+    (if-some [_ missing?] (str/upper-case untested) "")))
+(defn rebinding {:t/sig '[(s/nilable #{false}) :-> t/any]} [choice]
+  (let [selected? (some? choice)
+        choice nil]
+    (if selected? (found choice) :absent)))
+"#;
+    let report = Session::default().check("saved_nil.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                &source[finding.span.start.offset..finding.span.end.offset],
+                finding.code.as_str(),
+            )
+        })
+        .collect();
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(
+        findings,
+        [("untested", "PNX2322"), ("choice", "PNX2322")],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn saved_nil_tests_follow_the_inline_and_the_current_var_root() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader (:require [clojure.spec.alpha :as s] [clojure.string :as str]))
+          (defn render {:t/sig '[(s/nilable string?) :-> string?]} [value]
+            (let [missing? (nil? value)] (if missing? "" (str/upper-case value))))
+          (defn selected {:t/sig '[(s/nilable string?) :-> string?]} [value]
+            (let [present? (some? value)] (if present? (str/upper-case value) "")))"#,
+    };
+    let nil_writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/nil? (constantly (constantly true)))",
+    };
+    let some_writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/some? (constantly (constantly true)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[reader], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let still_inlined = session.check_project(&[reader, nil_writer], None);
+    assert!(
+        still_inlined.files[0].ok && still_inlined.files[0].complete,
+        "{still_inlined:#?}"
+    );
+    let updated = session.check_project(&[reader, some_writer], None);
+    assert!(
+        updated.files[0].diagnostics.iter().any(|finding| {
+            finding.code == "PNX2322" && finding.actual.as_deref() == Some("Nil | String")
+        }),
+        "{updated:#?}"
+    );
+    let restored = session.check_project(&[reader], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
 }
 
 #[test]
