@@ -14,7 +14,7 @@ fn points_at_each_rebinding_not_the_initial_value_or_reference() {
         .map(|finding| {
             assert_eq!(finding.code, Code::ShadowedLetBinding);
             let start = finding.span.start;
-            (start.line, &source[start.offset..finding.span.end.offset])
+            (start.line(), &source[start.offset..finding.span.end.offset])
         })
         .collect();
     assert_eq!(names, [(4, "value"), (5, "value")]);
@@ -48,5 +48,5 @@ fn the_later_initializer_still_uses_the_previous_binding() {
         panic!("expected shadowing without unused bindings, got {findings:?}");
     };
     assert_eq!(finding.code, Code::ShadowedLetBinding);
-    assert_eq!(finding.span.start.column, 16);
+    assert_eq!(finding.span.start.column(), 16);
 }

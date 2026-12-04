@@ -54,7 +54,7 @@ fn identity_root_writes_preserve_the_inline_call_and_invalidate_var_calls() {
                 finding.message.contains("explicit root write"),
                 "{report:#?}"
             );
-            finding.span.start.line
+            finding.span.start.line()
         })
         .collect();
     assert_eq!(lines, [3, 4]);
@@ -552,18 +552,18 @@ fn an_arithmetic_root_write_distinguishes_inline_calls_and_var_invocation() {
     assert!(
         findings
             .iter()
-            .all(|d| d.code != "PNX2322" && d.span.start.line != 5),
+            .all(|d| d.code != "PNX2322" && d.span.start.line() != 5),
         "{changed:#?}"
     );
     assert!(
         findings
             .iter()
-            .any(|d| d.code == "PNX9001" && d.span.start.line == 3)
+            .any(|d| d.code == "PNX9001" && d.span.start.line() == 3)
     );
     assert!(
         findings
             .iter()
-            .any(|d| d.code == "PNX9001" && d.span.start.line == 6)
+            .any(|d| d.code == "PNX9001" && d.span.start.line() == 6)
     );
     assert!(session.check_project(&[app], None).complete);
 }
@@ -773,13 +773,13 @@ fn watch_registration_checks_callback_arity_without_running_the_callback() {
         "{report:#?}"
     );
     assert!(report.diagnostics.iter().any(|finding| {
-        finding.span.start.line == 11
+        finding.span.start.line() == 11
             && finding.severity == "warning"
             && finding.message.contains("Cannot prove")
     }));
     assert!(
         report.diagnostics.iter().any(|finding| {
-            finding.span.start.line == 7
+            finding.span.start.line() == 7
                 && finding.severity == "warning"
                 && finding.message.contains("Watch updates")
         }),
@@ -810,7 +810,7 @@ fn reset_returns_the_written_value_and_tracks_reference_effects() {
         .map(|d| {
             (
                 d.code.as_str(),
-                d.span.start.line,
+                d.span.start.line(),
                 d.contract.as_ref().map(|origin| origin.name.as_str()),
             )
         })
@@ -894,7 +894,7 @@ fn native_vector_values_keep_exact_positions_across_local_calls_and_apply() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX2801");
-    assert_eq!(finding.span.start.line, 7);
+    assert_eq!(finding.span.start.line(), 7);
     assert_eq!(
         &source[finding.span.start.offset..finding.span.end.offset],
         "1"

@@ -6,7 +6,7 @@ fn duplicate_spans<'a>(source: &'a str, findings: &[Finding]) -> Vec<(usize, &'a
         .filter(|finding| finding.code == Code::DuplicateRefer)
         .map(|finding| {
             let start = finding.span.start;
-            (start.line, &source[start.offset..finding.span.end.offset])
+            (start.line(), &source[start.offset..finding.span.end.offset])
         })
         .collect()
 }

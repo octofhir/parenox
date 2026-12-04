@@ -35,9 +35,9 @@ fn points_at_the_written_call_in_direct_threaded_and_anonymous_forms() {
             .map(|finding| {
                 let span = finding.span;
                 (
-                    span.start.line,
-                    span.start.column,
-                    span.end.column,
+                    span.start.line(),
+                    span.start.column(),
+                    span.end.column(),
                     &source[span.start.offset..span.end.offset],
                 )
             })

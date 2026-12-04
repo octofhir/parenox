@@ -21,7 +21,7 @@ fn points_at_the_discarded_literal_not_the_do_or_result() {
         .map(|finding| {
             assert_eq!(finding.code, Code::DiscardedPureDoValue);
             let start = finding.span.start;
-            (start.line, &source[start.offset..finding.span.end.offset])
+            (start.line(), &source[start.offset..finding.span.end.offset])
         })
         .collect();
     assert_eq!(

@@ -100,7 +100,7 @@ fn helper_errors_point_to_body_and_explain_the_call() {
     assert_eq!(report.diagnostics.len(), 1);
     let error = &report.diagnostics[0];
     assert_eq!(error.actual.as_deref(), Some("Nil"));
-    assert_eq!(error.span.start.line, 2);
+    assert_eq!(error.span.start.line(), 2);
     assert_eq!(
         &source[error.span.start.offset..error.span.end.offset],
         "name"
@@ -134,7 +134,7 @@ fn helper_body_and_position_edits_invalidate_only_reachable_callers() {
     assert_eq!(report.diagnostics[0].actual.as_deref(), Some("String"));
     let moved = format!("\n{changed}");
     let report = session.check("private.clj", &moved);
-    assert_eq!(report.diagnostics[0].span.start.line, 5);
+    assert_eq!(report.diagnostics[0].span.start.line(), 5);
 }
 
 #[test]

@@ -28,7 +28,8 @@ pub fn spec(proposal: &SpecContractProposal, markdown: bool, range: Option<Range
     );
     checked.push(format!(
         "Inferred from s/def in {} at line {}",
-        proposal.path, proposal.span.start.line
+        proposal.path,
+        proposal.span.start.line()
     ));
     render(&proposal.name, &[], &checked, None, markdown, range, None)
 }

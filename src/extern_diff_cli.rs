@@ -144,8 +144,8 @@ fn print_plain(report: &ExternDiff) {
                 println!(
                     "  {side} ({}:{}:{}): {}",
                     definition.origin.path.as_deref().unwrap_or("extern"),
-                    definition.span.start.line,
-                    definition.span.start.column,
+                    definition.span.start.line(),
+                    definition.span.start.column(),
                     definition.declaration
                 );
             }

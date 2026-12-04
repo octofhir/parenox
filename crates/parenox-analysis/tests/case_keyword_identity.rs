@@ -35,7 +35,7 @@ fn a_keyword_in_an_equivalence_bucket_or_unselected_arm_proves_nothing() {
         .map(|finding| {
             (
                 finding.code.as_str(),
-                finding.span.start.line,
+                finding.span.start.line(),
                 &source[finding.span.start.offset..finding.span.end.offset],
             )
         })

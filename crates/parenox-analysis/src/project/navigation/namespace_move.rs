@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::checker::ScopedReference;
-use crate::reader::{self, Form, Kind, Span};
+use crate::reader::{self, Form, Kind, Position, Span};
 use crate::syntax::{SyntaxElement, SyntaxKind};
 
 use super::{Definition, Session};
@@ -314,8 +314,11 @@ impl<'a> NamespaceUses<'a> {
                 return Err(format!("The alias {new} would capture a renamed reference"));
             }
             let mut span = *span;
-            span.end.offset = span.start.offset + old.len();
-            span.end.column = span.start.column + old.chars().count();
+            span.end = Position::new(
+                span.start.offset + old.len(),
+                span.end.line(),
+                span.start.column() + old.chars().count(),
+            );
             self.edits.push(span);
         }
         if !self.edits.is_empty() && !parsed.errors.is_empty() {

@@ -14,7 +14,9 @@ impl ClojureDocs {
         let forms = reader::read_edn(source).map_err(|error| {
             format!(
                 "{}:{}: {}",
-                error.span.start.line, error.span.start.column, error.message
+                error.span.start.line(),
+                error.span.start.column(),
+                error.message
             )
         })?;
         let [root] = forms.as_slice() else {

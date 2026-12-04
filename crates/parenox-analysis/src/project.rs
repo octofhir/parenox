@@ -394,16 +394,8 @@ impl FileCache {
     fn start_span(&self) -> Span {
         self.forms.first().map_or(
             Span {
-                start: Position {
-                    offset: 0,
-                    line: 1,
-                    column: 1,
-                },
-                end: Position {
-                    offset: 0,
-                    line: 1,
-                    column: 1,
-                },
+                start: Position::new(0, 1, 1),
+                end: Position::new(0, 1, 1),
             },
             |form| form.span,
         )

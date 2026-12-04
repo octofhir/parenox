@@ -50,7 +50,7 @@ fn full_body_checks_report_format_mismatches_and_explain_unchecked_templates() {
     assert!(report.diagnostics.iter().any(|finding| {
         finding.code == "PNX2322"
             && finding.message.contains("Formatting argument 2")
-            && finding.span.start.line == 17
+            && finding.span.start.line() == 17
     }));
     for (code, conversion) in [("PNX2322", "%X"), ("PNX2322", "%x"), ("PNX9001", "%X")] {
         assert!(report.diagnostics.iter().any(|finding| {

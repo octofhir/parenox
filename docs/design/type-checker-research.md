@@ -1704,3 +1704,10 @@ allocation profile measured about 87 MiB less retained form storage.
 Median peak RSS fell from 1.55 GiB to 1.45 GiB in five paired Malli checks
 and from 1.30 GiB to 1.20 GiB in three paired checks with built-in contracts.
 Reports matched across each comparison, including diagnostic IDs.
+
+Storing line and column in 32-bit fields reduced each form from 80 to
+64 bytes and saved about 87 MiB of requested allocations for the parsed
+forms. In five paired release runs with the Malli externs, median peak
+RSS fell from 1.46 GiB to 1.34 GiB and wall time from 6.37 s to 6.35 s.
+Three pairs with built-in contracts moved from 1.21 GiB to 1.10 GiB.
+Diagnostic IDs, positions, and coverage matched in both modes.

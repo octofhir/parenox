@@ -30,7 +30,7 @@ fn forward_var_declarations_resolve_to_the_definition_when_available() {
     let offset = consumer.source.find("p/label").unwrap();
     let target = session.definition(consumer.path, offset).unwrap();
     assert_eq!(target.path, provider.path);
-    assert_eq!(target.span.start.line, 2);
+    assert_eq!(target.span.start.line(), 2);
 
     let defined = r#"(ns provider)
        (declare label)
@@ -52,7 +52,7 @@ fn forward_var_declarations_resolve_to_the_definition_when_available() {
             .unwrap()
             .span
             .start
-            .line,
+            .line(),
         3
     );
 }

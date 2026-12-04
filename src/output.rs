@@ -186,7 +186,10 @@ fn suppression_note(path: &str, finding: &crate::SuppressedDiagnostic) -> String
     let start = finding.diagnostic.span.start;
     format!(
         "suppressed {} at {path}:{}:{}: {}",
-        finding.diagnostic.code, start.line, start.column, finding.reason
+        finding.diagnostic.code,
+        start.line(),
+        start.column(),
+        finding.reason
     )
 }
 
@@ -312,8 +315,8 @@ pub fn plain(report: &Report) -> String {
             output,
             "{}:{}:{}: {}{} {}",
             report.path,
-            diagnostic.span.start.line,
-            diagnostic.span.start.column,
+            diagnostic.span.start.line(),
+            diagnostic.span.start.column(),
             if diagnostic.severity == "warning" {
                 "warning "
             } else {
@@ -340,10 +343,10 @@ pub fn plain(report: &Report) -> String {
                 output,
                 "  help: {}; replace {}:{}..{}:{} with {:?} (requires review)",
                 suggestion.message,
-                suggestion.span.start.line,
-                suggestion.span.start.column,
-                suggestion.span.end.line,
-                suggestion.span.end.column,
+                suggestion.span.start.line(),
+                suggestion.span.start.column(),
+                suggestion.span.end.line(),
+                suggestion.span.end.column(),
                 suggestion.replacement
             )
             .unwrap();

@@ -18,7 +18,7 @@ fn points_at_the_first_remaining_expression_after_a_direct_throw() {
         panic!("expected one unreachable-tail warning, got {findings:?}");
     };
     let start = finding.span.start;
-    assert_eq!((start.line, start.column), (7, 7));
+    assert_eq!((start.line(), start.column()), (7, 7));
     assert_eq!(
         &source[start.offset..finding.span.end.offset],
         "(record-success)"

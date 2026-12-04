@@ -115,8 +115,8 @@ fn a_binding_is_not_visible_in_its_own_initializer_or_after_the_macro() {
             "inside"
         );
     }
-    assert_eq!(diagnostics[1].span.start.line, 3);
-    assert_eq!(diagnostics[2].span.start.line, 4);
+    assert_eq!(diagnostics[1].span.start.line(), 3);
+    assert_eq!(diagnostics[2].span.start.line(), 4);
 }
 
 #[test]
@@ -560,7 +560,7 @@ fn typed_fn_like_macro_checks_the_body_and_keeps_expansion_unchecked() {
             let span = finding.span;
             (
                 finding.code.as_str(),
-                span.start.line,
+                span.start.line(),
                 &consumer.source[span.start.offset..span.end.offset],
             )
         })
@@ -575,7 +575,7 @@ fn typed_fn_like_macro_checks_the_body_and_keeps_expansion_unchecked() {
         "{report:#?}"
     );
     assert!(findings.iter().any(|finding| finding.code == "PNX9002"
-        && finding.span.start.line == 6
+        && finding.span.start.line() == 6
         && finding.severity == "warning"));
     assert_eq!(
         findings

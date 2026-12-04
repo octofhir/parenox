@@ -36,11 +36,7 @@ pub(super) fn validate(read: &CheckRead) -> Result<(), ReadError> {
     let [form] = read.forms.as_slice() else {
         let span = read.forms.first().map_or_else(
             || {
-                let start = Position {
-                    line: 1,
-                    column: 1,
-                    offset: 0,
-                };
+                let start = Position::new(0, 1, 1);
                 Span { start, end: start }
             },
             |form| form.span,

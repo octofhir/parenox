@@ -8,7 +8,7 @@ mod test_imports;
 
 use std::collections::BTreeSet;
 
-use parenox_frontend::reader::{Form, Kind, Span};
+use parenox_frontend::reader::{Form, Kind, Position, Span};
 
 use crate::config::RuleLevels;
 use crate::namespace_declaration::{leading_namespace, single_namespace};
@@ -472,8 +472,11 @@ impl Walk<'_, '_> {
             Kind::AnonymousFunction(f) => {
                 // The implicit call starts at the '(' after the reader '#'.
                 let mut span = form.span;
-                span.start.offset += 1;
-                span.start.column += 1;
+                span.start = Position::new(
+                    span.start.offset + 1,
+                    span.start.line(),
+                    span.start.column() + 1,
+                );
                 self.visit_call(&f.body, span);
             }
             Kind::Vector(items)

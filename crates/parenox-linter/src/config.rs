@@ -36,11 +36,7 @@ impl Config {
     pub fn from_edn(source: &str) -> Result<Self, ReadError> {
         let forms = read_edn(source)?;
         let [root] = forms.as_slice() else {
-            let start = Position {
-                offset: 0,
-                line: 1,
-                column: 1,
-            };
+            let start = Position::new(0, 1, 1);
             let span = forms.get(1).map_or(Span { start, end: start }, |f| f.span);
             return Err(ReadError::invalid(
                 span,

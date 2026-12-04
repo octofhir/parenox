@@ -10,7 +10,7 @@ fn mismatches(report: &Report) -> Vec<usize> {
         .diagnostics
         .iter()
         .filter(|finding| finding.code == "PNX2322")
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect()
 }
 
@@ -23,7 +23,7 @@ fn the_selected_local_requires_both_branches_to_be_proven() {
     assert_eq!(mismatches(&report), [27], "{report:#?}");
     assert!(
         report.diagnostics.iter().any(|finding| {
-            finding.span.start.line == 10
+            finding.span.start.line() == 10
                 && finding.code == "PNX9001"
                 && finding.message.contains("converted to a symbol")
         }),

@@ -14,13 +14,13 @@ fn suppression_matches_only_its_rule_inside_the_next_form() {
     };
     let diag = &suppressed.diagnostic;
     assert_eq!(diag.code, "PNX2322");
-    assert_eq!(diag.span.start.line, 3);
-    assert_eq!(suppressed.directive.start.line, 2);
+    assert_eq!(diag.span.start.line(), 3);
+    assert_eq!(suppressed.directive.start.line(), 2);
     assert_eq!(suppressed.reason, "the legacy input is intentional");
     assert!(diag.id.is_some());
     assert_eq!(report.diagnostics[0].code, "PNX2304");
     assert_eq!(report.diagnostics[1].code, "PNX2322");
-    assert_eq!(report.diagnostics[1].span.start.line, 4);
+    assert_eq!(report.diagnostics[1].span.start.line(), 4);
 }
 
 #[test]

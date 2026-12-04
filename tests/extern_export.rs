@@ -358,7 +358,7 @@ fn deeply_expanded_specs_cannot_produce_an_unreadable_export() {
         panic!("{failed:#?}");
     };
     assert_eq!(error.code, "PNX9012");
-    assert_eq!(error.span.start.line, 3);
+    assert_eq!(error.span.start.line(), 3);
     assert!(error.id.is_some());
     assert!(error.message.contains("Cannot export lib/too-deep"));
     assert!(
@@ -410,7 +410,7 @@ fn shared_specs_hit_the_snapshot_budget_during_export() {
         panic!("{failed:#?}");
     };
     assert_eq!(error.code, "PNX9012");
-    assert_eq!(error.span.start.line, library.lines().count());
+    assert_eq!(error.span.start.line(), library.lines().count());
     assert!(error.message.contains("Cannot export expansion/submit"));
     assert!(error.message.contains("snapshot size limit"));
 

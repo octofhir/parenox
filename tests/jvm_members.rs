@@ -25,7 +25,7 @@ fn local_jvm_record_constructors_use_the_written_field_types() {
     );
     assert_eq!(error.contract.as_ref().unwrap().name, "demo/->Label");
     assert_eq!(gap.code, "PNX9001");
-    assert_eq!(gap.span.start.line, 6);
+    assert_eq!(gap.span.start.line(), 6);
     assert!(gap.message.contains("metadata"));
 }
 
@@ -52,7 +52,7 @@ fn jvm_record_constructor_inference_is_withheld_after_a_macro_root_write() {
     assert_eq!(warm.files[0].stats.reused_functions, 1);
     assert!(
         warm.files[0].diagnostics.iter().any(|finding| {
-            finding.span.start.line == 3
+            finding.span.start.line() == 3
                 && finding.code == "PNX9001"
                 && finding.message.contains("JVM constructor")
         }),
@@ -127,7 +127,7 @@ fn input_stream_read_diagnoses_wrong_arity_receiver_and_buffer() {
             report
                 .diagnostics
                 .iter()
-                .any(|finding| { finding.code == code && finding.span.start.line == line }),
+                .any(|finding| { finding.code == code && finding.span.start.line() == line }),
             "{report:#?}"
         );
     }
@@ -210,7 +210,7 @@ fn iteration_checks_qualified_arity_and_proven_incompatible_receivers() {
     let errors: Vec<_> = report
         .diagnostics
         .iter()
-        .map(|finding| (finding.code.as_str(), finding.span.start.line))
+        .map(|finding| (finding.code.as_str(), finding.span.start.line()))
         .collect();
     assert_eq!(
         errors,

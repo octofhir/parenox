@@ -1158,7 +1158,7 @@ impl Checker<'_> {
         {
             field.notes.push(format!(
                 "Map destructuring on line {} binds {local} to Nil because the input is Nil and {key} has no default.",
-                span.start.line
+                span.start.line()
             ));
         }
         (field, source)

@@ -23,7 +23,7 @@ fn eliminating_a_map_branch_removes_its_nil_even_when_the_selected_value_is_unkn
     assert_eq!(errors.len(), 1, "{report:#?}");
     let error = errors[0];
     assert_eq!(
-        (error.span.start.line, error.code.as_str()),
+        (error.span.start.line(), error.code.as_str()),
         (15, "PNX2322")
     );
     assert_eq!(

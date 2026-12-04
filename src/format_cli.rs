@@ -103,8 +103,8 @@ fn format_input(
             eprintln!(
                 "{}:{}:{}: {}",
                 path.display(),
-                error.span.start.line,
-                error.span.start.column,
+                error.span.start.line(),
+                error.span.start.column(),
                 error.message
             );
             None

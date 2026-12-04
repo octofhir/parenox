@@ -127,7 +127,7 @@ fn clinic(root: &Path, options: ClinicOptions<'_>) -> Result<Value> {
         .flat_map(|file| {
             file.diagnostics.iter().map(move |d| {
                 json!({
-                    "file": file.path, "line": d.span.start.line,
+                    "file": file.path, "line": d.span.start.line(),
                     "code": d.code, "message": d.message,
                 })
             })

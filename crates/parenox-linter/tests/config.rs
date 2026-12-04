@@ -111,7 +111,7 @@ fn rejects_unsupported_values_and_ambiguous_configs() {
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");
-        assert!(error.span.start.line > 0);
+        assert!(error.span.start.line() > 0);
     }
 }
 
@@ -166,7 +166,7 @@ fn rejects_malformed_namespace_rule_overrides() {
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");
-        assert!(error.span.start.line > 0);
+        assert!(error.span.start.line() > 0);
     }
 }
 
@@ -208,7 +208,7 @@ fn rejects_malformed_or_conflicting_function_models() {
     ] {
         let error = Config::from_edn(source).expect_err(source);
         assert!(error.message.contains(message), "{source}: {error:?}");
-        assert!(error.span.start.line > 0);
+        assert!(error.span.start.line() > 0);
     }
 }
 
@@ -225,7 +225,7 @@ fn constant_if_rule_only_lints_boolean_or_nil_tests_when_enabled() {
         .map(|finding| {
             assert_eq!(finding.code, Code::ConstantIfTest);
             let start = finding.span.start;
-            (start.line, &source[start.offset..finding.span.end.offset])
+            (start.line(), &source[start.offset..finding.span.end.offset])
         })
         .collect();
     assert_eq!(tests, [(2, "nil"), (3, "false"), (4, "true")]);

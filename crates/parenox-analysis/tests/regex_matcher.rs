@@ -32,7 +32,7 @@ fn stateful_re_find_rejects_proved_bad_arguments_and_keeps_its_coverage_gap() {
             finding.code == "PNX9001"
                 && finding.message == "The stateful Matcher overload of re-find is unchecked"
         })
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect();
     assert_eq!(gaps, [22, 26, 26, 26], "{report:#?}");
     assert!(!report.complete);

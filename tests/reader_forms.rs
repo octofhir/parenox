@@ -253,7 +253,7 @@ fn recovery_keeps_nested_forms_out_of_the_file_scope() {
     assert_eq!(parsed.errors.len(), 1);
     let error = parsed.errors[0].span;
     assert_eq!(&source[error.start.offset..error.end.offset], ")");
-    assert_eq!(error.start.line, 3);
+    assert_eq!(error.start.line(), 3);
 
     let mut session = Session::default();
     let report = session.check("recovery.clj", source);
@@ -360,7 +360,7 @@ fn syntax_quote_leaves_macro_coverage_open_and_checks_later_functions() {
             (
                 diagnostic.code.as_str(),
                 diagnostic.severity,
-                diagnostic.span.start.line,
+                diagnostic.span.start.line(),
             )
         })
         .collect();
@@ -382,7 +382,7 @@ fn jvm_declaration_gaps_allow_checking_a_typed_function_in_the_same_namespace() 
         .diagnostics
         .iter()
         .filter(|diagnostic| diagnostic.message.contains("compiler flag assignments"))
-        .map(|diagnostic| diagnostic.span.start.line)
+        .map(|diagnostic| diagnostic.span.start.line())
         .collect();
     assert_eq!(compiler_flags, [5], "{report:#?}");
     assert!(
@@ -428,7 +428,7 @@ fn top_level_evaluation_leaves_coverage_open_for_other_declarations() {
             (
                 diagnostic.code.as_str(),
                 diagnostic.severity,
-                diagnostic.span.start.line,
+                diagnostic.span.start.line(),
             )
         })
         .collect();
@@ -811,11 +811,11 @@ fn clojure_dispatch_comments_and_cr_line_endings_are_lossless() {
         bindings[0].metadata(":tag").unwrap().symbol(),
         Some("String")
     );
-    assert_eq!(bindings[0].span.start.line, 2);
+    assert_eq!(bindings[0].span.start.line(), 2);
     assert_eq!(bindings[1].symbol(), Some("next"));
-    assert_eq!(bindings[1].span.start.line, 3);
+    assert_eq!(bindings[1].span.start.line(), 3);
     assert_eq!(parsed.forms[1].symbol(), Some("last"));
-    assert_eq!(parsed.forms[1].span.start.line, 4);
+    assert_eq!(parsed.forms[1].span.start.line(), 4);
     assert!(reader::validate_edn("#! no EDN comment\n42").is_err());
     assert!(reader::validate_edn("; EDN comment\r42").is_ok());
 }

@@ -16,8 +16,8 @@ fn import_spans<'a>(source: &'a str, findings: &[Finding]) -> Vec<(usize, usize,
             assert_eq!(f.level, Level::Warning);
             let start = f.span.start;
             (
-                start.line,
-                start.column,
+                start.line(),
+                start.column(),
                 &source[start.offset..f.span.end.offset],
             )
         })

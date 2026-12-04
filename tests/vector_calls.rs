@@ -439,7 +439,7 @@ fn into_map_keeps_fixed_entries_and_stops_at_a_proven_bad_callback_result() {
         panic!("{report:#?}");
     };
     assert_eq!(wrong.code, "PNX2322");
-    assert_eq!(wrong.span.start.line, 9);
+    assert_eq!(wrong.span.start.line(), 9);
     assert!(wrong.message.contains("two-element vector"));
     assert_eq!(gap.code, "PNX9001");
     assert_eq!(gap.severity, "warning");
@@ -734,7 +734,7 @@ fn into_copies_plain_map_fields_without_forcing_an_open_map_shape() {
     };
     assert_eq!(wrong.code, "PNX2322");
     assert_eq!(wrong.actual.as_deref(), Some("false"));
-    assert_eq!(wrong.span.start.line, 8);
+    assert_eq!(wrong.span.start.line(), 8);
     assert_eq!(gap.code, "PNX9001");
     assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "patch");
 }
@@ -760,7 +760,7 @@ fn two_argument_into_preserves_initialized_targets_and_distinguishes_nil_from_fa
         panic!("{report:#?}");
     };
     assert_eq!(wrong.code, "PNX2322");
-    assert_eq!(wrong.span.start.line, 12);
+    assert_eq!(wrong.span.start.line(), 12);
     assert_eq!(
         &source[wrong.span.start.offset..wrong.span.end.offset],
         "false"

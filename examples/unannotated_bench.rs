@@ -187,11 +187,11 @@ impl SplitEdit<'_> {
     fn overflow_span(&self) -> Span {
         Span {
             start: self.start,
-            end: Position {
-                offset: self.start.offset + OVERFLOW_LIMIT.len(),
-                column: self.start.column + OVERFLOW_LIMIT.len(),
-                ..self.start
-            },
+            end: Position::new(
+                self.start.offset + OVERFLOW_LIMIT.len(),
+                self.start.line(),
+                self.start.column() + OVERFLOW_LIMIT.len(),
+            ),
         }
     }
 
@@ -199,10 +199,16 @@ impl SplitEdit<'_> {
         let growth = OVERFLOW_LIMIT.len() - 1;
         for point in [&mut span.start, &mut span.end] {
             if point.offset > self.start.offset {
-                point.offset += growth;
-                if point.line == self.start.line {
-                    point.column += growth;
-                }
+                let column_growth = if point.line() == self.start.line() {
+                    growth
+                } else {
+                    0
+                };
+                *point = Position::new(
+                    point.offset + growth,
+                    point.line(),
+                    point.column() + column_growth,
+                );
             }
         }
         span
@@ -381,11 +387,11 @@ fn soak(
     let prefix = &source[..offset];
     let split_edit = SplitEdit {
         path,
-        start: Position {
+        start: Position::new(
             offset,
-            line: prefix.lines().count(),
-            column: prefix.lines().last().unwrap().chars().count() + 1,
-        },
+            prefix.lines().count(),
+            prefix.lines().last().unwrap().chars().count() + 1,
+        ),
     };
     let mut edited = source.to_owned();
     edited.replace_range(offset..offset + 1, OVERFLOW_LIMIT);

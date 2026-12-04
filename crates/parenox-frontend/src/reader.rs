@@ -24,11 +24,65 @@ use std::sync::Arc;
 pub const MAX_NESTING_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(into = "PositionFields")
+)]
 pub struct Position {
     pub offset: usize,
-    pub line: usize,
-    pub column: usize,
+    line: u32,
+    column: u32,
+}
+
+impl Position {
+    pub const fn new(offset: usize, line: usize, column: usize) -> Self {
+        let limit = u32::MAX as usize;
+        assert!(line <= limit || (offset == limit && line - 1 == limit));
+        assert!(column <= limit || (offset == limit && column - 1 == limit));
+        Self {
+            offset,
+            line: line as u32,
+            column: column as u32,
+        }
+    }
+
+    pub const fn line(self) -> usize {
+        self.expand(self.line)
+    }
+
+    pub const fn column(self) -> usize {
+        self.expand(self.column)
+    }
+
+    const fn expand(self, part: u32) -> usize {
+        // Rowan uses 32-bit byte offsets. At its last offset, a one-based
+        // coordinate can be one greater than the maximum byte offset.
+        if part == 0 && self.offset == u32::MAX as usize {
+            self.offset.saturating_add(1)
+        } else {
+            part as usize
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+struct PositionFields {
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+#[cfg(feature = "serde")]
+impl From<Position> for PositionFields {
+    fn from(position: Position) -> Self {
+        Self {
+            offset: position.offset,
+            line: position.line(),
+            column: position.column(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -762,10 +816,10 @@ impl<'a> Reader<'a> {
         let ch = self.peek()?;
         self.pos.offset += ch.len_utf8();
         if ch == '\n' || (ch == '\r' && self.peek() != Some('\n')) {
-            self.pos.line += 1;
+            self.pos.line = self.pos.line.wrapping_add(1);
             self.pos.column = 1;
         } else {
-            self.pos.column += 1;
+            self.pos.column = self.pos.column.wrapping_add(1);
         }
         Some(ch)
     }
@@ -1002,7 +1056,7 @@ impl<'a> Reader<'a> {
                 start,
                 end: Position {
                     offset: start.offset + 1,
-                    column: start.column + 1,
+                    column: start.column.wrapping_add(1),
                     ..start
                 },
             },
@@ -1911,7 +1965,7 @@ impl<'a> Reader<'a> {
                 start,
                 end: Position {
                     offset: start.offset + width,
-                    column: start.column + width,
+                    column: start.column.wrapping_add(width as u32),
                     ..start
                 },
             },
@@ -1977,7 +2031,7 @@ impl<'a> Reader<'a> {
             .unwrap_or(remaining.len());
         let mut text = remaining[..plain].to_owned();
         self.pos.offset += plain;
-        self.pos.column += plain;
+        self.pos.column = self.pos.column.wrapping_add(plain as u32);
         let mut utf16 = Vec::new();
         loop {
             let ch = match self.bump_literal() {

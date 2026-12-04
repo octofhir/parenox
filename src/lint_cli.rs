@@ -61,8 +61,8 @@ impl Report {
                 output,
                 "{}:{}:{}: {level}[{code}]: {}",
                 path.path().display(),
-                finding.span.start.line,
-                finding.span.start.column,
+                finding.span.start.line(),
+                finding.span.start.column(),
                 finding.message,
             )
             .map_err(|error| error.to_string()),
@@ -228,7 +228,9 @@ pub(super) fn read_config(path: &Path) -> Result<Config, String> {
     Config::from_edn(&source).map_err(|error| {
         format!(
             "{label}:{}:{}: {}",
-            error.span.start.line, error.span.start.column, error.message
+            error.span.start.line(),
+            error.span.start.column(),
+            error.message
         )
     })
 }

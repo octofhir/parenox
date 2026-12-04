@@ -363,7 +363,7 @@ fn reading_multiple_namespaces_uses_aliases_from_the_active_namespace() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX9000");
-    assert_eq!(finding.span.start.line, 4);
+    assert_eq!(finding.span.start.line(), 4);
     assert_eq!(
         &broken[finding.span.start.offset..finding.span.end.offset],
         "::tag/item"
@@ -379,7 +379,7 @@ fn reading_multiple_namespaces_uses_aliases_from_the_active_namespace() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX9000");
-    assert_eq!(finding.span.start.line, 2);
+    assert_eq!(finding.span.start.line(), 2);
     assert_eq!(
         &forward[finding.span.start.offset..finding.span.end.offset],
         "::late/item"
@@ -507,7 +507,7 @@ fn a_data_reader_can_change_the_namespace_after_reading_its_payload() {
         };
         assert_eq!(finding.code, "PNX9001");
         assert!(finding.message.contains("after a data reader"));
-        assert_eq!(finding.span.start.line, 3);
+        assert_eq!(finding.span.start.line(), 3);
         assert_eq!(
             &source[finding.span.start.offset..finding.span.end.offset],
             spelling

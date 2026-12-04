@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use crate::checker::{Declarations, DocumentReferences, ScopedReference};
-use crate::reader::{self, Form, Kind, Span};
+use crate::reader::{self, Form, Kind, Position, Span};
 use crate::syntax::{SyntaxElement, SyntaxKind, SyntaxToken};
 
 use super::{Definition, Session, SourceTarget};
@@ -340,8 +340,11 @@ fn name_span(source: &str, mut span: Span, name: &str) -> Option<Span> {
     if qualifier.is_empty() || local != name {
         return None;
     }
-    span.start.offset += qualifier.len() + 1;
-    span.start.column += qualifier.chars().count() + 1;
+    span.start = Position::new(
+        span.start.offset + qualifier.len() + 1,
+        span.start.line(),
+        span.start.column() + qualifier.chars().count() + 1,
+    );
     Some(span)
 }
 

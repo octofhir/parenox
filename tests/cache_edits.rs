@@ -15,7 +15,7 @@ fn an_edit_reuses_shifted_clean_functions_and_refreshes_moved_diagnostics() {
     let first = session.check("moved.clj", source);
     assert_eq!(first.stats.checked_functions, 3);
     assert_eq!(first.diagnostics.len(), 1);
-    assert_eq!(first.diagnostics[0].span.start.line, 2);
+    assert_eq!(first.diagnostics[0].span.start.line(), 2);
     assert_eq!(
         first.diagnostics[0].notes[0],
         "While checking call to demo/plus-one at 4:38"
@@ -28,7 +28,7 @@ fn an_edit_reuses_shifted_clean_functions_and_refreshes_moved_diagnostics() {
     assert_ne!(first.source_hash, shifted.source_hash);
     assert_eq!(shifted.diagnostics.len(), 1);
     let diagnostic = &shifted.diagnostics[0];
-    assert_eq!(diagnostic.span.start.line, 3);
+    assert_eq!(diagnostic.span.start.line(), 3);
     assert_eq!(
         diagnostic.notes[0],
         "While checking call to demo/plus-one at 5:38"
@@ -47,7 +47,7 @@ fn an_edit_reuses_shifted_clean_functions_and_refreshes_moved_diagnostics() {
     assert_eq!(changed.stats.checked_functions, 2);
     assert_eq!(changed.stats.reused_functions, 1);
     assert_eq!(changed.diagnostics.len(), 1);
-    assert_eq!(changed.diagnostics[0].span.start.line, 5);
+    assert_eq!(changed.diagnostics[0].span.start.line(), 5);
     assert!(
         changed.diagnostics[0]
             .message

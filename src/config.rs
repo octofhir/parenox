@@ -373,7 +373,7 @@ fn invalid(path: &Path, span: Span, message: &str) -> String {
     format!(
         "{}:{}:{}: {message}",
         path.display(),
-        span.start.line,
-        span.start.column
+        span.start.line(),
+        span.start.column()
     )
 }

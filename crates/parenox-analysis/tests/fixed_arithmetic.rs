@@ -190,7 +190,7 @@ fn a_comparison_root_write_leaves_only_binary_inline_calls_proven() {
         .diagnostics
         .iter()
         .filter(|finding| finding.code == "PNX9001" && finding.message.contains("clojure.core/<"))
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect();
     assert_eq!(spans, [3, 4], "{report:#?}");
     assert!(

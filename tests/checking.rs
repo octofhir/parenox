@@ -387,8 +387,8 @@ fn moving_a_function_updates_cached_diagnostic_ranges() {
     let after = session.check("test.clj", &format!("\n{text}"));
     assert_eq!(after.stats.reused_functions, 0);
     assert_eq!(
-        after.diagnostics[0].span.start.line,
-        before.diagnostics[0].span.start.line + 1
+        after.diagnostics[0].span.start.line(),
+        before.diagnostics[0].span.start.line() + 1
     );
     assert_ne!(before.source_hash, after.source_hash);
 }
@@ -400,7 +400,7 @@ fn unicode_positions_are_scalar_columns_and_byte_offsets() {
         &source("(defn имя {:t/sig '[:-> number?]} [] \"ошибка\")"),
     );
     let span = report.diagnostics[0].span;
-    assert!(span.start.offset > span.start.column);
+    assert!(span.start.offset > span.start.column());
     let text = source("(defn имя {:t/sig '[:-> number?]} [] \"ошибка\")");
     assert_eq!(&text[span.start.offset..span.end.offset], "\"ошибка\"");
 }

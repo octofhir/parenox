@@ -246,7 +246,7 @@ fn saved_binary_integer_tests_refine_both_ranges_and_array_indices() {
         &source[finding.span.start.offset..finding.span.end.offset],
         "index"
     );
-    assert_eq!(finding.span.start.line, 13);
+    assert_eq!(finding.span.start.line(), 13);
 }
 
 #[test]

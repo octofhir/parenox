@@ -57,7 +57,7 @@ fn spec_predicates_keep_coverage_gaps_distinct_from_missing_definitions() {
             .diagnostics
             .iter()
             .filter(|finding| {
-                finding.span.start.line == 9
+                finding.span.start.line() == 9
                     && finding.message.contains("has an unchecked input type")
             })
             .count(),
@@ -84,7 +84,7 @@ fn sampled_specs_check_collection_shape_and_length_without_proving_each_element(
         .diagnostics
         .iter()
         .filter(|finding| finding.severity == "error")
-        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .map(|finding| (finding.span.start.line(), finding.code.as_str()))
         .collect();
     assert_eq!(
         errors,
@@ -102,7 +102,7 @@ fn sampled_specs_check_collection_shape_and_length_without_proving_each_element(
     );
     assert!(
         report.diagnostics.iter().any(|finding| {
-            finding.span.start.line == 5
+            finding.span.start.line() == 5
                 && finding
                     .message
                     .contains("Spec :sampled/strings has an unchecked input type")
@@ -154,7 +154,7 @@ fn letfn_specs_register_known_and_opaque_types_with_source_locations() {
     let offset = consumer.source.find("::p/known").unwrap();
     let target = session.definition(consumer.path, offset).unwrap();
     assert_eq!(target.path, provider.path);
-    assert_eq!(target.span.start.line, 3);
+    assert_eq!(target.span.start.line(), 3);
 
     let removed = session.check_project(&[consumer], None);
     assert!(
@@ -297,8 +297,8 @@ fn external_fdefs_and_unmodeled_collection_elements_report_incomplete_coverage()
     let report = Session::default().check("catalogs.clj", source);
     assert!(!report.complete);
     assert_eq!(report.diagnostics.len(), 2, "{report:#?}");
-    assert_eq!(report.diagnostics[0].span.start.line, 4, "{report:#?}");
-    assert_eq!(report.diagnostics[1].span.start.line, 5, "{report:#?}");
+    assert_eq!(report.diagnostics[0].span.start.line(), 4, "{report:#?}");
+    assert_eq!(report.diagnostics[1].span.start.line(), 5, "{report:#?}");
     assert!(
         report
             .diagnostics

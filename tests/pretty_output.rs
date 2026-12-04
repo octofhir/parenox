@@ -96,8 +96,8 @@ fn cached_suggestions_keep_the_correct_source_range_after_a_move() {
     let moved = format!("\n{source}");
     let after = session.check("demo.clj", &moved);
     assert_eq!(
-        after.diagnostics[0].suggestions[0].span.start.line,
-        before.diagnostics[0].suggestions[0].span.start.line + 1
+        after.diagnostics[0].suggestions[0].span.start.line(),
+        before.diagnostics[0].suggestions[0].span.start.line() + 1
     );
     assert!(output::pretty(&after, &moved, false).contains("demo.clj:2:"));
 }

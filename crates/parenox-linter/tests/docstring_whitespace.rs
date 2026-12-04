@@ -35,7 +35,11 @@ fn points_at_explicit_docstrings_in_top_level_declarations() {
             assert_eq!(finding.level, Level::Warning);
             let start = finding.span.start;
             let end = finding.span.end;
-            (start.line, start.column, &source[start.offset..end.offset])
+            (
+                start.line(),
+                start.column(),
+                &source[start.offset..end.offset],
+            )
         })
         .collect();
     assert_eq!(
@@ -91,7 +95,7 @@ fn honors_dialect_selection_and_namespace_level_without_duplicate_findings() {
     let findings = check(source, Language::Cljc, config);
     let lines: Vec<_> = findings
         .iter()
-        .map(|finding| (finding.span.start.line, finding.level))
+        .map(|finding| (finding.span.start.line(), finding.level))
         .collect();
     assert_eq!(
         lines,
@@ -102,7 +106,7 @@ fn honors_dialect_selection_and_namespace_level_without_duplicate_findings() {
     let findings = check(source, Language::Cljc, config);
     let lines: Vec<_> = findings
         .iter()
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect();
     assert_eq!(lines, [2, 4]);
 }
@@ -128,7 +132,7 @@ fn skips_unqualified_function_forms_when_the_namespace_excludes_core_macros() {
         let [finding] = &findings[..] else {
             panic!("expected only the qualified declaration for {filter}: {findings:?}");
         };
-        assert_eq!(finding.span.start.line, 3);
+        assert_eq!(finding.span.start.line(), 3);
     }
 }
 
@@ -159,7 +163,7 @@ fn distinguishes_qualified_macros_from_referred_and_renamed_macros() {
         assert_eq!(
             findings
                 .iter()
-                .map(|finding| finding.span.start.line)
+                .map(|finding| finding.span.start.line())
                 .collect::<Vec<_>>(),
             expected,
             "{spec}",
@@ -184,7 +188,7 @@ fn respects_a_preceding_top_level_defmacro_but_not_quoted_definitions() {
     assert_eq!(
         findings
             .iter()
-            .map(|finding| finding.span.start.line)
+            .map(|finding| finding.span.start.line())
             .collect::<Vec<_>>(),
         [3, 6],
     );

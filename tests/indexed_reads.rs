@@ -44,7 +44,7 @@ fn checks_bounds_from_resolved_operations_in_unannotated_bodies() {
             .map(|d| {
                 assert_eq!(d.code, "PNX2801", "{report:#?}");
                 assert_eq!(&source[d.span.start.offset..d.span.end.offset], "2");
-                d.span.start.line
+                d.span.start.line()
             })
             .collect::<Vec<_>>()
     };
@@ -478,7 +478,7 @@ fn count_guards_tighten_existing_collection_bounds_on_both_paths() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX2801");
-    assert_eq!(finding.span.start.line, 6);
+    assert_eq!(finding.span.start.line(), 6);
     assert_eq!(
         &source[finding.span.start.offset..finding.span.end.offset],
         "1"
@@ -537,7 +537,7 @@ fn a_runtime_count_guard_preserves_errors_and_respects_shadowing() {
     ] {
         assert!(
             report.diagnostics.iter().any(|error| {
-                error.span.start.line == line
+                error.span.start.line() == line
                     && error.code == code
                     && &source[error.span.start.offset..error.span.end.offset] == form
             }),
@@ -567,7 +567,7 @@ fn a_runtime_count_guard_requires_standard_count_and_ordinary_vector_identity() 
     assert!(
         report.diagnostics.iter().any(|gap| {
             gap.code == "PNX9001"
-                && gap.span.start.line == 3
+                && gap.span.start.line() == 3
                 && &source[gap.span.start.offset..gap.span.end.offset] == "(count xs)"
         }),
         "{report:#?}"
@@ -576,7 +576,7 @@ fn a_runtime_count_guard_requires_standard_count_and_ordinary_vector_identity() 
         report
             .diagnostics
             .iter()
-            .any(|error| { error.code == "PNX2801" && error.span.start.line == 8 }),
+            .any(|error| { error.code == "PNX2801" && error.span.start.line() == 8 }),
         "{report:#?}"
     );
 }
@@ -603,7 +603,7 @@ fn a_saved_range_guard_requires_a_true_boolean_result() {
     };
     assert!(report.complete && !report.ok);
     assert_eq!(error.code, "PNX2322");
-    assert_eq!(error.span.start.line, 12);
+    assert_eq!(error.span.start.line(), 12);
     assert!(error.actual.as_deref().unwrap().contains(":missing"));
 }
 
@@ -1058,6 +1058,6 @@ fn direct_count_comparisons_return_exact_booleans_from_local_length_bounds() {
     };
     assert_eq!(error.code, "PNX2322");
     assert_eq!(error.actual.as_deref(), Some("false"));
-    assert_eq!(error.span.start.line, 7);
+    assert_eq!(error.span.start.line(), 7);
     assert!(report.complete);
 }

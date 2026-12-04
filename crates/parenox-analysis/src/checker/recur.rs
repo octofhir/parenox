@@ -420,7 +420,8 @@ impl Checker<'_> {
                 for diagnostic in &mut self.diagnostics[before..] {
                     diagnostic.notes.push(format!(
                         "On a later iteration reached by recur at {}:{}",
-                        edge.start.line, edge.start.column
+                        edge.start.line(),
+                        edge.start.column()
                     ));
                 }
                 target = self.recur_target.take().unwrap();

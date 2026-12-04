@@ -101,10 +101,10 @@ impl Report {
             "locations": [{"physicalLocation": {
                 "artifactLocation": artifact,
                 "region": {
-                    "startLine": span.start.line,
-                    "startColumn": span.start.column,
-                    "endLine": span.end.line,
-                    "endColumn": span.end.column
+                    "startLine": span.start.line(),
+                    "startColumn": span.start.column(),
+                    "endLine": span.end.line(),
+                    "endColumn": span.end.column()
                 }
             }}]
         }));

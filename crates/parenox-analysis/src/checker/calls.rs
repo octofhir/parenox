@@ -584,7 +584,9 @@ impl<'model> Checker<'model> {
         for diagnostic in &mut self.diagnostics[start..] {
             diagnostic.notes.push(format!(
                 "While checking call to {} at {}:{}",
-                function.name, span.start.line, span.start.column
+                function.name,
+                span.start.line(),
+                span.start.column()
             ));
         }
         result

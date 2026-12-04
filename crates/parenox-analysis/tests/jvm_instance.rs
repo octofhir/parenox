@@ -87,7 +87,7 @@ fn a_root_write_invalidates_cached_direct_and_apply_instance_checks() {
         .filter(|finding| {
             finding.code == "PNX9001" && finding.message.contains("clojure.core/instance?")
         })
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect();
     assert_eq!(finding_lines, [2, 3], "{report:#?}");
 }

@@ -182,7 +182,7 @@ fn name_checks_the_argument_and_preserves_known_jvm_results() {
         .map(|finding| {
             let span = finding.span;
             (
-                span.start.line,
+                span.start.line(),
                 &source[span.start.offset..span.end.offset],
                 finding.contract.as_ref().unwrap().name.as_str(),
             )
@@ -202,7 +202,7 @@ fn name_checks_the_argument_and_preserves_known_jvm_results() {
     let gap = report
         .diagnostics
         .iter()
-        .find(|finding| finding.code == "PNX9001" && finding.span.start.line == 15)
+        .find(|finding| finding.code == "PNX9001" && finding.span.start.line() == 15)
         .unwrap_or_else(|| panic!("{report:#?}"));
     assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "label");
     assert_eq!(gap.severity, "warning");
@@ -234,7 +234,7 @@ fn namespace_preserves_identifier_literals_and_its_nil_branch() {
         .map(|finding| {
             let span = finding.span;
             (
-                span.start.line,
+                span.start.line(),
                 &source[span.start.offset..span.end.offset],
                 finding.code.as_str(),
                 finding.contract.as_ref().map(|origin| origin.name.as_str()),
@@ -302,7 +302,7 @@ fn string_count_comparisons_track_utf16_bounds_in_both_branches() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX2801");
-    assert_eq!(finding.span.start.line, 12);
+    assert_eq!(finding.span.start.line(), 12);
     assert_eq!(
         &source[finding.span.start.offset..finding.span.end.offset],
         "1"
@@ -400,7 +400,7 @@ fn count_guards_select_known_lengths_without_assuming_shadowed_counts() {
             let span = finding.span;
             (
                 finding.code.as_str(),
-                span.start.line,
+                span.start.line(),
                 &source[span.start.offset..span.end.offset],
             )
         })
@@ -446,7 +446,7 @@ fn core_parsers_throw_on_non_strings_and_expose_nullable_results() {
     let errors: Vec<_> = report
         .diagnostics
         .iter()
-        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .map(|finding| (finding.span.start.line(), finding.code.as_str()))
         .collect();
     assert_eq!(errors, [(3, "PNX2322"), (6, "PNX2322")], "{report:#?}");
 }
@@ -491,7 +491,7 @@ fn parse_uuid_preserves_success_failure_and_jvm_exceptions() {
     let errors: Vec<_> = report
         .diagnostics
         .iter()
-        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .map(|finding| (finding.span.start.line(), finding.code.as_str()))
         .collect();
     assert_eq!(errors, [(11, "PNX2322"), (13, "PNX2322")], "{report:#?}");
 
@@ -612,7 +612,7 @@ fn a_saved_string_predicate_refines_its_original_receiver() {
     let findings: Vec<_> = report
         .diagnostics
         .iter()
-        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .map(|finding| (finding.span.start.line(), finding.code.as_str()))
         .collect();
     assert!(report.complete, "{report:#?}");
     assert_eq!(findings, [(23, "PNX2322"), (26, "PNX2322")], "{report:#?}");
@@ -1709,7 +1709,7 @@ fn unannotated_arglist_reads_keep_ordinary_vector_elements() {
         assert_eq!(errors.len(), expected, "{report:#?}");
         if let [finding] = errors.as_slice() {
             assert_eq!(finding.code, "PNX2801");
-            assert_eq!(finding.span.start.line, 6);
+            assert_eq!(finding.span.start.line(), 6);
             assert_eq!(finding.contract.as_ref().unwrap().name, "clojure.core/subs");
             assert_eq!(
                 &source[finding.span.start.offset..finding.span.end.offset],
@@ -1800,7 +1800,7 @@ fn multiline_alias_text_checks_the_middle_slice_before_the_last_line() {
                 &text[finding.span.start.offset..finding.span.end.offset],
                 "(dec alias-row)"
             );
-            assert_eq!(finding.span.start.line, 8);
+            assert_eq!(finding.span.start.line(), 8);
         }
     }
 }

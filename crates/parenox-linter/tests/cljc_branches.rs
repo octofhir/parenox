@@ -19,7 +19,7 @@ fn combines_branches_in_source_order_without_common_or_discarded_duplicates() {
             assert_eq!(finding.level, Level::Warning);
             (
                 finding.code,
-                finding.span.start.line,
+                finding.span.start.line(),
                 &PORTABLE[finding.span.start.offset..finding.span.end.offset],
             )
         })
@@ -37,14 +37,14 @@ fn combines_branches_in_source_order_without_common_or_discarded_duplicates() {
     let cljs = checks(PORTABLE, ":cljs");
     assert_eq!(
         cljs.iter()
-            .map(|finding| (finding.code, finding.span.start.line))
+            .map(|finding| (finding.code, finding.span.start.line()))
             .collect::<Vec<_>>(),
         [(Code::EmptyDo, 3), (Code::EmptyDo, 6)]
     );
     let clj = checks(PORTABLE, ":clj");
     assert_eq!(
         clj.iter()
-            .map(|finding| (finding.code, finding.span.start.line))
+            .map(|finding| (finding.code, finding.span.start.line()))
             .collect::<Vec<_>>(),
         [
             (Code::IdenticalIfLiterals, 4),
@@ -65,7 +65,7 @@ fn keeps_findings_from_the_valid_branch_when_the_other_branch_fails_to_read() {
         assert_eq!(
             findings
                 .iter()
-                .map(|finding| (finding.code, finding.span.start.line))
+                .map(|finding| (finding.code, finding.span.start.line()))
                 .collect::<Vec<_>>(),
             [
                 (Code::EmptyDo, 1),

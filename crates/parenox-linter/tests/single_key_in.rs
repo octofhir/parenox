@@ -50,9 +50,9 @@ fn reports_the_written_path_in_known_expression_positions() {
             .map(|finding| {
                 let span = finding.span;
                 (
-                    span.start.line,
-                    span.start.column,
-                    span.end.column,
+                    span.start.line(),
+                    span.start.column(),
+                    span.end.column(),
                     &source[span.start.offset..span.end.offset],
                     finding.message.as_str(),
                 )

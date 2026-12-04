@@ -1512,7 +1512,8 @@ impl<'model> Checker<'model> {
             }
             diagnostic.notes.push(format!(
                 "While checking inline {context} at {}:{}",
-                site.call.start.line, site.call.start.column
+                site.call.start.line(),
+                site.call.start.column()
             ));
         }
         result

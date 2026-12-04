@@ -241,8 +241,8 @@ impl RunError {
 
     pub fn at_file(mut self, path: String, span: Option<Span>) -> Self {
         self.path = Some(path);
-        self.line = span.map(|span| span.start.line);
-        self.column = span.map(|span| span.start.column);
+        self.line = span.map(|span| span.start.line());
+        self.column = span.map(|span| span.start.column());
         self
     }
 

@@ -38,7 +38,7 @@ fn non_nil_guards_track_let_results_without_refining_shadowed_arguments() {
         panic!("{report:#?}")
     };
     assert_eq!(error.code, "PNX2322");
-    assert_eq!(error.span.start.line, 4);
+    assert_eq!(error.span.start.line(), 4);
 }
 
 #[test]

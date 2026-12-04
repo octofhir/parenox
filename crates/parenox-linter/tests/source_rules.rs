@@ -13,8 +13,8 @@ fn points_at_special_forms_in_evaluated_positions() {
             assert_eq!(finding.level, Level::Warning);
             (
                 finding.code,
-                start.line,
-                start.column,
+                start.line(),
+                start.column(),
                 &source[start.offset..end.offset],
             )
         })
@@ -68,5 +68,5 @@ fn reports_invalid_source_without_linting_the_incomplete_form() {
     assert_eq!(warning.code, Code::EmptyDo);
     assert_eq!(error.code, Code::ReaderError);
     assert_eq!(error.level, Level::Error);
-    assert_eq!(error.span.start.line, 2);
+    assert_eq!(error.span.start.line(), 2);
 }

@@ -1316,9 +1316,9 @@ fn stock_lazy_map_preserves_fixed_slots_and_pairs_when_realized() {
         panic!("{report:#?}");
     };
     assert_eq!(error.code, "PNX2801");
-    assert_eq!(error.span.start.line, 7);
+    assert_eq!(error.span.start.line(), 7);
     assert_eq!(&source[error.span.start.offset..error.span.end.offset], "1");
     assert_eq!(gap.code, "PNX9001");
     assert_eq!(gap.severity, "warning");
-    assert_eq!(gap.span.start.line, 9);
+    assert_eq!(gap.span.start.line(), 9);
 }

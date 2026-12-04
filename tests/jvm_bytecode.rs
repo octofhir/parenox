@@ -418,7 +418,7 @@ fn field_nullness_uses_outer_annotations_and_all_visible_declarations() {
         .iter()
         .map(|finding| {
             assert_eq!(finding.code, "PNX2322", "{report:#?}");
-            finding.span.start.line
+            finding.span.start.line()
         })
         .collect();
     assert_eq!(lines, [5, 6, 7, 8]);
@@ -712,7 +712,7 @@ fn direct_methods_use_inherited_descriptors_and_keep_reflective_dispatch_open() 
     for (line, word) in [(7, "overload"), (12, "varargs")] {
         assert!(
             report.diagnostics.iter().any(|finding| {
-                finding.span.start.line == line && finding.message.contains(word)
+                finding.span.start.line() == line && finding.message.contains(word)
             }),
             "{report:#?}"
         );
@@ -2183,7 +2183,7 @@ fn java_map_get_preserves_nil_evidence_and_respects_the_nil_guard() {
         .try_into()
         .unwrap_or_else(|_| panic!("{report:#?}"));
     let nil: &parenox::Diagnostic = nil;
-    assert_eq!(nil.span.start.line, 3);
+    assert_eq!(nil.span.start.line(), 3);
     assert!(nil.actual.as_deref().is_some_and(|ty| ty.contains("Nil")));
     assert!(
         nil.notes
@@ -2194,7 +2194,7 @@ fn java_map_get_preserves_nil_evidence_and_respects_the_nil_guard() {
         !report
             .diagnostics
             .iter()
-            .any(|finding| matches!(finding.span.start.line, 7 | 10)),
+            .any(|finding| matches!(finding.span.start.line(), 7 | 10)),
         "{report:#?}"
     );
 }
@@ -2886,7 +2886,7 @@ fn missing_members_are_errors_only_for_proven_receivers_with_metadata() {
         .iter()
         .map(|finding| {
             (
-                finding.span.start.line,
+                finding.span.start.line(),
                 finding.severity,
                 finding
                     .suggestions

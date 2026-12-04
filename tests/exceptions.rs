@@ -469,7 +469,7 @@ fn a_known_function_reports_wrong_arity_only_when_invoked() {
     };
     assert!(report.complete, "{report:#?}");
     assert_eq!(finding.code, "PNX2554");
-    assert_eq!(finding.span.start.line, 4);
+    assert_eq!(finding.span.start.line(), 4);
     assert_eq!(
         &source[finding.span.start.offset..finding.span.end.offset],
         "(typed)"

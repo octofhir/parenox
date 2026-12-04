@@ -141,7 +141,7 @@ fn refreshes_an_unchanged_file_when_the_project_provides_core() {
     let diagnostics = &with_core.files[0].diagnostics;
     assert_eq!(diagnostics.len(), 1, "{with_core:#?}");
     assert_eq!(diagnostics[0].code, "PNX9001");
-    assert_eq!(diagnostics[0].span.start.line, 2);
+    assert_eq!(diagnostics[0].span.start.line(), 2);
     let after = session.check_project(&[flags], None);
     assert!(after.ok && after.complete, "{after:#?}");
     assert_eq!(after.stats.reused_parses, 1);

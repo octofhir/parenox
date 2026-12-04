@@ -331,7 +331,8 @@ impl Checker<'_> {
             }
             diagnostic.notes.push(format!(
                 "While expanding {name} at {}:{}",
-                span.start.line, span.start.column
+                span.start.line(),
+                span.start.column()
             ));
         }
     }

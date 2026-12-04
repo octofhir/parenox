@@ -323,7 +323,7 @@ fn ascii_string_prefixes_preserve_following_values_and_positions() {
         assert_eq!(values[2].keyword(), Some(":after"));
         let start = values[2].span.start;
         assert_eq!(start.offset, source.find(":after").unwrap());
-        assert_eq!((start.line, start.column), (2, 4));
+        assert_eq!((start.line(), start.column()), (2, 4));
     }
 }
 
@@ -347,7 +347,7 @@ fn source_literal_line_endings_are_normalized_without_changing_spans() {
             "\\\r\n"
         );
         assert_eq!(after.span.start.offset, source.find(":after").unwrap());
-        assert_eq!((after.span.start.line, after.span.start.column), (5, 2));
+        assert_eq!((after.span.start.line(), after.span.start.column()), (5, 2));
     }
 
     let edn = reader::parse_edn(source);
@@ -873,4 +873,18 @@ fn nesting_limit_preserves_the_unread_tail_without_overflow() {
             .any(|error| error.message.contains("nesting limit"))
     );
     assert_lossless(&source, &parsed);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn positions_keep_one_based_coordinates_at_the_largest_text_offset() {
+    let offset = u32::MAX as usize;
+    let line = reader::Position::new(offset, offset + 1, 1);
+    let column = reader::Position::new(offset, 1, offset + 1);
+    assert_eq!(line.line(), offset + 1);
+    assert_eq!(column.column(), offset + 1);
+    assert_eq!(
+        serde_json::to_value(column).unwrap(),
+        serde_json::json!({"offset": offset, "line": 1, "column": offset + 1})
+    );
 }

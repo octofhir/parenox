@@ -313,9 +313,9 @@ fn truthiness_guards_keep_associative_operations_on_open_values_opaque() {
         panic!("{report:#?}");
     };
     assert_eq!(wrong.code, "PNX2322");
-    assert_eq!(wrong.span.start.line, 5);
+    assert_eq!(wrong.span.start.line(), 5);
     assert_eq!(wrong.actual.as_deref(), Some("Number"));
     assert_eq!(gap.code, "PNX9001");
-    assert_eq!(gap.span.start.line, 11);
+    assert_eq!(gap.span.start.line(), 11);
     assert_eq!(&source[gap.span.start.offset..gap.span.end.offset], "value");
 }

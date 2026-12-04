@@ -25,7 +25,7 @@ fn entry_access_distinguishes_known_entries_rejected_values_and_opaque_inputs() 
         .map(|finding| {
             let span = finding.span;
             (
-                span.start.line,
+                span.start.line(),
                 &source[span.start.offset..span.end.offset],
                 finding.code.as_str(),
                 finding.severity,

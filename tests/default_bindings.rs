@@ -67,7 +67,7 @@ fn a_nil_destructured_binding_explains_a_later_type_mismatch() {
     };
     assert_eq!(mismatch.code, "PNX2322");
     assert_eq!(mismatch.actual.as_deref(), Some("Nil"));
-    assert_eq!(mismatch.span.start.line, 6);
+    assert_eq!(mismatch.span.start.line(), 6);
     assert_eq!(
         &source[mismatch.span.start.offset..mismatch.span.end.offset],
         "amount"
@@ -79,7 +79,7 @@ fn a_nil_destructured_binding_explains_a_later_type_mismatch() {
         ]
     );
     assert_eq!(gap.code, "PNX9004");
-    assert_eq!(gap.span.start.line, 8);
+    assert_eq!(gap.span.start.line(), 8);
     assert!(gap.notes.is_empty());
 }
 

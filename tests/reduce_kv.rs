@@ -163,7 +163,7 @@ fn truthiness_of_an_open_value_does_not_prove_a_reduction_mismatch() {
         panic!("{report:#?}");
     };
     assert_eq!(wrong.code, "PNX2322");
-    assert_eq!(wrong.span.start.line, 4);
+    assert_eq!(wrong.span.start.line(), 4);
     assert_eq!(opaque.code, "PNX9001");
     assert_eq!(opaque.severity, "warning");
     assert_eq!(
@@ -302,5 +302,5 @@ fn first_class_assoc_preserves_map_fields_in_calls_and_reductions() {
         "(update {} :name)"
     );
     assert_eq!(gap.code, "PNX9001");
-    assert_eq!(gap.span.start.line, 11);
+    assert_eq!(gap.span.start.line(), 11);
 }

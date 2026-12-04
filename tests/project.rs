@@ -319,7 +319,7 @@ fn deftype_factories_navigate_and_check_only_positional_arity() {
         .definition(app.path, app.source.find("c/->Cell").unwrap())
         .unwrap();
     assert_eq!(factory.path, provider.path);
-    assert_eq!(factory.span.start.line, 2);
+    assert_eq!(factory.span.start.line(), 2);
     assert!(
         session
             .definition(app.path, app.source.find("c/map->Cell").unwrap())
@@ -348,7 +348,7 @@ fn protocol_methods_navigate_to_their_declaration_with_unchecked_dispatch() {
         .definition(app.path, app.source.find("n/speak").unwrap())
         .unwrap();
     assert_eq!(target.path, provider.path);
-    assert_eq!(target.span.start.line, 4);
+    assert_eq!(target.span.start.line(), 4);
     for hidden in ["n/Notice", "n/mention"] {
         assert!(
             session
@@ -386,7 +386,7 @@ fn unqualified_uses_navigate_to_private_and_forward_namespace_vars() {
         let use_site = source.find(&format!("({symbol})")).unwrap() + 1;
         let target = session.definition("app.cljc", use_site).unwrap();
         assert_eq!(target.path, "app.cljc");
-        assert_eq!(target.span.start.line, line);
+        assert_eq!(target.span.start.line(), line);
         assert_eq!(
             session.var_at("app.cljc", use_site).unwrap().name,
             format!("demo/{symbol}")
@@ -431,7 +431,7 @@ fn top_level_let_exposes_direct_functions_without_trusting_the_closure() {
         .definition(app.path, app.source.find("c/message").unwrap())
         .unwrap();
     assert_eq!(target.path, provider.path);
-    assert_eq!(target.span.start.line, 3);
+    assert_eq!(target.span.start.line(), 3);
     for hidden in ["c/helper", "c/discarded"] {
         assert!(
             session
@@ -566,7 +566,7 @@ fn known_source_macro_expansions_report_coverage_and_follow_provider_edits() {
     let severity = |diagnostics: &[parenox::Diagnostic], line| {
         diagnostics
             .iter()
-            .find(|diagnostic| diagnostic.span.start.line == line)
+            .find(|diagnostic| diagnostic.span.start.line() == line)
             .map(|diagnostic| diagnostic.severity)
     };
     for line in [2, 3, 7] {
@@ -579,7 +579,7 @@ fn known_source_macro_expansions_report_coverage_and_follow_provider_edits() {
         .definition(app.path, app.source.find("s/install").unwrap())
         .unwrap();
     assert_eq!(target.path, schema.path);
-    assert_eq!(target.span.start.line, 2);
+    assert_eq!(target.span.start.line(), 2);
 
     let removed = Source {
         source: "(ns schema)",
@@ -617,7 +617,7 @@ fn checks_top_level_calls_to_source_functions_without_running_them() {
         report.files[0]
             .diagnostics
             .iter()
-            .map(|d| (d.span.start.line, d.code.clone(), d.severity))
+            .map(|d| (d.span.start.line(), d.code.clone(), d.severity))
             .collect::<Vec<_>>()
     };
     let report = session.check_project(&[app, fixtures], None);
@@ -776,7 +776,7 @@ fn public_data_builders_infer_generic_fields_from_actual_arguments() {
     let findings: Vec<_> = report.files[0]
         .diagnostics
         .iter()
-        .map(|d| (d.code.as_str(), d.span.start.line))
+        .map(|d| (d.code.as_str(), d.span.start.line()))
         .collect();
     assert_eq!(findings, expected, "{report:#?}");
     assert_eq!(
@@ -840,7 +840,7 @@ fn public_data_conditionals_preserve_false_and_fallthrough_nil_in_result_unions(
         panic!("{report:#?}");
     };
     assert_eq!(mismatch.code, "PNX2322");
-    assert_eq!(mismatch.span.start.line, 5);
+    assert_eq!(mismatch.span.start.line(), 5);
     assert!(
         mismatch
             .actual
@@ -879,7 +879,7 @@ fn inferred_constant_branches_specialize_and_refresh_when_the_union_is_unchanged
     let mismatches: Vec<_> = edited.files[0]
         .diagnostics
         .iter()
-        .map(|d| (d.code.as_str(), d.span.start.line, d.actual.as_deref()))
+        .map(|d| (d.code.as_str(), d.span.start.line(), d.actual.as_deref()))
         .collect();
     assert_eq!(
         mismatches,
@@ -922,7 +922,7 @@ fn inferred_when_bodies_keep_nil_and_respect_macro_resolution() {
         panic!("{report:#?}");
     };
     assert_eq!(wrong.code, "PNX2322");
-    assert_eq!(wrong.span.start.line, 3);
+    assert_eq!(wrong.span.start.line(), 3);
     assert_eq!(wrong.actual.as_deref(), Some("Nil"));
     assert_eq!(gap.code, "PNX9002");
     assert!(gap.message.contains("c/shadowed"));
@@ -1117,7 +1117,7 @@ fn nil_predicate_keeps_compiler_inlining_separate_from_var_invocation() {
         panic!("{replaced:#?}");
     };
     assert_eq!(gap.code, "PNX9001");
-    assert_eq!(gap.span.start.line, 4);
+    assert_eq!(gap.span.start.line(), 4);
     assert_eq!(
         &app.source[gap.span.start.offset..gap.span.end.offset],
         "nil?"
@@ -1180,7 +1180,7 @@ fn known_source_arity_failures_stop_at_the_call_until_the_var_root_changes() {
     };
     assert_eq!(error.code, "PNX2554");
     assert_eq!(top_level.code, "PNX2554");
-    assert_eq!(top_level.span.start.line, 10);
+    assert_eq!(top_level.span.start.line(), 10);
     assert_eq!(
         &app.source[error.span.start.offset..error.span.end.offset],
         "l/install"
@@ -1197,7 +1197,7 @@ fn known_source_arity_failures_stop_at_the_call_until_the_var_root_changes() {
         changed.files[0]
             .diagnostics
             .iter()
-            .any(|d| d.code == "PNX9002" && d.span.start.line == 3)
+            .any(|d| d.code == "PNX9002" && d.span.start.line() == 3)
     );
     assert_eq!(changed.files[0].stats.reused_functions, 1);
     let restored = session.check_project(&[app, library], None);
@@ -1297,7 +1297,7 @@ fn top_level_do_exposes_jvm_declarations_and_checks_nested_calls() {
         .definition(app.path, app.source.find("w/render").unwrap() + 2)
         .unwrap();
     assert_eq!(target.path, provider.path);
-    assert_eq!(target.span.start.line, 4);
+    assert_eq!(target.span.start.line(), 4);
 
     let source = app.source.replace(
         "(do (do (w/render 42)))",
@@ -1343,14 +1343,14 @@ fn checks_typed_top_level_calls_and_reports_opaque_load_time_effects() {
         .diagnostics
         .iter()
         .filter(|finding| finding.severity == "error")
-        .map(|finding| (finding.span.start.line, finding.code.as_str()))
+        .map(|finding| (finding.span.start.line(), finding.code.as_str()))
         .collect();
     assert_eq!(errors, [(5, "PNX2322"), (7, "PNX2554")], "{report:#?}");
     let warnings: Vec<_> = report.files[0]
         .diagnostics
         .iter()
         .filter(|finding| finding.code == "PNX9001" && finding.severity == "warning")
-        .map(|finding| finding.span.start.line)
+        .map(|finding| finding.span.start.line())
         .collect();
     assert_eq!(warnings, [4, 5, 6, 7, 8], "{report:#?}");
 }
@@ -1409,7 +1409,7 @@ fn checks_arguments_of_loaded_source_calls_without_parameter_contracts() {
         let unchecked: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.message == "Parameter types and load-time effects of top-level call to r/install are unchecked")
-            .map(|d| d.span.start.line)
+            .map(|d| d.span.start.line())
             .collect();
         assert_eq!(unchecked, gaps, "{report:#?}");
         assert!(!report.complete);
@@ -1445,7 +1445,7 @@ fn named_defmethod_self_calls_use_the_local_method_contract() {
     );
     let usage = source.source.find("(local (subs").unwrap() + 1;
     let target = session.definition(source.path, usage).unwrap();
-    assert_eq!(target.span.start.line, 4);
+    assert_eq!(target.span.start.line(), 4);
     assert_eq!(
         &source.source[target.span.start.offset..target.span.end.offset],
         "local"
@@ -1509,7 +1509,7 @@ fn unannotated_mode_checks_functions_and_methods_without_assuming_argument_types
     let errors: Vec<_> = findings
         .iter()
         .filter(|finding| finding.severity == "error")
-        .map(|finding| (finding.code.as_str(), finding.span.start.line))
+        .map(|finding| (finding.code.as_str(), finding.span.start.line()))
         .collect();
     assert_eq!(errors, [("PNX2322", 3), ("PNX2322", 5)], "{report:#?}");
     assert_eq!(
@@ -1539,7 +1539,7 @@ fn unannotated_named_methods_check_recursive_arities() {
         .diagnostics
         .iter()
         .filter(|finding| finding.severity == "error")
-        .map(|finding| (finding.code.as_str(), finding.span.start.line))
+        .map(|finding| (finding.code.as_str(), finding.span.start.line()))
         .collect();
     assert_eq!(
         errors,
@@ -1580,7 +1580,7 @@ fn checks_core_string_and_bounds_errors_in_unannotated_method_bodies() {
         .diagnostics
         .iter()
         .filter(|finding| finding.severity == "error")
-        .map(|finding| (finding.code.as_str(), finding.span.start.line))
+        .map(|finding| (finding.code.as_str(), finding.span.start.line()))
         .collect();
     assert_eq!(
         findings,
@@ -1602,7 +1602,7 @@ fn checks_core_string_and_bounds_errors_in_unannotated_method_bodies() {
         !report
             .diagnostics
             .iter()
-            .any(|finding| { finding.code == "PNX2322" && finding.span.start.line == 4 }),
+            .any(|finding| { finding.code == "PNX2322" && finding.span.start.line() == 4 }),
         "{report:#?}"
     );
 }
@@ -1635,10 +1635,11 @@ fn checks_local_defmethod_bodies_against_multimethod_fdefs() {
         "42"
     );
     assert_eq!(error.contract.as_ref().unwrap().name, "demo/render");
-    assert!(findings.iter().any(
-        |finding| finding.span.start.line == 4 && finding.message.contains("Dispatch analysis")
-    ));
-    assert!(findings.iter().any(|finding| finding.span.start.line == 6
+    assert!(
+        findings.iter().any(|finding| finding.span.start.line() == 4
+            && finding.message.contains("Dispatch analysis"))
+    );
+    assert!(findings.iter().any(|finding| finding.span.start.line() == 6
         && finding.message.contains("Dispatch and type checking")));
 
     let edited = source.source.replace(":ret string?", ":ret int?");
@@ -1657,7 +1658,7 @@ fn checks_local_defmethod_bodies_against_multimethod_fdefs() {
     let [error] = errors.as_slice() else {
         panic!("{report:#?}")
     };
-    assert_eq!(error.span.start.line, 4);
+    assert_eq!(error.span.start.line(), 4);
     assert_eq!(error.code, "PNX2322");
 }
 
@@ -1688,7 +1689,7 @@ fn checks_multimethod_bodies_and_keeps_conditional_bindings_in_scope() {
         .diagnostics
         .iter()
         .filter(|d| d.severity == "error")
-        .map(|d| (d.code.as_str(), d.span.start.line))
+        .map(|d| (d.code.as_str(), d.span.start.line()))
         .collect();
     assert_eq!(
         findings,
@@ -1717,7 +1718,7 @@ fn checks_multimethod_bodies_and_keeps_conditional_bindings_in_scope() {
     let fallback = methods.source.rfind("(emit)").unwrap() + 1;
     let target = session.definition(methods.path, fallback).unwrap();
     assert_eq!(target.path, helpers.path);
-    assert_eq!(target.span.start.line, 2);
+    assert_eq!(target.span.start.line(), 2);
 }
 
 #[test]
@@ -2134,7 +2135,7 @@ fn checks_untyped_thread_steps_with_the_implicit_argument_and_named_scope() {
     let trim = app.source.find("input trim").unwrap() + "input ".len();
     let target = session.definition(app.path, trim).unwrap();
     assert_eq!(target.path, api.path);
-    assert_eq!(target.span.start.line, 2);
+    assert_eq!(target.span.start.line(), 2);
     let bound = app.source.find("input value").unwrap() + "input ".len();
     let usage = app.source.find("a/trim value").unwrap() + "a/trim ".len();
     let target = session.definition(app.path, usage).unwrap();
@@ -2167,7 +2168,7 @@ fn navigates_unchecked_named_jvm_vars_and_respects_metadata() {
             .definition(caller.path, caller.source.find(name).unwrap())
             .unwrap();
         assert_eq!(target.path, provider.path);
-        assert_eq!(target.span.start.line, line);
+        assert_eq!(target.span.start.line(), line);
     }
     assert!(
         session
@@ -2206,7 +2207,7 @@ fn explicit_referrals_check_public_names_and_navigate_through_renames() {
     ] {
         let target = session.definition(consumer.path, offset).unwrap();
         assert_eq!(target.path, provider.path);
-        assert_eq!(target.span.start.line, 2);
+        assert_eq!(target.span.start.line(), 2);
         assert_eq!(
             session.var_at(consumer.path, offset).unwrap().name,
             "provider/label"
@@ -2360,7 +2361,7 @@ fn positional_record_factories_keep_field_types_after_provider_edits() {
         panic!("{original:#?}");
     };
     assert_eq!(finding.code, "PNX2322");
-    assert_eq!(finding.span.start.line, 4);
+    assert_eq!(finding.span.start.line(), 4);
     assert_eq!(finding.actual.as_deref(), Some("Number"));
     let changed = Source {
         source: "(ns labels) (defrecord Label [caption enabled])",
@@ -2507,7 +2508,7 @@ fn checks_referred_source_arities_through_scoped_core_forms() {
     assert_eq!(errors.len(), 3, "{report:#?}");
     for (diagnostic, line) in errors.into_iter().zip([4, 5, 6]) {
         assert_eq!(diagnostic.code, "PNX2554");
-        assert_eq!(diagnostic.span.start.line, line);
+        assert_eq!(diagnostic.span.start.line(), line);
     }
 }
 
@@ -2530,7 +2531,7 @@ fn navigates_referred_uses_and_lexically_shadowing_locals() {
     let imported = app.source.find("(size-of (:name input)").unwrap() + 1;
     let provider = session.definition(app.path, imported).unwrap();
     assert_eq!(provider.path, library.path);
-    assert_eq!(provider.span.start.line, 2);
+    assert_eq!(provider.span.start.line(), 2);
     let var = session.var_at(app.path, imported).unwrap();
     assert_eq!(var.name, "catalog/size");
     assert_eq!(var.signatures.len(), 1);
@@ -3103,7 +3104,7 @@ fn cycle_diagnostics_distinguish_members_from_blocked_namespaces() {
         .iter()
         .find(|diagnostic| diagnostic.code == "PNX9005")
         .unwrap();
-    assert_eq!(finding.span.start.line, 3);
+    assert_eq!(finding.span.start.line(), 3);
     assert_eq!(finding.notes, ["Dependency bridge could not be checked."]);
     let member = report
         .files
@@ -3130,7 +3131,7 @@ fn cycle_diagnostics_distinguish_members_from_blocked_namespaces() {
         .iter()
         .find(|diagnostic| diagnostic.code == "PNX9005")
         .unwrap();
-    assert_eq!(finding.span.start.line, 1);
+    assert_eq!(finding.span.start.line(), 1);
     assert_eq!(
         finding.notes,
         [
@@ -3157,7 +3158,7 @@ fn cycle_diagnostics_distinguish_members_from_blocked_namespaces() {
         .iter()
         .find(|diagnostic| diagnostic.code == "PNX9005")
         .unwrap();
-    assert_eq!(finding.span.start.line, 4);
+    assert_eq!(finding.span.start.line(), 4);
     assert_eq!(finding.notes, ["Dependency other-a could not be checked."]);
     let inferred = report
         .files
@@ -3515,7 +3516,7 @@ fn prefer_method_checks_multimethod_targets_and_leaves_dispatch_preferences_opaq
             let span = finding.span;
             (
                 finding.code.as_str(),
-                span.start.line,
+                span.start.line(),
                 &source[span.start.offset..span.end.offset],
             )
         })

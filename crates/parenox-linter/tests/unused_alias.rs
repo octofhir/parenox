@@ -19,7 +19,7 @@ fn distinguishes_qualified_uses_from_locals_explicit_keywords_and_discarded_form
             assert_eq!(finding.level, Level::Warning);
             let start = finding.span.start;
             let name = &SIMPLE[start.offset..finding.span.end.offset];
-            (start.line, name)
+            (start.line(), name)
         })
         .collect();
     assert_eq!(spans, [(3, "idle"), (6, "discarded"), (7, "explicit")]);
@@ -33,7 +33,7 @@ fn keeps_shared_aliases_if_either_dialect_uses_them_but_checks_separate_declarat
         .map(|finding| {
             assert_eq!(finding.code, Code::UnusedAlias);
             (
-                finding.span.start.line,
+                finding.span.start.line(),
                 &PORTABLE[finding.span.start.offset..finding.span.end.offset],
             )
         })
@@ -114,7 +114,10 @@ fn cljs_string_modules_can_be_values_or_constructors_without_a_qualifier() {
             .map(|finding| {
                 assert_eq!(finding.code, Code::UnusedAlias);
                 let span = finding.span;
-                (span.start.line, &source[span.start.offset..span.end.offset])
+                (
+                    span.start.line(),
+                    &source[span.start.offset..span.end.offset],
+                )
             })
             .collect::<Vec<_>>(),
         [
@@ -184,7 +187,10 @@ fn module_uses_are_merged_across_dialects_without_hiding_other_aliases() {
                 .map(|finding| {
                     assert_eq!(finding.code, Code::UnusedAlias);
                     let span = finding.span;
-                    (span.start.line, &source[span.start.offset..span.end.offset])
+                    (
+                        span.start.line(),
+                        &source[span.start.offset..span.end.offset],
+                    )
                 })
                 .collect::<Vec<_>>(),
             [(2, "platform"), (4, "browser")],

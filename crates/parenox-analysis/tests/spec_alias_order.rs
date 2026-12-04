@@ -31,7 +31,7 @@ fn a_forward_alias_cannot_prove_conformance_or_export_a_signature() {
         })
         .expect("registration warning");
     assert_eq!(finding.code, "PNX9001");
-    assert_eq!(finding.span.start.line, 2);
+    assert_eq!(finding.span.start.line(), 2);
     assert_eq!(
         &source[finding.span.start.offset..finding.span.end.offset],
         "::target"

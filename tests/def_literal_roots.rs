@@ -573,7 +573,7 @@ fn explicit_root_writes_invalidate_literal_types_across_namespaces() {
             .diagnostics
             .iter()
             .filter(|finding| finding.code == "PNX2322")
-            .map(|finding| finding.span.start.line)
+            .map(|finding| finding.span.start.line())
             .collect::<Vec<_>>()
     };
     let mut session = Session::default();
@@ -1035,7 +1035,7 @@ fn literal_set_unions_use_the_standard_namespace_and_export_as_data() {
     assert!(
         warm.files[0].diagnostics.iter().any(|finding| {
             finding.code == "PNX9001"
-                && finding.span.start.line == 3
+                && finding.span.start.line() == 3
                 && &source.source[finding.span.start.offset..finding.span.end.offset] == "set/union"
                 && finding
                     .contract
@@ -1371,7 +1371,7 @@ fn contracted_factory_initializers_check_calls_and_track_warm_edits() {
         "\"wrong\""
     );
     assert!(findings.iter().any(|finding| {
-        finding.span.start.line == 5 && finding.message.contains("literal initializer")
+        finding.span.start.line() == 5 && finding.message.contains("literal initializer")
     }));
 
     let updated = externs.source.replace(":name string?", ":name number?");
@@ -1390,7 +1390,7 @@ fn contracted_factory_initializers_check_calls_and_track_warm_edits() {
     let mismatch = warm.files[0]
         .diagnostics
         .iter()
-        .find(|finding| finding.code == "PNX2322" && finding.span.start.line == 6)
+        .find(|finding| finding.code == "PNX2322" && finding.span.start.line() == 6)
         .unwrap();
     assert_eq!(
         mismatch.contract.as_ref().unwrap().name,
@@ -1422,13 +1422,13 @@ fn factory_initializers_preserve_unknown_inputs_and_external_root_replacements()
     assert!(
         errors
             .iter()
-            .any(|finding| { finding.span.start.line == 3 && finding.code == "PNX9004" }),
+            .any(|finding| { finding.span.start.line() == 3 && finding.code == "PNX9004" }),
         "{initial:#?}"
     );
     assert!(
         errors
             .iter()
-            .any(|finding| { finding.span.start.line == 5 && finding.code == "PNX2554" }),
+            .any(|finding| { finding.span.start.line() == 5 && finding.code == "PNX2554" }),
         "{initial:#?}"
     );
 
@@ -1580,7 +1580,7 @@ fn contracted_data_initializers_preserve_map_fields_across_namespaces() {
         assert!(
             errors.iter().any(|d| {
                 d.code == "PNX9001"
-                    && d.span.start.line == 5
+                    && d.span.start.line() == 5
                     && d.message.contains("literal initializer")
             }),
             "{report:#?}"
@@ -1588,7 +1588,7 @@ fn contracted_data_initializers_preserve_map_fields_across_namespaces() {
         assert!(
             errors.iter().any(|d| {
                 d.code == "PNX9001"
-                    && d.span.start.line == 3
+                    && d.span.start.line() == 3
                     && d.message.contains("Load-time effects")
             }),
             "{report:#?}"
@@ -1642,7 +1642,7 @@ fn atom_roots_carry_reference_type_across_namespaces_and_root_writes() {
         initial.files[1]
             .diagnostics
             .iter()
-            .map(|d| (d.code.as_str(), d.span.start.line))
+            .map(|d| (d.code.as_str(), d.span.start.line()))
             .collect::<Vec<_>>(),
         [("PNX9001", 4), ("PNX9001", 5)],
         "{initial:#?}"
@@ -1678,12 +1678,12 @@ fn constant_function_roots_preserve_returned_shapes_and_variadic_calls() {
     };
     assert_eq!(finding.code, "PNX2322");
     assert_eq!(finding.actual.as_deref(), Some("false"));
-    assert_eq!(finding.span.start.line, 3);
+    assert_eq!(finding.span.start.line(), 3);
     let [gap] = initial.files[1].diagnostics.as_slice() else {
         panic!("{initial:#?}");
     };
     assert_eq!(gap.code, "PNX9001");
-    assert_eq!(gap.span.start.line, 4);
+    assert_eq!(gap.span.start.line(), 4);
     let after = session.check_project(&[app, provider, change], None);
     assert!(
         after.files[0]
@@ -1791,13 +1791,13 @@ fn qualified_function_aliases_preserve_arity_and_recheck_provider_edits() {
     assert!(
         diagnostics
             .iter()
-            .any(|d| d.code == "PNX9002" && d.span.start.line == 3),
+            .any(|d| d.code == "PNX9002" && d.span.start.line() == 3),
         "{original:#?}"
     );
     assert!(
         diagnostics
             .iter()
-            .any(|d| d.code == "PNX2554" && d.span.start.line == 5),
+            .any(|d| d.code == "PNX2554" && d.span.start.line() == 5),
         "{original:#?}"
     );
 
@@ -1809,7 +1809,7 @@ fn qualified_function_aliases_preserve_arity_and_recheck_provider_edits() {
         .iter()
         .find(|d| d.code == "PNX2554")
         .unwrap();
-    assert_eq!(arity_error.span.start.line, 3);
+    assert_eq!(arity_error.span.start.line(), 3);
     assert_eq!(
         &app.source[arity_error.span.start.offset..arity_error.span.end.offset],
         "f/install"
@@ -1841,7 +1841,7 @@ fn qualified_function_aliases_preserve_arity_and_recheck_provider_edits() {
         restored.files[0]
             .diagnostics
             .iter()
-            .any(|d| d.code == "PNX2554" && d.span.start.line == 5)
+            .any(|d| d.code == "PNX2554" && d.span.start.line() == 5)
     );
 }
 
@@ -1925,7 +1925,7 @@ fn qualified_var_initializers_track_externs_and_explicit_root_writes() {
             .iter()
             .find(|d| d.code == "PNX9001")
             .unwrap();
-        assert_eq!(gap.span.start.line, 2);
+        assert_eq!(gap.span.start.line(), 2);
     }
     let restored = session.check_project(&[app], Some(externs));
     assert!(restored.ok && restored.complete, "{restored:#?}");
@@ -1960,7 +1960,7 @@ fn a_proven_qualified_var_read_keeps_public_function_inference_available() {
         panic!("{report:#?}");
     };
     assert_eq!(finding.code, "PNX2322");
-    assert_eq!(finding.span.start.line, 3);
+    assert_eq!(finding.span.start.line(), 3);
     assert_eq!(finding.actual.as_deref(), Some("false"));
     assert!(finding.notes.iter().any(|note| note.contains("facade/row")));
 
@@ -2134,7 +2134,7 @@ fn key_collections_from_literal_maps_preserve_membership_and_proven_order() {
         warm.files[1]
             .diagnostics
             .iter()
-            .any(|finding| { finding.span.start.line == 3 && finding.code == "PNX9001" })
+            .any(|finding| { finding.span.start.line() == 3 && finding.code == "PNX9001" })
     );
     assert_eq!(warm.files[0].stats.checked_functions, 3);
     assert_eq!(warm.files[0].stats.reused_functions, 1);

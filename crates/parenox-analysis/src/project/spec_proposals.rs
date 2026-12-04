@@ -276,8 +276,8 @@ impl SpecContractProposal {
         let form = edn_string(&self.form);
         let input = describe(self.input.as_deref());
         let result = describe(self.result.as_deref());
-        let line = self.span.start.line;
-        let column = self.span.start.column;
+        let line = self.span.start.line();
+        let column = self.span.start.column();
         let unknown = self
             .unknown
             .iter()

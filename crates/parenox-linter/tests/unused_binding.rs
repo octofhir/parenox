@@ -7,7 +7,7 @@ fn unused(source: &str, language: Language) -> Vec<(usize, &str)> {
         .filter(|finding| finding.code == Code::UnusedBinding)
         .map(|finding| {
             let start = finding.span.start;
-            (start.line, &source[start.offset..finding.span.end.offset])
+            (start.line(), &source[start.offset..finding.span.end.offset])
         })
         .collect()
 }
