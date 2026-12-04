@@ -37,6 +37,7 @@ pub(super) struct ClientFeatures {
     pub test_tree: bool,
     pub related_information: bool,
     pub pull_diagnostics: bool,
+    pub semantic_token_delta: bool,
 }
 
 impl Projects {

@@ -78,6 +78,8 @@ mod protocol_implementations;
 mod pull_diagnostics;
 #[path = "lsp/require_completion.rs"]
 mod require_completion;
+#[path = "lsp/semantic_delta.rs"]
+mod semantic_delta;
 #[path = "lsp/thread_first.rs"]
 mod thread_first;
 #[path = "lsp/thread_refactoring.rs"]

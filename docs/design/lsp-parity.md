@@ -251,6 +251,20 @@ and function kind on the pinned Clojure 1.13 JAR. Parenox found it via
 cached direct Maven coordinates and via an explicit Clojure CLI classpath.
 Standalone literal `require` aliases also complete in unfinished forms
 after the call.
+
+Parenox supports LSP semantic token deltas for clients that request them.
+Each open buffer keeps its latest full token array. A matching result ID
+allows the server to send a splice of the relative integer array or an
+empty edit list. An unsaved dependency edit can change the tokens of an
+unchanged consumer. The integration test applies each delta and compares
+the result with a full response. [LSP semantic token specification](https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.18/language/semanticTokens.md)
+
+In five alternating release runs of 121 stdio requests on a 500-function
+file, unchanged requests moved from 25,569 to 83 response bytes and from
+962 to 9 µs median round-trip time. After a one-line insertion or deletion,
+the reply used 123 bytes and took 2.60 ms median, including the edit check.
+Full responses after the same edit used 25,569 bytes and took 2.88 ms.
+
 Definition requests follow names, aliases and `:refer` in completed
 top-level literal calls, including public vars from local JARs. Later
 references use the aliases established above the cursor. Lexical

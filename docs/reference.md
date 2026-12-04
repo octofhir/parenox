@@ -1766,6 +1766,9 @@ project, a buffer has no project context.
   diagnostics in its open consumers.
 - Open `.cljs` buffers get lexical semantic tokens from their syntax
   tree, including keywords and reader discards, without JVM resolution.
+- Clients that advertise semantic token deltas can reuse the last result
+  ID for an open buffer. A current ID returns an empty edit list when the
+  tokens are unchanged. An unknown ID requests a fresh full token list.
 - **Lint diagnostics** are opt-in. Start `parenox lsp --lint` for the
   built-in defaults, or use `--lint-config FILE` for the same rules as
   `parenox lint --config FILE`. They appear beside checker diagnostics

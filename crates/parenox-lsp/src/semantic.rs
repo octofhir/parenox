@@ -1,4 +1,6 @@
 //! LSP semantic token legend and UTF-16 delta encoding.
+mod delta;
+
 use std::cmp::Reverse;
 use std::ops::Range;
 
@@ -7,6 +9,7 @@ use parenox_analysis::{SemanticSymbol, SemanticSymbolKind};
 use serde_json::{Value, json};
 
 use crate::text::Lines;
+pub use delta::Snapshot;
 
 const TYPES: [&str; 11] = [
     "namespace",
@@ -70,6 +73,15 @@ pub fn tokens(
     symbols: impl IntoIterator<Item = SemanticSymbol>,
     selection: Option<Range<usize>>,
 ) -> Value {
+    json!({"data":token_data(source, syntax, symbols, selection)})
+}
+
+pub fn token_data(
+    source: &str,
+    syntax: &SyntaxNode,
+    symbols: impl IntoIterator<Item = SemanticSymbol>,
+    selection: Option<Range<usize>>,
+) -> Vec<usize> {
     let mut tokens = Vec::new();
     syntax_tokens(syntax, source, &mut tokens);
     for symbol in symbols {
@@ -133,7 +145,7 @@ pub fn tokens(
         line = start.line;
         column = start.character;
     }
-    json!({"data":data})
+    data
 }
 
 fn syntax_tokens(node: &SyntaxNode, source: &str, output: &mut Vec<Token>) {

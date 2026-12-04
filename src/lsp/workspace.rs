@@ -7,7 +7,7 @@ pub(super) mod file_rename;
 pub(super) mod inspection;
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
@@ -63,6 +63,8 @@ pub(super) struct Workspace {
     check_unannotated: bool,
     pull_diagnostics: bool,
     diagnostic_refresh: bool,
+    semantic_token_delta: bool,
+    semantic_revision: u64,
     session: Session,
     session_ready: bool,
     load_issue: Option<ProjectLoadIssue>,
@@ -84,8 +86,15 @@ struct Editor {
     uri: String,
     version: i64,
     diagnostics: Option<DiagnosticSnapshot>,
+    semantic_tokens: RefCell<Option<SemanticTokenCache>>,
     lint_findings: OnceCell<Vec<Finding>>,
     test_tree: Option<Value>,
+}
+
+struct SemanticTokenCache {
+    revision: u64,
+    version: i64,
+    snapshot: semantic::Snapshot,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +138,13 @@ struct DocumentUri {
 #[serde(rename_all = "camelCase")]
 pub(super) struct DocumentParams {
     text_document: DocumentUri,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SemanticDeltaParams {
+    text_document: DocumentUri,
+    previous_result_id: String,
 }
 
 #[derive(Deserialize)]
@@ -244,6 +260,8 @@ impl Workspace {
             check_unannotated,
             pull_diagnostics: client.pull_diagnostics,
             diagnostic_refresh: false,
+            semantic_token_delta: client.semantic_token_delta,
+            semantic_revision: 0,
             session: Session::default().with_unannotated_bodies(check_unannotated),
             session_ready: false,
             load_issue: None,
@@ -373,6 +391,9 @@ impl Workspace {
                 if key != path || document.standalone.is_some() {
                     self.session.forget_file(&path);
                 }
+                if key != path {
+                    editor.semantic_tokens.get_mut().take();
+                }
                 documents.insert(key, document);
             } else if !documents.contains_key(&path) {
                 self.session.forget_file(&path);
@@ -428,6 +449,7 @@ impl Workspace {
                     uri,
                     version,
                     diagnostics: None,
+                    semantic_tokens: RefCell::new(None),
                     lint_findings: OnceCell::new(),
                     test_tree: None,
                 }),
@@ -897,7 +919,14 @@ impl Workspace {
     }
 
     pub fn semantic_tokens_full(&self, params: DocumentParams) -> Option<Value> {
-        self.semantic_tokens(&params.text_document.uri, None)
+        self.semantic_token_report(&params.text_document.uri, None)
+    }
+
+    pub fn semantic_tokens_delta(&self, params: SemanticDeltaParams) -> Option<Value> {
+        if !self.semantic_token_delta {
+            return None;
+        }
+        self.semantic_token_report(&params.text_document.uri, Some(&params.previous_result_id))
     }
 
     pub fn code_lenses(&self, params: DocumentParams) -> Option<Vec<Value>> {
@@ -918,30 +947,70 @@ impl Workspace {
     }
 
     pub fn semantic_tokens_range(&self, params: RangeQuery) -> Option<Value> {
-        self.semantic_tokens(&params.text_document.uri, Some(params.range))
+        let path = self.document_key(&params.text_document.uri)?;
+        let document = self.documents.get(&path)?;
+        let data = self.semantic_token_data(&path, document, Some(params.range))?;
+        Some(json!({"data":data}))
     }
 
-    fn semantic_tokens(&self, uri: &str, range: Option<Range>) -> Option<Value> {
+    fn semantic_token_report(&self, uri: &str, previous_result_id: Option<&str>) -> Option<Value> {
         let path = self.document_key(uri)?;
-        let file = Path::new(&path);
+        let document = self.documents.get(&path)?;
+        let Some(editor) = document
+            .editor
+            .as_ref()
+            .filter(|_| self.semantic_token_delta)
+        else {
+            let data = self.semantic_token_data(&path, document, None)?;
+            return Some(json!({"data":data}));
+        };
+        let mut cache = editor.semantic_tokens.borrow_mut();
+        if let Some(tokens) = cache.as_ref()
+            && tokens.revision == self.semantic_revision
+            && tokens.version == editor.version
+        {
+            return Some(tokens.snapshot.response(previous_result_id));
+        }
+        let data = self.semantic_token_data(&path, document, None)?;
+        if let Some(tokens) = cache.as_mut() {
+            tokens.revision = self.semantic_revision;
+            tokens.version = editor.version;
+            return Some(tokens.snapshot.update(data, previous_result_id));
+        }
+        let snapshot = semantic::Snapshot::new(data);
+        let response = snapshot.response(None);
+        *cache = Some(SemanticTokenCache {
+            revision: self.semantic_revision,
+            version: editor.version,
+            snapshot,
+        });
+        Some(response)
+    }
+
+    fn semantic_token_data(
+        &self,
+        path: &str,
+        document: &Document,
+        range: Option<Range>,
+    ) -> Option<Vec<usize>> {
+        let file = Path::new(path);
         if Language::for_path(file)? != Language::Clojure {
             return None;
         }
-        let document = self.documents.get(&path)?;
         let bytes = match range {
             Some(range) => Some(Lines::new(&document.source).byte_range(range)?),
             None => None,
         };
         if bytes.as_ref().is_some_and(std::ops::Range::is_empty) {
-            return Some(json!({"data":[]}));
+            return Some(Vec::new());
         }
         // ClojureScript gets syntax tokens, not JVM symbol resolution.
         let symbols = if is_clojure_source(file) {
-            self.session_for(&path)?.semantic_symbols(&path)
+            self.session_for(path)?.semantic_symbols(path)
         } else {
             Vec::new()
         };
-        Some(semantic::tokens(
+        Some(semantic::token_data(
             &document.source,
             &document.syntax(Language::Clojure),
             symbols,
@@ -1308,6 +1377,7 @@ impl Workspace {
                 self.pull_diagnostics,
                 output,
             )?;
+            self.semantic_revision += 1;
         } else {
             contracts_changed =
                 self.check_with_contract_changes(track_contract_changes, Some(path), output)?;
@@ -1380,6 +1450,7 @@ impl Workspace {
             )
         };
         self.session_ready = true;
+        self.semantic_revision += 1;
         for path in open {
             if let Some(syntax) = self.session.take_editor_syntax(path) {
                 self.documents[path].source.adopt_checked_syntax(syntax);

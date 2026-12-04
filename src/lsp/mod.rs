@@ -388,6 +388,11 @@ fn request(
             .pointer("/experimental/testTree")
             .and_then(Value::as_bool)
             == Some(true);
+        let semantic_token_delta = init
+            .capabilities
+            .pointer("/textDocument/semanticTokens/requests/full/delta")
+            .and_then(Value::as_bool)
+            == Some(true);
         *workspace = Some(Projects::load(
             root,
             &options.project,
@@ -403,6 +408,7 @@ fn request(
                 test_tree,
                 related_information,
                 pull_diagnostics,
+                semantic_token_delta,
             },
             options.lint.clone(),
         ));
@@ -413,6 +419,10 @@ fn request(
             .into_iter()
             .chain(refactor::Command::ALL.map(refactor::Command::name))
             .collect::<Vec<_>>();
+        let mut semantic_tokens = semantic::capability();
+        if semantic_token_delta {
+            semantic_tokens["full"] = json!({"delta":true});
+        }
         let mut initialized = json!({"capabilities": {
             "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},
             "definitionProvider":true, "declarationProvider":true, "implementationProvider":true,
@@ -421,7 +431,7 @@ fn request(
             "documentOnTypeFormattingProvider":{"firstTriggerCharacter":"\n"},
             "foldingRangeProvider":true, "selectionRangeProvider":true,
             "renameProvider":{"prepareProvider":true},"linkedEditingRangeProvider":true,
-            "callHierarchyProvider":true,"semanticTokensProvider":semantic::capability(),
+            "callHierarchyProvider":true,"semanticTokensProvider":semantic_tokens,
             "referencesProvider":true,"documentHighlightProvider":true,
             "documentLinkProvider":{"resolveProvider":false},
             "codeLensProvider":{"resolveProvider":true},
@@ -561,6 +571,7 @@ fn request(
             | "callHierarchy/incomingCalls"
             | "callHierarchy/outgoingCalls"
             | "textDocument/semanticTokens/full"
+            | "textDocument/semanticTokens/full/delta"
             | "textDocument/semanticTokens/range"
             | "textDocument/codeLens"
             | "textDocument/hover"
@@ -665,6 +676,12 @@ fn request(
         "textDocument/semanticTokens/full" => match serde_json::from_value(params) {
             Ok(params) => workspace
                 .semantic_tokens_full(params)
+                .unwrap_or(Value::Null),
+            Err(error) => return send_error(output, id, -32602, &error.to_string()),
+        },
+        "textDocument/semanticTokens/full/delta" => match serde_json::from_value(params) {
+            Ok(params) => workspace
+                .semantic_tokens_delta(params)
                 .unwrap_or(Value::Null),
             Err(error) => return send_error(output, id, -32602, &error.to_string()),
         },

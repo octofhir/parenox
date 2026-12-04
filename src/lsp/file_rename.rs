@@ -144,6 +144,7 @@ impl Workspace {
             {
                 editor.uri.clone_from(&file.new_uri);
                 editor.diagnostics = None;
+                editor.semantic_tokens.get_mut().take();
                 if Path::new(&old_key).extension() != new.extension() {
                     editor.lint_findings.take();
                 }
