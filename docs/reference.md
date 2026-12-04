@@ -1629,6 +1629,9 @@ Explicit non-null annotations on method parameters require non-nil
 arguments at the annotated positions. The selected JVM descriptor governs
 overload resolution and the method's normal result type. Ambiguous parameter
 positions report incomplete nullness analysis when the call may pass nil.
+Resolved JVM fields use explicit non-null annotations on their outer types.
+When a field name matches several visible declarations, each declaration
+must exclude null before the checker removes nil from the result.
 For a directly resolved Java expression, the checker also keeps the
 exact JVM field or return descriptor for overload resolution. In
 `(String/valueOf Integer/MAX_VALUE)` it selects the `int` overload;

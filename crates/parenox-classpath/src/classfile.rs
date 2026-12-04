@@ -130,7 +130,7 @@ pub(super) struct Class {
     pub public: bool,
     pub static_members: Vec<JavaMember>,
     pub instance_methods: Vec<JavaMember>,
-    pub instance_fields: Vec<(String, Arc<str>)>,
+    pub instance_fields: Vec<(String, Arc<str>, bool)>,
     pub bridges: Vec<JavaMember>,
     pub constructors: Vec<JavaMember>,
 }
@@ -211,7 +211,7 @@ fn read_class_view(bytes: &[u8], view: ClassView) -> Option<Class> {
 struct Members {
     static_members: BTreeSet<JavaMember>,
     instance_methods: BTreeSet<JavaMember>,
-    instance_fields: Vec<(String, Arc<str>)>,
+    instance_fields: Vec<(String, Arc<str>, bool)>,
     bridges: BTreeSet<JavaMember>,
     constructors: BTreeSet<JavaMember>,
 }
@@ -234,11 +234,19 @@ fn read_members(
             arity += 1;
             Some(())
         })?;
-        let read_nullness = matches!(view, ClassView::Members)
-            && access & ACC_PUBLIC != 0
-            && methods
-            && !constructor;
-        let attributes = attributes(input, pool, read_nullness.then_some(arity))?;
+        let reference = matches!(result.first(), Some(b'L' | b'['));
+        let annotation_location = if access & ACC_PUBLIC == 0 {
+            None
+        } else {
+            match (view, methods) {
+                (ClassView::Members, true) if !constructor => {
+                    Some(nullness::Location::Method(arity))
+                }
+                (ClassView::Fields, false) if reference => Some(nullness::Location::Field),
+                _ => None,
+            }
+        };
+        let attributes = attributes(input, pool, annotation_location)?;
         let synthetic = attributes.synthetic || access & ACC_SYNTHETIC != 0;
         let static_member = access & ACC_STATIC != 0;
         let bridge = methods && !static_member && access & ACC_BRIDGE != 0;
@@ -265,9 +273,11 @@ fn read_members(
             return None;
         }
         if !static_member && !methods {
-            members
-                .instance_fields
-                .push((name, decode_modified_utf8(descriptor)?.into()));
+            members.instance_fields.push((
+                name,
+                decode_modified_utf8(descriptor)?.into(),
+                attributes.nullness.nonnull_result(),
+            ));
             continue;
         }
         let kind = if methods {
@@ -277,9 +287,7 @@ fn read_members(
         } else {
             JavaMemberKind::Field
         };
-        let return_nullness = if matches!(result.first(), Some(b'L' | b'['))
-            && attributes.nullness.nonnull_return()
-        {
+        let return_nullness = if reference && attributes.nullness.nonnull_result() {
             if static_member || class_final || access & ACC_FINAL != 0 {
                 ReturnNullness::NonNull
             } else {
@@ -322,12 +330,16 @@ fn read_members(
 #[derive(Default)]
 struct Attributes {
     synthetic: bool,
-    nullness: nullness::MethodNullness,
+    nullness: nullness::MemberNullness,
     ambiguous_parameters: bool,
 }
 
 /// Read only the attributes used by completion and type checking.
-fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, arity: Option<usize>) -> Option<Attributes> {
+fn attributes(
+    input: &mut Input<'_>,
+    pool: &Pool<'_>,
+    location: Option<nullness::Location>,
+) -> Option<Attributes> {
     let mut attributes = Attributes::default();
     let mut annotations_valid = true;
     for _ in 0..input.u16()? {
@@ -339,8 +351,10 @@ fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, arity: Option<usize>) -> O
                 return None;
             }
             attributes.synthetic = true;
-        } else if let Some(arity) = arity {
-            if name == b"MethodParameters" {
+        } else if let Some(location) = location {
+            if name == b"MethodParameters"
+                && let nullness::Location::Method(arity) = location
+            {
                 attributes.ambiguous_parameters |= !explicit_parameter_positions(payload, arity);
                 continue;
             }
@@ -359,11 +373,11 @@ fn attributes(input: &mut Input<'_>, pool: &Pool<'_>, arity: Option<usize>) -> O
                 }
                 _ => continue,
             };
-            if let Some(annotation) = nullness::read(payload, pool, attribute, arity) {
+            if let Some(annotation) = nullness::read(payload, pool, attribute, location) {
                 attributes.nullness.merge(annotation);
             } else {
                 annotations_valid = false;
-                attributes.nullness = nullness::MethodNullness::default();
+                attributes.nullness = nullness::MemberNullness::default();
             }
         }
     }

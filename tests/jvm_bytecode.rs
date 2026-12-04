@@ -10,8 +10,8 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 struct Classpath(PathBuf);
 
-struct MethodAnnotation<'a> {
-    method: &'a str,
+struct MemberAnnotation<'a> {
+    member: &'a str,
     descriptor: &'a str,
     site: AnnotationSite<'a>,
 }
@@ -68,7 +68,7 @@ impl Classpath {
         parent: Option<&str>,
         fields: &[(u16, &str, &str)],
         methods: &[(u16, &str, &str)],
-        annotations: &[MethodAnnotation<'_>],
+        annotations: &[MemberAnnotation<'_>],
     ) {
         let mut pool = Vec::new();
         let mut count = 1u16;
@@ -94,7 +94,7 @@ impl Classpath {
                 assert_eq!(ty.starts_with('('), !fields);
                 let member_annotations: Vec<_> = annotations
                     .iter()
-                    .filter(|annotation| !fields && annotation.method == name)
+                    .filter(|annotation| annotation.member == name)
                     .collect();
                 let count = u16::try_from(member_annotations.len()).unwrap();
                 let name = entry(1, name.as_bytes());
@@ -199,6 +199,91 @@ fn findings<'a>(source: &'a str, report: &'a Report, code: &str) -> Vec<&'a str>
 }
 
 #[test]
+fn field_nullness_uses_outer_annotations_and_all_visible_declarations() {
+    const NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
+    const NON_NULL: &str = "Lorg/jspecify/annotations/NonNull;";
+    const NULLABLE: &str = "Lorg/jspecify/annotations/Nullable;";
+    const FIELD: &[u8] = &[0x13, 0];
+    const ARRAY_ELEMENT: &[u8] = &[0x13, 1, 0, 0];
+    let classes = Classpath::new("jvm-annotated-fields");
+    classes.write_annotated_members(
+        "fixtures/Fields",
+        Some("java/lang/Object"),
+        &[
+            (0x0019, "STATIC_TEXT", "Ljava/lang/String;"),
+            (0x0001, "text", "Ljava/lang/String;"),
+            (0x0009, "whole", "[Ljava/lang/String;"),
+            (0x0009, "elements", "[Ljava/lang/String;"),
+            (0x0009, "conflicting", "Ljava/lang/String;"),
+            (0x0019, "unannotated", "Ljava/lang/String;"),
+        ],
+        &[(0x0001, "<init>", "()V")],
+        &[
+            MemberAnnotation {
+                member: "STATIC_TEXT",
+                descriptor: NOT_NULL,
+                site: AnnotationSite::Declaration,
+            },
+            MemberAnnotation {
+                member: "text",
+                descriptor: NON_NULL,
+                site: AnnotationSite::TypeUse(FIELD),
+            },
+            MemberAnnotation {
+                member: "whole",
+                descriptor: NON_NULL,
+                site: AnnotationSite::TypeUse(FIELD),
+            },
+            MemberAnnotation {
+                member: "elements",
+                descriptor: NON_NULL,
+                site: AnnotationSite::TypeUse(ARRAY_ELEMENT),
+            },
+            MemberAnnotation {
+                member: "conflicting",
+                descriptor: NOT_NULL,
+                site: AnnotationSite::Declaration,
+            },
+            MemberAnnotation {
+                member: "conflicting",
+                descriptor: NULLABLE,
+                site: AnnotationSite::TypeUse(FIELD),
+            },
+        ],
+    );
+    classes.write_annotated_members(
+        "fixtures/Child",
+        Some("fixtures/Fields"),
+        &[(0x0001, "text", "Ljava/lang/String;")],
+        &[(0x0001, "<init>", "()V")],
+        &[MemberAnnotation {
+            member: "text",
+            descriptor: NULLABLE,
+            site: AnnotationSite::TypeUse(FIELD),
+        }],
+    );
+    let source = r#"(ns demo (:import [fixtures Fields Child]))
+        (defn static-text {:t/sig '[:-> string?]} [] Fields/STATIC_TEXT)
+        (defn field-text {:t/sig '[:-> string?]} [] (.-text (Fields.)))
+        (defn whole-array {:t/sig '[:-> int?]} [] (alength Fields/whole))
+        (defn elements-only {:t/sig '[:-> int?]} [] (alength Fields/elements))
+        (defn conflicting {:t/sig '[:-> string?]} [] Fields/conflicting)
+        (defn unannotated {:t/sig '[:-> string?]} [] Fields/unannotated)
+        (defn inherited-shadow {:t/sig '[:-> string?]} [] (.-text (Child.)))"#;
+    let report = classes.session().check("fields.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let lines: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.code, "PNX2322", "{report:#?}");
+            finding.span.start.line
+        })
+        .collect();
+    assert_eq!(lines, [5, 6, 7, 8]);
+}
+
+#[test]
 fn explicit_method_annotations_refine_only_the_selected_return_type() {
     const JETBRAINS_NOT_NULL: &str = "Lorg/jetbrains/annotations/NotNull;";
     const JSPECIFY_NON_NULL: &str = "Lorg/jspecify/annotations/NonNull;";
@@ -227,43 +312,43 @@ fn explicit_method_annotations_refine_only_the_selected_return_type() {
             (0x0011, "finalLabel", "()Ljava/lang/String;"),
         ],
         &[
-            MethodAnnotation {
-                method: "declared",
+            MemberAnnotation {
+                member: "declared",
                 descriptor: JETBRAINS_NOT_NULL,
                 site: AnnotationSite::Declaration,
             },
-            MethodAnnotation {
-                method: "typeUse",
+            MemberAnnotation {
+                member: "typeUse",
                 descriptor: JSPECIFY_NON_NULL,
                 site: AnnotationSite::TypeUse(RETURN),
             },
-            MethodAnnotation {
-                method: "conflicting",
+            MemberAnnotation {
+                member: "conflicting",
                 descriptor: JETBRAINS_NOT_NULL,
                 site: AnnotationSite::Declaration,
             },
-            MethodAnnotation {
-                method: "conflicting",
+            MemberAnnotation {
+                member: "conflicting",
                 descriptor: JSPECIFY_NULLABLE,
                 site: AnnotationSite::TypeUse(RETURN),
             },
-            MethodAnnotation {
-                method: "parameterOnly",
+            MemberAnnotation {
+                member: "parameterOnly",
                 descriptor: JSPECIFY_NON_NULL,
                 site: AnnotationSite::TypeUse(FIRST_PARAMETER),
             },
-            MethodAnnotation {
-                method: "elements",
+            MemberAnnotation {
+                member: "elements",
                 descriptor: JSPECIFY_NON_NULL,
                 site: AnnotationSite::TypeUse(RETURN_ARRAY_ELEMENT),
             },
-            MethodAnnotation {
-                method: "virtualLabel",
+            MemberAnnotation {
+                member: "virtualLabel",
                 descriptor: JSPECIFY_NON_NULL,
                 site: AnnotationSite::TypeUse(RETURN),
             },
-            MethodAnnotation {
-                method: "finalLabel",
+            MemberAnnotation {
+                member: "finalLabel",
                 descriptor: JSPECIFY_NON_NULL,
                 site: AnnotationSite::TypeUse(RETURN),
             },
@@ -317,33 +402,33 @@ fn method_parameter_nullness_respects_positions_and_keeps_evaluating() {
             (0x0009, "conflict", "(Ljava/lang/String;)I"),
         ],
         &[
-            MethodAnnotation {
-                method: "legacy",
+            MemberAnnotation {
+                member: "legacy",
                 descriptor: LEGACY_NONNULL,
                 site: AnnotationSite::Parameter { index: 1, count: 2 },
             },
-            MethodAnnotation {
-                method: "typeUse",
+            MemberAnnotation {
+                member: "typeUse",
                 descriptor: TYPE_NONNULL,
                 site: AnnotationSite::TypeUse(ROOT_PARAMETER),
             },
-            MethodAnnotation {
-                method: "elements",
+            MemberAnnotation {
+                member: "elements",
                 descriptor: TYPE_NONNULL,
                 site: AnnotationSite::TypeUse(PARAMETER_ARRAY_ELEMENT),
             },
-            MethodAnnotation {
-                method: "shortLayout",
+            MemberAnnotation {
+                member: "shortLayout",
                 descriptor: LEGACY_NONNULL,
                 site: AnnotationSite::Parameter { index: 0, count: 1 },
             },
-            MethodAnnotation {
-                method: "conflict",
+            MemberAnnotation {
+                member: "conflict",
                 descriptor: LEGACY_NONNULL,
                 site: AnnotationSite::Parameter { index: 0, count: 1 },
             },
-            MethodAnnotation {
-                method: "conflict",
+            MemberAnnotation {
+                member: "conflict",
                 descriptor: TYPE_NULLABLE,
                 site: AnnotationSite::TypeUse(ROOT_PARAMETER),
             },

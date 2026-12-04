@@ -1529,3 +1529,21 @@ and Parenox continued checking the later expressions. Metadata with a
 different parameter count produced a coverage finding at the possible nil
 argument. On the same descriptor benchmark, cold, warm, and edit medians
 were 38.57, 3.00, and 3.07 ms before, and 38.59, 3.02, and 3.11 ms after.
+
+## JVM field nullness from class files
+
+The reader uses explicit declaration or outer type annotations on the
+field. When several visible declarations have the same descriptor, each
+must provide non-null evidence. [JVM field type annotation layout](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.20)
+and [JSpecify nullness specification](https://jspecify.dev/docs/spec/).
+
+A compiled fixture produced seven findings before and four after.
+The static field, instance field, and annotated outer array were resolved
+as non-nil. The other findings cover an array-element annotation,
+conflicting annotations, an unannotated reference, and a hidden field.
+Clojure 1.13.0-alpha11 produced the expected values for all seven reads.
+
+Five alternating release runs over 128 files and 4,097 JVM field calls
+measured cold medians of 25.75 and 25.05 ms, warm medians of 0.86 and
+0.83 ms, and edit medians of 1.02 and 0.99 ms. The 40 alternating checks
+on each pinned project matched in diagnostics and coverage.

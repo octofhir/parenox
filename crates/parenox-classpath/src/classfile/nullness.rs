@@ -1,4 +1,4 @@
-//! Explicit nullness annotations on the outer types of a JVM method.
+//! Explicit nullness annotations on outer JVM member types.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,13 +24,13 @@ impl Nullness {
 }
 
 #[derive(Default)]
-pub(super) struct MethodNullness {
+pub(super) struct MemberNullness {
     result: Nullness,
     parameters: BTreeMap<u8, Nullness>,
     pub(super) unchecked_parameters: bool,
 }
 
-impl MethodNullness {
+impl MemberNullness {
     pub(super) fn merge(&mut self, other: Self) {
         self.result.merge(other.result);
         self.unchecked_parameters |= other.unchecked_parameters;
@@ -39,7 +39,7 @@ impl MethodNullness {
         }
     }
 
-    pub(super) fn nonnull_return(&self) -> bool {
+    pub(super) fn nonnull_result(&self) -> bool {
         self.result.is_nonnull()
     }
 
@@ -67,7 +67,7 @@ impl MethodNullness {
             _ => return,
         };
         let destination = match target {
-            Target::Return => &mut self.result,
+            Target::Value => &mut self.result,
             Target::Parameter(index) => self.parameters.entry(index).or_default(),
         };
         destination.nonnull |= nonnull;
@@ -82,8 +82,14 @@ pub(super) enum Attribute {
     TypeUse,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Location {
+    Field,
+    Method(usize),
+}
+
 enum Target {
-    Return,
+    Value,
     Parameter(u8),
 }
 
@@ -91,11 +97,14 @@ pub(super) fn read(
     bytes: &[u8],
     pool: &Pool<'_>,
     attribute: Attribute,
-    arity: usize,
-) -> Option<MethodNullness> {
+    location: Location,
+) -> Option<MemberNullness> {
     let mut input = Input(bytes);
-    let mut result = MethodNullness::default();
+    let mut result = MemberNullness::default();
     if matches!(attribute, Attribute::Parameters) {
+        let Location::Method(arity) = location else {
+            return None;
+        };
         let count = input.u8()?;
         for index in 0..count {
             for _ in 0..input.u16()? {
@@ -111,9 +120,9 @@ pub(super) fn read(
         let type_use = matches!(attribute, Attribute::TypeUse);
         for _ in 0..input.u16()? {
             let target = if type_use {
-                root_target(&mut input, arity)?
+                root_target(&mut input, location)?
             } else {
-                Some(Target::Return)
+                Some(Target::Value)
             };
             let descriptor = annotation(&mut input, pool, MAX_ELEMENT_NESTING)?;
             if let Some(target) = target {
@@ -124,20 +133,22 @@ pub(super) fn read(
     input.0.is_empty().then_some(result)
 }
 
-fn root_target(input: &mut Input<'_>, arity: usize) -> Option<Option<Target>> {
+fn root_target(input: &mut Input<'_>, location: Location) -> Option<Option<Target>> {
     let kind = input.u8()?;
-    // Target records permitted in method_info by JVMS 4.7.20.
-    let target = input.take(match kind {
-        0x01 | 0x16 => 1,
-        0x12 | 0x17 => 2,
-        0x14 | 0x15 => 0,
+    // Target records permitted in field_info or method_info by JVMS 4.7.20.
+    let target = input.take(match (location, kind) {
+        (Location::Field, 0x13) | (Location::Method(_), 0x14 | 0x15) => 0,
+        (Location::Method(_), 0x01 | 0x16) => 1,
+        (Location::Method(_), 0x12 | 0x17) => 2,
         _ => return None,
     })?;
     let path = input.u8()?;
     input.take(usize::from(path) * 2)?;
-    Some(match (kind, path) {
-        (0x14, 0) => Some(Target::Return),
-        (0x16, 0) if usize::from(target[0]) < arity => Some(Target::Parameter(target[0])),
+    Some(match (location, kind, path) {
+        (Location::Field, 0x13, 0) | (Location::Method(_), 0x14, 0) => Some(Target::Value),
+        (Location::Method(arity), 0x16, 0) if usize::from(target[0]) < arity => {
+            Some(Target::Parameter(target[0]))
+        }
         _ => None,
     })
 }

@@ -405,6 +405,8 @@ impl Checker<'_> {
                 class: "java.nio.charset.Charset".into(),
                 exact: false,
             }
+        } else if fields.is_nonnull(name) {
+            result_type(descriptor).without_nil()
         } else {
             result_type(descriptor)
         };

@@ -39,6 +39,14 @@ pub struct JavaSurface {
 pub struct JavaFields {
     pub descriptors: BTreeMap<String, Option<Arc<str>>>,
     pub complete: bool,
+    nonnull: BTreeSet<String>,
+}
+
+impl JavaFields {
+    /// Whether every visible declaration of this field explicitly excludes null.
+    pub fn is_nonnull(&self, name: &str) -> bool {
+        self.complete && self.nonnull.contains(name)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -196,32 +204,42 @@ impl JavaClasspath {
 
     pub fn fields(&self, class: &str, instance: bool) -> Option<JavaFields> {
         let mut descriptors = BTreeMap::new();
+        let mut nonnull = BTreeSet::new();
         let complete = self.visit_hierarchy(
             class,
             Hierarchy::Fields { instance },
             &mut self.instance_archives.borrow_mut(),
             |metadata| {
-                let mut insert = |name, descriptor| {
+                let mut insert = |name: String, descriptor, declared_nonnull| {
                     use std::collections::btree_map::Entry;
                     match descriptors.entry(name) {
                         Entry::Vacant(entry) => {
+                            if declared_nonnull {
+                                nonnull.insert(entry.key().clone());
+                            }
                             entry.insert(Some(descriptor));
                         }
-                        Entry::Occupied(mut entry) if entry.get().as_ref() != Some(&descriptor) => {
+                        Entry::Occupied(mut entry) => {
                             // Clojure takes the first matching getFields() entry;
                             // the reflection API does not guarantee their order.
-                            entry.insert(None);
+                            let agree = entry.get().as_ref() == Some(&descriptor);
+                            if !agree {
+                                entry.insert(None);
+                            }
+                            if !agree || !declared_nonnull {
+                                nonnull.remove(entry.key());
+                            }
                         }
-                        _ => {}
                     }
                 };
                 if instance {
-                    for (name, descriptor) in metadata.instance_fields {
-                        insert(name, descriptor);
+                    for (name, descriptor, declared_nonnull) in metadata.instance_fields {
+                        insert(name, descriptor, declared_nonnull);
                     }
                 } else {
                     for member in metadata.static_members {
-                        insert(member.name, member.descriptor);
+                        let declared_nonnull = member.returns_nonnull(true);
+                        insert(member.name, member.descriptor, declared_nonnull);
                     }
                 }
             },
@@ -229,6 +247,7 @@ impl JavaClasspath {
         Some(JavaFields {
             descriptors,
             complete,
+            nonnull,
         })
     }
 
