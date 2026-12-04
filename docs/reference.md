@@ -1711,7 +1711,9 @@ assignments as coverage gaps.
 
 Source checking analyzes standard `clojure.test/deftest` bodies containing
 `is` assertions, nested `testing` groups with literal string descriptions,
-and lexical `let` or `letfn` bindings around those forms. Standard `are`
+and lexical `let`, `letfn` or `doseq` bindings around those forms. `doseq`
+supports destructured elements and binding modifiers. A failing initializer
+can stop the test before later assertions. Standard `are`
 substitutes each row into the assertion template and reports operand errors at the
 original row values. Templates can contain scalar forms, lists, vectors,
 and quotes with simple symbol parameters. Map and set templates and tables

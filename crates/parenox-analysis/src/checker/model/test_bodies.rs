@@ -16,6 +16,23 @@ use crate::checker::{
 use crate::reader::{Form, Kind, Span};
 use crate::types::Type;
 
+// Vars called by ordinary or chunked traversal in the pinned doseq expansion.
+const DOSEQ_VARS: &[&str] = &[
+    "doseq",
+    "destructure",
+    "let",
+    "loop",
+    "when",
+    "when-let",
+    "seq",
+    "next",
+    "first",
+    "chunked-seq?",
+    "chunk-first",
+    "chunk-rest",
+    "count",
+];
+
 struct TestBody {
     covered: bool,
     reaches_next: bool,
@@ -266,6 +283,27 @@ impl Checker<'_> {
                     self.check_letfn_body(&items[1..], form.span, env, |checker, body, env| {
                         checker.check_scoped_test_body(body, env, shadowed, &mut covered)
                     });
+                TestBody {
+                    covered,
+                    reaches_next: !value.stops_evaluation(),
+                }
+            }
+            Some(("clojure.core", "doseq"))
+                if self.standard_core_name(head, env).is_some()
+                    && DOSEQ_VARS
+                        .iter()
+                        .all(|name| !self.globals.has_root_write("clojure.core", name)) =>
+            {
+                let mut covered = false;
+                let value = self.check_doseq_body(
+                    &items[1..],
+                    form.span,
+                    env,
+                    false,
+                    |checker, body, env, _| {
+                        checker.check_scoped_test_body(body, env, shadowed, &mut covered)
+                    },
+                );
                 TestBody {
                     covered,
                     reaches_next: !value.stops_evaluation(),

@@ -155,9 +155,60 @@ fn scoped_test_functions_use_peer_definitions_and_captured_bindings() {
 }
 
 #[test]
+fn test_doseq_checks_reached_assertions_with_lexical_bindings() {
+    let source = r#"(ns demo.iteration (:require [clojure.test :as t]))
+        (t/deftest lexical
+          (doseq [{:keys [value]} [{:value "bad"}]
+                  :let [checked (str value)] :when (string? checked)]
+            (t/testing "eligible entries" (t/is (= 1 (inc checked))))))
+        (t/deftest no-iterations
+          (doseq [x []] (t/is (= 1 (inc "unreached"))))
+          (doseq [x [false] :while x] (t/is (= 1 (inc "unreached"))))
+          (t/is (= 1 1)))
+        (t/deftest stopped
+          (doseq [x (throw (ex-info "initializer" {}))] (t/is (= 1 (inc "unreached"))))
+          (t/is (= 1 (inc "unreached"))))"#;
+    let report = Session::default().check("iteration_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    let range = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[range], "checked");
+}
+
+#[test]
+fn a_changed_traversal_var_invalidates_cached_doseq_assertions() {
+    const TEST: Source = Source {
+        path: "iteration_test.clj",
+        source: r#"(ns demo.iteration (:require [clojure.test :as t]))
+            (t/deftest lexical (doseq [value ["bad"]] (t/is (= 1 (inc value)))))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/seq (constantly (fn [_] nil)))",
+    };
+    let mut session = Session::default();
+    let stock = session.check_project(&[TEST], None);
+    assert_eq!(stock.files[0].diagnostics[0].code, "PNX2322");
+    let changed = session.check_project(&[TEST, writer], None);
+    let [finding] = changed.files[0].diagnostics.as_slice() else {
+        panic!("{changed:#?}");
+    };
+    assert_eq!(finding.code, "PNX9001");
+    let restored = session.check_project(&[TEST], None);
+    let [finding] = restored.files[0].diagnostics.as_slice() else {
+        panic!("{restored:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.id, stock.files[0].diagnostics[0].id);
+}
+
+#[test]
 fn nested_test_bindings_fit_on_a_checker_thread() {
     let nested = 120;
-    for binding in ["(let [] ", "(letfn [] "] {
+    for binding in ["(let [] ", "(letfn [] ", "(doseq [] "] {
         let source = format!(
             "(ns demo.deep (:require [clojure.test :as t]))\n(t/deftest deep {}(t/is true){})",
             binding.repeat(nested),

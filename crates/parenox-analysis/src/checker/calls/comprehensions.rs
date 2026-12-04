@@ -20,62 +20,83 @@ impl Checker<'_> {
         lazy: bool,
         tail: bool,
     ) -> Value {
-        let name = if lazy { "for" } else { "doseq" };
+        if !lazy {
+            return self.check_doseq_body(args, span, env, tail, Self::body);
+        }
+        let name = "for";
         let Some((vector, body)) = args.split_first() else {
             return self.invalid_comprehension(span, name, "requires a binding vector");
         };
-        if lazy && body.len() != 1 {
+        if body.len() != 1 {
             return self.invalid_comprehension(span, name, "requires exactly one body expression");
         }
         let Some(bindings) = self.comprehension_bindings(vector, name) else {
             return Value::new(Type::Unknown);
         };
-        if lazy {
-            let Some(Binding::Source(_, outer)) = bindings.first() else {
-                return self.invalid_comprehension(
-                    vector.span,
-                    name,
-                    "must start with a source binding",
-                );
-            };
-            // JVM for evaluates the first source expression when constructing
-            // the lazy seq. Even seq'ing that source happens only on realization.
-            let first = self.infer(outer, env);
-            let constructed = first.known != Type::Never;
-            let enclosing = self.throws.take();
-            let (item, may_skip) =
-                self.comprehension_body(&bindings, body, env, name, Some(first), false);
-            self.throws = enclosing;
-            if !constructed {
-                return Value::new(Type::Never);
-            }
-            let no_items = item.known == Type::Never;
-            let ty = Type::Seq(Box::new(item.known));
-            // Keep the lazy Seq variant even if there are no normal item values:
-            // forcing it can still throw before yielding anything.
-            let ty = if may_skip || no_items {
-                Type::union([Type::empty_seq(), ty])
-            } else {
-                ty
-            };
-            Value::with_notes(ty, item.notes)
-        } else {
-            // Without iteration or a guard, the JVM expansion is just
-            // sequential let bindings around (do body...).
-            let only_let = bindings
-                .iter()
-                .all(|binding| matches!(binding, Binding::Let(_)));
-            let (value, may_skip) =
-                self.comprehension_body(&bindings, body, env, name, None, only_let && tail);
-            if only_let {
-                return value;
-            }
-            Value::new(if may_skip || value.known != Type::Never {
-                Type::Nil
-            } else {
-                Type::Never
-            })
+        let Some(Binding::Source(_, outer)) = bindings.first() else {
+            return self.invalid_comprehension(
+                vector.span,
+                name,
+                "must start with a source binding",
+            );
+        };
+        // JVM for evaluates the first source expression when constructing
+        // the lazy seq. Even seq'ing that source happens only on realization.
+        let first = self.infer(outer, env);
+        let constructed = first.known != Type::Never;
+        let enclosing = self.throws.take();
+        let (item, may_skip) =
+            self.comprehension_body(&bindings, env, name, Some(first), |checker, env| {
+                checker.body(body, env, false)
+            });
+        self.throws = enclosing;
+        if !constructed {
+            return Value::new(Type::Never);
         }
+        let no_items = item.known == Type::Never;
+        let ty = Type::Seq(Box::new(item.known));
+        // Keep the lazy Seq variant even if there are no normal item values:
+        // forcing it can still throw before yielding anything.
+        let ty = if may_skip || no_items {
+            Type::union([Type::empty_seq(), ty])
+        } else {
+            ty
+        };
+        Value::with_notes(ty, item.notes)
+    }
+
+    pub(in crate::checker) fn check_doseq_body(
+        &mut self,
+        args: &[Form],
+        span: Span,
+        env: &Env,
+        tail: bool,
+        check_body: impl FnOnce(&mut Self, &[Form], &Env, bool) -> Value,
+    ) -> Value {
+        let name = "doseq";
+        let Some((vector, body)) = args.split_first() else {
+            return self.invalid_comprehension(span, name, "requires a binding vector");
+        };
+        let Some(bindings) = self.comprehension_bindings(vector, name) else {
+            return Value::new(Type::Unknown);
+        };
+        // Without iteration or a guard, the JVM expansion is just
+        // sequential let bindings around (do body...).
+        let only_let = bindings
+            .iter()
+            .all(|binding| matches!(binding, Binding::Let(_)));
+        let (value, may_skip) =
+            self.comprehension_body(&bindings, env, name, None, |checker, env| {
+                check_body(checker, body, env, only_let && tail)
+            });
+        if only_let {
+            return value;
+        }
+        Value::new(if may_skip || value.known != Type::Never {
+            Type::Nil
+        } else {
+            Type::Never
+        })
     }
 
     fn comprehension_bindings<'a>(
@@ -145,11 +166,10 @@ impl Checker<'_> {
     fn comprehension_body(
         &mut self,
         bindings: &[Binding<'_>],
-        body: &[Form],
         env: &Env,
         name: &str,
         mut first: Option<Value>,
-        tail: bool,
+        check_body: impl FnOnce(&mut Self, &Env) -> Value,
     ) -> (Value, bool) {
         let mut local = env.clone();
         let mut reachable = true;
@@ -196,7 +216,7 @@ impl Checker<'_> {
             }
         }
         (
-            self.check_path(reachable, |checker| checker.body(body, &local, tail)),
+            self.check_path(reachable, |checker| check_body(checker, &local)),
             may_skip,
         )
     }
