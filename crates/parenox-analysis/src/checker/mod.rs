@@ -147,6 +147,9 @@ impl LiteralContainer {
         match (self, ty) {
             (Self::ArrayLength(_), Type::JvmArray(_)) => true,
             (Self::ExceptionMessage(_), Type::ExceptionInfo(_)) => true,
+            (Self::ExceptionMessage(_), Type::Union(parts)) => {
+                parts.iter().all(|part| self.matches_type(part))
+            }
             (Self::Map(_), Type::Map(_)) => true,
             (Self::Set(_), Type::Set(_)) | (Self::GroupBuckets, Type::Map(_)) => true,
             (Self::NonemptyVector, Type::Tuple(items)) => !items.is_empty(),
@@ -190,6 +193,9 @@ impl LiteralContainer {
 
     fn join(self, other: Self) -> Option<Self> {
         match (self, other) {
+            (Self::ExceptionMessage(left), Self::ExceptionMessage(right)) => {
+                Some(Self::ExceptionMessage(left.join(right)))
+            }
             (Self::Set(left), Self::Set(right)) => {
                 Some(Self::Set(if left == right { left } else { None }))
             }

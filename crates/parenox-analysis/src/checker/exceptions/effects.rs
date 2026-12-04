@@ -12,8 +12,16 @@ pub(in crate::checker) enum ExceptionMessage {
 }
 
 impl ExceptionMessage {
-    fn join(self, other: Self) -> Self {
+    pub(in crate::checker) fn join(self, other: Self) -> Self {
         if self == other { self } else { Self::Unknown }
+    }
+
+    pub(super) fn result_type(self) -> Type {
+        match self {
+            Self::Unknown => Type::String.nilable(),
+            Self::Nil => Type::Nil,
+            Self::NonNil => Type::String,
+        }
     }
 }
 
@@ -114,7 +122,10 @@ impl Throws {
         }
     }
 
-    pub(super) fn take_matching(&mut self, class: Option<ExceptionClass>) -> Option<Type> {
+    pub(super) fn take_matching(
+        &mut self,
+        class: Option<ExceptionClass>,
+    ) -> Option<(Type, ExceptionMessage)> {
         if self.unknown {
             let bound = if class == Some(ExceptionClass::ExceptionInfo) {
                 Type::ExceptionInfo(Box::new(map(ExtraFields::Open)))
@@ -124,17 +135,23 @@ impl Throws {
             if class == Some(ExceptionClass::Throwable) {
                 *self = Self::default();
             }
-            return Some(bound);
+            return Some((bound, ExceptionMessage::Unknown));
         }
         let Some(class) = class else {
-            return self.can_throw().then_some(Type::Throwable);
+            return self
+                .can_throw()
+                .then_some((Type::Throwable, ExceptionMessage::Unknown));
         };
-        let caught = Type::union(
-            self.known
-                .extract_if(.., |raised| class.catches(Some(raised.class)))
-                .map(|raised| raised.value),
-        );
-        (caught != Type::Never).then_some(caught)
+        let mut caught = self
+            .known
+            .extract_if(.., |raised| class.catches(Some(raised.class)));
+        let first = caught.next()?;
+        let mut message = first.message;
+        let ty = Type::union(std::iter::once(first.value).chain(caught.map(|raised| {
+            message = message.join(raised.message);
+            raised.value
+        })));
+        Some((ty, message))
     }
 }
 

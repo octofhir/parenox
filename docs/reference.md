@@ -1602,6 +1602,10 @@ from the nested method list. Project reference checks in untyped bodies
 follow the receiver and evaluated operands of `.` and `new`.
 Known explicit throws can narrow the set of reachable handlers. Ordinary
 calls may throw.
+`ex-message` returns a nullable string. Ordinary non-exception values such
+as nil, scalar values, and literal collections produce nil. A known
+`ex-info` message retains its nullness through local bindings and reachable
+`catch` clauses, including when read through the JVM `getMessage` method.
 Explicit imports and the pinned Clojure/JVM default imports resolve as class
 values, which report a type analysis coverage gap.
 [JVM default import table](https://github.com/clojure/clojure/blob/cbf52795e0b8767c93980e73c437212cf8a29a36/src/jvm/clojure/lang/RT.java#L40-L147)

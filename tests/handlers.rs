@@ -1,4 +1,4 @@
-use parenox::{Report, Session};
+use parenox::{Report, Session, Source};
 
 fn check(expression: &str, expected: &str) -> Report {
     let source = format!("(ns demo) (defn f {{:t/sig '[:-> {expected}]}} [] {expression})");
@@ -154,6 +154,68 @@ fn known_throws_select_handlers_and_preserve_structured_data() {
         let report = check(expression, expected);
         assert!(report.ok && report.complete, "{expression}: {report:#?}");
     }
+}
+
+#[test]
+fn exception_messages_preserve_nullness_across_bindings_and_catches() {
+    let source = r#"(ns demo (:require [clojure.string :as s] [clojure.spec.alpha :as spec]))
+(defn without-throwable {:t/sig '[:-> (spec/tuple nil? nil? nil?)]} []
+  [(ex-message nil) (ex-message {:message "ordinary map"}) (ex-message :bad)])
+(defn constructed {:t/sig '[:-> string?]} []
+  (let [error (ex-info " message " {})]
+    (s/trim (apply ex-message [error]))))
+(defn both-non-nil {:t/sig '[boolean? :-> string?]} [flag]
+  (try (if flag (throw (ex-info "first" {:first true}))
+           (throw (ex-info "second" {:second true})))
+       (catch RuntimeException error (s/trim (.getMessage error)))))
+(defn rethrown {:t/sig '[:-> nil?]} []
+  (try (try (throw (ex-info nil {}))
+            (catch ExceptionInfo error (throw error)))
+       (catch Throwable error (ex-message error))))
+(defn either {:t/sig '[boolean? :-> (spec/nilable string?)]} [flag]
+  (ex-message (if flag (ex-info "present" {}) (ex-info nil {}))))
+(defn virtual-message-can-throw {:t/sig '[t/any :-> (spec/nilable string?)]} [error]
+  (try (ex-message error) (catch ExceptionInfo _ (inc "virtual handler") "recovered")))
+(defn nil-argument {:t/sig '[:-> string?]} []
+  (s/trim (ex-message (ex-info nil {}))))"#;
+    let report = Session::default().check("exception_messages.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [handler, finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(handler.code, "PNX2322");
+    assert_eq!(
+        &source[handler.span.start.offset..handler.span.end.offset],
+        "\"virtual handler\""
+    );
+    assert_eq!(finding.code, "PNX2322");
+    assert_eq!(finding.actual.as_deref(), Some("Nil"));
+    assert_eq!(
+        &source[finding.span.start.offset..finding.span.end.offset],
+        "(ex-message (ex-info nil {}))"
+    );
+}
+
+#[test]
+fn a_root_write_invalidates_a_cached_exception_message_call() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader)
+          (defn message {:t/sig '[:-> nil?]} [] (ex-message (ex-info nil {})))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/ex-message (constantly (constantly :changed)))",
+    };
+    let mut session = Session::default();
+    let stock = session.check_project(&[reader], None);
+    assert!(stock.ok && stock.complete, "{stock:#?}");
+    let changed = session.check_project(&[reader, writer], None);
+    let [finding] = changed.files[0].diagnostics.as_slice() else {
+        panic!("{changed:#?}");
+    };
+    assert_eq!(finding.code, "PNX9001");
+    assert!(finding.message.contains("explicit root write"));
 }
 
 #[test]

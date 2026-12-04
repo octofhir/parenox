@@ -312,6 +312,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
             "identity"
                 | "identical?"
                 | "ex-info"
+                | "ex-message"
                 | "assoc"
                 | "atom"
                 | "constantly"

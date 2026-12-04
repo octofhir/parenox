@@ -730,6 +730,21 @@ impl Checker<'_> {
             None
         };
         let method_name = (!matches!(member.syntax, MemberSyntax::Field)).then_some(member.name);
+        if method_name == Some("getMessage") && args.is_empty() && member.parameter_tags.is_none() {
+            let class = tag.map_or(declared_result.as_deref(), |hint| {
+                hint.name().map(|name| self.model.class_name(name))
+            });
+            if (tag.is_none() || class.is_some())
+                && let Some(result) = self.exception_message_member_type(&receiver_type, class)
+            {
+                return Value {
+                    jvm_result: class
+                        .is_some()
+                        .then(|| JvmResult::new("Ljava/lang/String;".into(), span)),
+                    ..Value::with_notes(result, receiver_type.notes)
+                };
+            }
+        }
         if method_name == Some("getException") {
             if matches!(receiver_type.known, Type::ExceptionInfo(_)) {
                 self.error(

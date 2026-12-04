@@ -8,6 +8,7 @@ pub(super) const THROWN_WITH_MSG: &str = "clojure.test/thrown-with-msg?";
 
 use std::collections::BTreeMap;
 
+use super::flow::has_closed_scalar_class;
 use super::{Checker, Env, LiteralContainer, Value};
 use crate::reader::{Form, Span};
 use crate::types::{ExtraFields, MapType, Type};
@@ -87,6 +88,43 @@ impl Checker<'_> {
             self.may_throw();
         }
         Value::with_notes(data(&value.known), value.notes.clone())
+    }
+
+    pub(super) fn ex_message(&mut self, value: &Value) -> Value {
+        let ty = match value.literal_container {
+            Some(LiteralContainer::ExceptionMessage(message)) => message.result_type(),
+            Some(ref proof) if proof.proves_ordinary_collection_class(&value.known) => Type::Nil,
+            _ => message_type(&value.known),
+        };
+        if self.throws.is_some()
+            && ty != Type::Nil
+            && ty != Type::Never
+            && !matches!(
+                value.literal_container,
+                Some(LiteralContainer::ExceptionMessage(_))
+            )
+        {
+            self.may_throw();
+        }
+        Value::with_notes(ty, value.notes.clone())
+    }
+}
+
+fn message_type(ty: &Type) -> Type {
+    match ty {
+        Type::Never => Type::Never,
+        Type::Union(parts) => Type::union(parts.iter().map(message_type)),
+        Type::Parameter(parameter) => parameter
+            .upper
+            .as_ref()
+            .map_or_else(|| Type::String.nilable(), message_type),
+        ty if has_closed_scalar_class(ty)
+            || ty.subtype_of(&Type::Number)
+            || matches!(ty, Type::Uuid | Type::JvmArray(_)) =>
+        {
+            Type::Nil
+        }
+        _ => Type::String.nilable(),
     }
 }
 
