@@ -138,6 +138,15 @@ bench iterations="100" functions="1000" binary="target/release/parenox": build
 bench-wide-project iterations="30" functions="4000" consumers="128":
     cargo run --locked --release --example agent_loop -- --wide-project {{quote(consumers)}} --iterations {{quote(iterations)}} --functions {{quote(functions)}}
 
+# Measure a real in-memory edit using the source paths in a Parenox JSON report.
+bench-project project report file from to iterations="5":
+    #!/bin/sh
+    set -eu
+    cargo build --locked --release --example unannotated_bench
+    bench="$PWD/target/release/examples/unannotated_bench"
+    cd {{quote(project)}}
+    "$bench" --project-report {{quote(report)}} --edit-file {{quote(file)}} --edit-from={{quote(from)}} --edit-to={{quote(to)}} --iterations {{quote(iterations)}}
+
 # Measure a session that repeatedly replaces a temporary source file.
 bench-file-churn iterations="1000" functions="40":
     cargo run --locked --release --example file_churn -- --iterations {{quote(iterations)}} --functions {{quote(functions)}}

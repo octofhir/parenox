@@ -1616,3 +1616,44 @@ Thirty-one paired release checks of 4,000 functions constructing and catching
 was 36.17 and 35.55 ms. The pinned Clojure fixture verified cause identity,
 message and cause access through a handler, and exceptions from an overridden
 cause accessor.
+
+## Metabase backend snapshot
+
+The source benchmark uses 4,763 tracked `.clj` and `.cljc` files from `src`,
+`test`, `enterprise/backend`, `modules`, `dev`, and `bin`. These files
+total 1,244,132 lines. The source-only run uses Parenox's
+built-in contracts. A separate manifest run uses the selected Metabase
+aliases and locally available dependency archives.
+[Metabase revision](https://github.com/metabase/metabase/tree/41c8541962e84ce7e3202d01875c0c56ff8d407f)
+
+The broad dependency scan treated back-references in top-level
+`comment` blocks as load-order edges. This blocked 3,665 files on reported
+cycles. Removing those edges from scheduling raised the number of checked
+bodies from 5,810 to 28,632. The checker keeps analysis gaps for unsupported
+macro calls, and explicit namespace-load cycles still block checking.
+With `--check-unannotated`, 145 files had complete coverage.
+
+Over five alternating release runs with `--check-unannotated`, median
+CLI wall time increased from 2.39 s to 5.38 s as the checker visited the
+newly available bodies. Peak resident memory increased from 1.21 GiB to
+1.48 GiB. The process measurement includes file I/O and JSON output.
+
+Build the release CLI with `just build`, then create a report inside the
+Metabase checkout.
+
+```sh
+/path/to/parenox/target/release/parenox check src test enterprise/backend modules dev bin \
+  --check-unannotated --allow-incomplete --format json > /tmp/metabase-report.json
+```
+
+Run the in-memory edit benchmark from the Parenox checkout. The edit
+changes one expression in `metabase.util.string/elide`. The benchmark
+compares the incremental report with a fresh check, including diagnostic IDs.
+The edit reparsed one file and rechecked three bodies, reusing 28,629 body
+results. In five runs the median warm check took 274 ms and the median
+edit check took 246 ms. These measurements use an existing in-memory session.
+
+```sh
+just bench-project /path/to/metabase /tmp/metabase-report.json \
+  src/metabase/util/string.clj '(- max-length 3)' '(- max-length 4)' 5
+```

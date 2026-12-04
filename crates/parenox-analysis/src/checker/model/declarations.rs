@@ -1355,12 +1355,63 @@ impl Declarations {
         uses_spec_composition
     }
 
-    /// Ordering edges for a simple function with proven inert macro data.
-    /// Keep the broader references for navigation and interface invalidation.
+    fn dependencies_without_top_level_comments(&self, forms: &[Form]) -> Option<Vec<String>> {
+        if self.has_top_level_require
+            || self.has_top_level_in_ns
+            || !self.has_static_requirements(forms)
+        {
+            return None;
+        }
+        let is_comment = |form: &Form| {
+            let Kind::List(items) = &form.kind else {
+                return false;
+            };
+            let Some(head) = items.first() else {
+                return false;
+            };
+            head.symbol()
+                .and_then(|operator| self.core_operator_shadow_start(forms, operator, "comment"))
+                .is_some_and(|shadow| shadow > form.span.start.offset)
+                && !self.has_unchecked_dispatch(form.span)
+                && self.diagnostics.iter().any(|finding| {
+                    finding.code == "PNX9001"
+                        && finding.span.start.offset >= form.span.start.offset
+                        && finding.span.end.offset <= head.span.end.offset
+                })
+        };
+        if !forms.iter().any(is_comment) || !Self::has_no_var_mutation(forms) {
+            return None;
+        }
+        let mut dependencies: BTreeSet<_> = self
+            .names
+            .required_libraries
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (index, form) in forms.iter().enumerate() {
+            if self.discarded_comments.binary_search(&index).is_ok() || is_comment(form) {
+                dependencies.insert("clojure.core");
+            } else {
+                symbols_match(form, &mut |symbol| {
+                    dependencies.insert(self.names.resolve_parts(symbol).0);
+                    true
+                });
+            }
+        }
+        dependencies.remove(self.namespace());
+        (dependencies.len() < self.dependencies.len())
+            .then(|| dependencies.into_iter().map(str::to_owned).collect())
+    }
+
+    /// Ordering edges after excluding potential macro data in a blocked namespace.
+    /// The original references and analysis gaps remain available to the checker.
     pub(crate) fn dependencies_without_macro_data(
         &self,
         forms: &[Form],
     ) -> Option<(&'static str, Vec<String>)> {
+        if let Some(dependencies) = self.dependencies_without_top_level_comments(forms) {
+            return Some(("comment", dependencies));
+        }
         let [namespace, definition] = forms else {
             return None;
         };

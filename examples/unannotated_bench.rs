@@ -2,7 +2,7 @@
 use std::error::Error;
 use std::fmt::Write;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
@@ -21,6 +21,19 @@ struct Options {
     /// Without it, use the generated 512-file Java array workload.
     #[arg(long)]
     pilot_report: Option<PathBuf>,
+    /// Read the source paths from a Parenox JSON project report.
+    #[arg(long, requires_all = ["edit_file", "edit_from", "edit_to"],
+          conflicts_with_all = ["pilot_report", "typed_arrays", "contract_edit", "extra_edited_file_functions"])]
+    project_report: Option<PathBuf>,
+    /// Path of the edited source as written in the project report.
+    #[arg(long, requires = "project_report")]
+    edit_file: Option<String>,
+    /// Text appearing exactly once in the edited source.
+    #[arg(long, requires = "project_report")]
+    edit_from: Option<String>,
+    /// Replace that text for the edited snapshot.
+    #[arg(long, requires = "project_report")]
+    edit_to: Option<String>,
     /// Preserve annotations in the generated workload (control).
     #[arg(long, conflicts_with = "pilot_report")]
     typed_arrays: bool,
@@ -50,21 +63,33 @@ struct Options {
     reports: Option<PathBuf>,
 }
 
-fn pilot(report: PathBuf) -> Result<(Sources, usize), Box<dyn Error>> {
+fn report_sources(report: &Path) -> Result<Sources, Box<dyn Error>> {
     let report: Value = serde_json::from_slice(&fs::read(report)?)?;
     let Some(files) = report["files"].as_array() else {
-        return Err("The pilot report must be a JSON project report".into());
+        return Err("Expected a JSON project report".into());
     };
     let mut sources = Vec::new();
     for file in files {
         let path = file["path"].as_str().ok_or("Missing source path")?;
         sources.push((path.to_owned(), fs::read_to_string(path)?));
     }
-    let edit = sources
+    Ok(sources)
+}
+
+fn report_edit(sources: &Sources, edit_file: Option<&str>) -> Result<usize, Box<dyn Error>> {
+    sources
         .iter()
-        .position(|(path, _)| path.ends_with("/lib/src/clojure_lsp/shared.clj"))
-        .ok_or("Missing clojure-lsp shared.clj")?;
-    Ok((sources, edit))
+        .position(|(path, _)| match edit_file {
+            Some(edit_file) => path == edit_file,
+            None => path.ends_with("/lib/src/clojure_lsp/shared.clj"),
+        })
+        .ok_or_else(|| {
+            format!(
+                "{} is missing from the project report",
+                edit_file.unwrap_or("clojure-lsp shared.clj")
+            )
+            .into()
+        })
 }
 
 const FUNCTIONS: usize = 16384;
@@ -133,6 +158,9 @@ fn describe(report: &ProjectReport) -> Value {
         "checked": report.stats.checked_functions,
         "reused": report.stats.reused_functions,
         "files": report.files.len(),
+        "complete_files": report.files.iter().filter(|file| file.complete).count(),
+        "parsed_files": report.stats.parsed_files,
+        "reused_parses": report.stats.reused_parses,
         "diagnostics": report.files.iter().map(|file| file.diagnostics.len()).sum::<usize>(),
     })
 }
@@ -433,8 +461,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let options = Options::parse();
     assert!(options.iterations > 0);
     let is_pilot = options.pilot_report.is_some();
-    let (mut sources, index) = match options.pilot_report {
-        Some(report) => pilot(report)?,
+    let (mut sources, index) = match options
+        .pilot_report
+        .as_ref()
+        .or(options.project_report.as_ref())
+    {
+        Some(report) => {
+            let sources = report_sources(report)?;
+            let edit = report_edit(&sources, options.edit_file.as_deref())?;
+            (sources, edit)
+        }
         None => (generated(options.typed_arrays), 0),
     };
     if options.contract_edit {
@@ -463,7 +499,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // Apply edits in memory; neither case writes to the checkout.
     let before = &sources[index].1;
-    let edited = if is_pilot {
+    let edited = if let (Some(from), Some(to)) = (&options.edit_from, &options.edit_to) {
+        if from.is_empty() || before.matches(from).count() != 1 || from == to {
+            return Err("--edit-from must appear exactly once and differ from --edit-to".into());
+        }
+        before.replacen(from, to, 1)
+    } else if is_pilot {
         before.replacen("\".cljd\"", "\".cljx\"", 1)
     } else if options.contract_edit {
         before.replacen(

@@ -178,6 +178,67 @@ fn comment_scope_keeps_runtime_edges_and_unproved_macro_operands() {
 }
 
 #[test]
+fn top_level_comment_references_do_not_block_other_namespaces() {
+    let commented = Source {
+        path: "graph/engine.clj",
+        source: "(ns graph.engine (:require [external.macros :as macros]))
+(macros/declaration Example)
+(defn classify [input] input)
+(comment
+  (require '[graph.endpoints])
+  (graph.endpoints/result))",
+    };
+    let report = Session::default()
+        .with_unannotated_bodies(true)
+        .check_project(&[commented, ENDPOINTS], None);
+    assert_eq!(report.stats.checked_functions, 2, "{report:#?}");
+    assert!(
+        report.files[0]
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX9001"),
+        "{report:#?}"
+    );
+    assert!(
+        report
+            .files
+            .iter()
+            .flat_map(|file| &file.diagnostics)
+            .all(|finding| finding.code != "PNX9005"),
+        "{report:#?}"
+    );
+
+    let runtime_require = commented.source.replace(
+        "[external.macros :as macros]",
+        "[external.macros :as macros] [graph.endpoints]",
+    );
+    let shadowed = commented
+        .source
+        .replace("(comment", "(def comment identity)\n(comment");
+    let live = commented
+        .source
+        .replace("[input] input)", "[input] (graph.endpoints/result))");
+    for source in [runtime_require, shadowed, live] {
+        assert_cycle(&Session::default().check_project(
+            &[
+                Source {
+                    source: &source,
+                    ..commented
+                },
+                ENDPOINTS,
+            ],
+            None,
+        ));
+    }
+
+    let writer = Source {
+        path: "graph/writer.clj",
+        source: "(ns graph.writer) (alter-var-root #'clojure.core/comment identity)",
+    };
+    assert_cycle(&Session::default().check_project(&[commented, ENDPOINTS, writer], None));
+}
+
+#[test]
 fn metadata_wrapped_root_writes_preserve_case_and_comment_edges() {
     for (engine, name) in [(ENGINE, "case"), (COMMENT_ENGINE, "comment")] {
         let writer = format!(
