@@ -11,7 +11,7 @@ use super::{
 use crate::Diagnostic;
 use crate::checker::{
     Checker, Env, Value,
-    calls::{CORE_INSTANCE, call_returns, is_modeled_call},
+    calls::{CORE_INSTANCE, call_returns, is_modeled_call, scalar_predicate_type},
     exceptions::THROWN_WITH_MSG,
 };
 use crate::reader::{Form, Kind, Span};
@@ -37,6 +37,31 @@ const DOSEQ_VARS: &[&str] = &[
 struct TestBody {
     covered: bool,
     reaches_next: bool,
+}
+
+impl Globals {
+    pub(crate) fn standard_test_macros(&self) -> bool {
+        !self.project_namespaces.contains("clojure.test")
+            && [
+                "deftest",
+                "deftest-",
+                "is",
+                "testing",
+                "are",
+                "*load-tests*",
+            ]
+            .into_iter()
+            .all(|name| !self.has_root_write("clojure.test", name))
+    }
+
+    pub(crate) fn standard_test_assertion_helpers(&self) -> bool {
+        ["try-expr", "assert-expr", "do-report", "report"]
+            .into_iter()
+            .all(|name| !self.has_root_write("clojure.test", name))
+            && ["let", "list", "apply", "cons"]
+                .into_iter()
+                .all(|name| !self.has_root_write("clojure.core", name))
+    }
 }
 
 pub(crate) struct CheckedTestBodies {
@@ -346,6 +371,10 @@ impl Checker<'_> {
             Kind::Keyword(key) => {
                 return !key.starts_with("::") || self.model.validation_key(key).is_some();
             }
+            Kind::Map(_) | Kind::Set(_) => return self.check_test_expression(form, env),
+            Kind::Symbol(name) if env.contains_key(name) => {
+                return self.check_test_expression(form, env);
+            }
             Kind::List(items) => items,
             _ => return false,
         };
@@ -388,16 +417,36 @@ impl Checker<'_> {
         if head.symbol().is_some_and(|name| env.contains_key(name)) {
             return false;
         }
-        if !matches!(
-            trusted_name(self.model, shadowed, head),
-            Some((
-                "clojure.core",
-                "=" | "nil?" | "some?" | "true?" | "false?" | "not" | "instance?"
-            ))
-        ) {
+        let Some(("clojure.core", predicate)) = trusted_name(self.model, shadowed, head) else {
+            return false;
+        };
+        if self.globals.has_root_write("clojure.core", predicate) {
             return false;
         }
-        self.check_test_predicate(head, args, form.span, env)
+        if matches!(predicate, "and" | "or") {
+            return self.check_test_expression(form, env);
+        }
+        (matches!(
+            predicate,
+            "=" | "nil?"
+                | "some?"
+                | "true?"
+                | "false?"
+                | "not"
+                | "instance?"
+                | "map?"
+                | "vector?"
+                | "fn?"
+                | "ifn?"
+                | "qualified-keyword?"
+                | "qualified-ident?"
+        ) || scalar_predicate_type(predicate).is_some())
+            && self.check_test_predicate(head, args, form.span, env)
+    }
+
+    fn check_test_expression(&mut self, form: &Form, env: &Env) -> bool {
+        let value = self.infer(form, env);
+        value.is_rejected() || !value.known.contains_unknown()
     }
 
     fn check_test_predicate(&mut self, head: &Form, args: &[Form], span: Span, env: &Env) -> bool {

@@ -50,6 +50,25 @@ fn an_unrelated_assertion_extension_can_appear_and_disappear_in_a_warm_snapshot(
 }
 
 #[test]
+fn assertion_expansion_root_writes_replace_cached_builtin_checks() {
+    let mut session = Session::default();
+    assert_standard_dispatch(&session.check_project(&[APP], None));
+    for source in [
+        "(ns demo.writer (:require [clojure.test :as t])) \
+         (alter-var-root #'t/try-expr (constantly (fn [& _] true)))",
+        "(ns demo.writer (:require [clojure.test :as t])) \
+         (alter-var-root #'t/is (constantly (fn [& _] true)))",
+    ] {
+        let writer = Source {
+            path: "writer.clj",
+            source,
+        };
+        assert_opaque_dispatch(&session.check_project(&[APP, writer], None));
+        assert_standard_dispatch(&session.check_project(&[APP], None));
+    }
+}
+
+#[test]
 fn inert_assertion_extension_spellings_preserve_standard_dispatch() {
     let mut session = Session::default();
     for (path, source) in [

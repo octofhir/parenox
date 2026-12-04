@@ -57,6 +57,31 @@ fn checks_standard_literal_and_predicate_assertions_without_reporting_test_failu
 }
 
 #[test]
+fn ordinary_assertions_check_core_predicates_and_short_circuit_expressions() {
+    let source = r#"(ns demo.assertions (:require [clojure.test :as t] [clojure.string :as s]))
+        (t/deftest values
+          (let [truth "ready"] (t/is truth))
+          (t/is (string? "ready"))
+          (t/is (and (map? {}) (vector? [])))
+          (t/is (or true (s/trim :skipped)))
+          (t/is (and false (s/trim :unreached)))
+          (t/is #{:ready})
+          (t/is {:value (s/trim :invalid-map-value)})
+          (t/is (number? (s/trim :invalid-predicate-argument))))"#;
+    let report = Session::default().check("predicates_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let spans: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.code, "PNX2322");
+            &source[finding.span.start.offset..finding.span.end.offset]
+        })
+        .collect();
+    assert_eq!(spans, [":invalid-map-value", ":invalid-predicate-argument"]);
+}
+
+#[test]
 fn two_assertions_report_distinct_argument_occurrences() {
     let source = r#"
 (ns demo.checked-test (:require [clojure.test :as t] [vendor :as v]))

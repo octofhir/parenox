@@ -2388,19 +2388,23 @@ fn builtin_arities(name: &str) -> &'static [Arity] {
 }
 
 pub(super) fn predicate_type(name: &str) -> Option<Type> {
+    scalar_predicate_type(name.strip_prefix("clojure.core/")?)
+}
+
+pub(super) fn scalar_predicate_type(name: &str) -> Option<Type> {
     match name {
-        "clojure.core/string?" => Some(Type::String),
-        "clojure.core/uuid?" => Some(Type::Uuid),
-        "clojure.core/char?" => Some(Type::Character),
-        "clojure.core/number?" => Some(Type::Number),
-        "clojure.core/integer?" => Some(Type::Integral(IntegerType::ANY)),
-        "clojure.core/int?" => Some(Type::Integral(IntegerType::FIXED)),
-        "clojure.core/bytes?" => Some(Type::JvmArray(JvmArrayClass::Byte)),
-        "clojure.core/boolean?" => Some(Type::Boolean),
-        "clojure.core/keyword?" => Some(Type::Keyword),
-        "clojure.core/symbol?" => Some(Type::Symbol),
-        "clojure.core/simple-symbol?" => Some(Type::SimpleSymbol),
-        "clojure.core/qualified-symbol?" => Some(Type::QualifiedSymbol),
+        "string?" => Some(Type::String),
+        "uuid?" => Some(Type::Uuid),
+        "char?" => Some(Type::Character),
+        "number?" => Some(Type::Number),
+        "integer?" => Some(Type::Integral(IntegerType::ANY)),
+        "int?" => Some(Type::Integral(IntegerType::FIXED)),
+        "bytes?" => Some(Type::JvmArray(JvmArrayClass::Byte)),
+        "boolean?" => Some(Type::Boolean),
+        "keyword?" => Some(Type::Keyword),
+        "symbol?" => Some(Type::Symbol),
+        "simple-symbol?" => Some(Type::SimpleSymbol),
+        "qualified-symbol?" => Some(Type::QualifiedSymbol),
         _ => None,
     }
 }

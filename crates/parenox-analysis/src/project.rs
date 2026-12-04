@@ -1134,10 +1134,11 @@ impl Session {
         drop(previous);
         let mut top_level_calls = BTreeMap::new();
         let check_sources = matches!(mode, SnapshotMode::Check { .. });
-        let standard_test = !namespaces.contains_key("clojure.test");
+        let standard_test = globals.standard_test_macros();
         let standard_assertions = check_sources
             && standard_test
             && !namespaces.contains_key("clojure.core")
+            && globals.standard_test_assertion_helpers()
             && !entries[..count].iter().any(|(_, cache)| {
                 cache
                     .declarations
