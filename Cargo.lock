@@ -816,6 +816,7 @@ dependencies = [
  "num-integer",
  "rowan",
  "serde",
+ "smallvec",
 ]
 
 [[package]]

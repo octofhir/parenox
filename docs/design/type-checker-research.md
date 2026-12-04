@@ -1685,3 +1685,15 @@ now uses JVM class hierarchy evidence for the interfaces accepted by the
 stock Clojure sequence reader. The configured report removed six type
 errors and two coverage findings. A Clojure 1.13.0-alpha11 probe confirmed
 traversal on a linked hash set, a Java map, and a string buffer.
+
+### Reader storage
+
+The Metabase snapshot contains 5,181,287 semantic forms. Growing their
+child vectors left 2,641,867 unused slots, about 242 MiB at 96 bytes per
+slot. The reader now assembles short delimited forms in a stack buffer
+and allocates each retained vector at its final length. This reduced
+requested heap memory for the retained forms by about 193 MiB.
+
+In five paired release checks with the Malli externs, median peak RSS fell
+from 1.72 GiB to 1.55 GiB. Median wall time moved from 6.66 s to 6.63 s.
+Every pair matched in diagnostics, diagnostic IDs, and coverage.

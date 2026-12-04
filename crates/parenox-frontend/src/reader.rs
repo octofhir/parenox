@@ -16,6 +16,7 @@ pub use numbers::{
 pub use uniqueness::{check_resolved_collection, check_resolved_collection_with_namespaces};
 
 use crate::syntax::{Builder, SyntaxKind, SyntaxNode};
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -1585,13 +1586,19 @@ impl<'a> Reader<'a> {
 
     fn collection(&mut self, end: char, start: Position) -> Result<Vec<Form>, ReadError> {
         let mut bounds = Delimited::new(start, end);
-        let mut forms = Vec::new();
+        // Short collections allocate an exact-sized Vec when the reader closes them.
+        let mut forms = SmallVec::<[Form; 4]>::new();
         loop {
             match self.collection_item(&mut bounds) {
                 Ok(Some(Item::Form(form))) => forms.push(form),
                 Ok(Some(Item::Omit)) => {}
                 Ok(Some(Item::Splice { forms: values, .. })) => forms.extend(values),
-                Ok(None) => return Ok(forms),
+                Ok(None) if !forms.spilled() => {
+                    let mut result = Vec::with_capacity(forms.len());
+                    result.extend(forms);
+                    return Ok(result);
+                }
+                Ok(None) => return Ok(forms.into_vec()),
                 Err(error) => {
                     for form in forms {
                         self.retain_inactive_namespace_form(form);
