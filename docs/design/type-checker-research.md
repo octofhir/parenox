@@ -1430,6 +1430,24 @@ Var took 40.39 and 6.91 ms. Changing a Var used by 16 test namespaces took
 of five alternating release runs of 21 snapshots per scenario. Diagnostic
 reports, including occurrence IDs, matched after removing timing and counters.
 
+## Parallel checks for large batches of functions
+
+Checked function bodies read the same published model. When a file has a
+large batch of bodies to check, up to eight workers share that batch and
+start with the largest bodies. Reports collect results in function order.
+The clinic and single-body edits use the serial path.
+
+On macOS arm64, 31 alternating release runs over 6,000 checked functions
+with identical diagnostic reports took 32.96 and 27.83 ms median analyzer
+time for small bodies. Bodies with nested collections and callbacks took
+170.22 and 96.16 ms. System `time` measured peak resident memory of 90.34
+and 92.66 MiB for the latter workload. The synthetic `agent_loop` scenario
+with 6,000 functions measured 36.65 and 31.17 ms for the first check,
+307 and 266 µs for warm checks, and 43.10 and 42.05 ms per single-body edit.
+The two pinned projects' results matched across 40 alternating runs.
+Their analyzer medians were 163.95 and 163.65 ms for Clojure LSP and
+68.69 and 68.80 ms for Malli.
+
 ## JVM return nullness from class files
 
 The class reader extracts explicit JetBrains `@NotNull` and JSpecify

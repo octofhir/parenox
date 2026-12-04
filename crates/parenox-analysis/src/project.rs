@@ -1,6 +1,7 @@
 mod data_readers;
 mod dependency_cycles;
 mod extern_export;
+mod function_checks;
 mod navigation;
 mod spec_proposals;
 mod symbols;
@@ -23,6 +24,8 @@ use std::thread;
 use std::time::Instant;
 
 use serde::Serialize;
+
+use function_checks::{PendingFunction, check_pending};
 
 use crate::checker::{
     BodyInputChanges, CheckedCall, CheckedTestBodies, Declarations, ExternCache, FunctionCheck,
@@ -1369,13 +1372,8 @@ impl Session {
                 }
                 if unchanged {
                     report.stats.reused_functions = cache.functions.len();
-                    report.diagnostics.extend(
-                        cache
-                            .functions
-                            .values()
-                            .flat_map(|function| function.result.diagnostics.iter().cloned()),
-                    );
                 } else {
+                    let mut pending = Vec::new();
                     for function in model.functions.values().filter(|f| !f.inferred()) {
                         let ranges = model.function_ranges(function);
                         if let Some(cached) =
@@ -1388,26 +1386,19 @@ impl Session {
                             })
                         {
                             report.stats.reused_functions += 1;
-                            report
-                                .diagnostics
-                                .extend(cached.result.diagnostics.iter().cloned());
                             cached.ranges = ranges;
                         } else {
-                            report.stats.checked_functions += 1;
-                            let result = model.check_function(
-                                function,
-                                source.source,
-                                &globals,
-                                has_declaration_findings,
-                            );
-                            report
-                                .diagnostics
-                                .extend(result.diagnostics.iter().cloned());
-                            cache
-                                .functions
-                                .insert(function.name.clone(), CheckedFunction { ranges, result });
+                            pending.push(PendingFunction { function, ranges });
                         }
                     }
+                    report.stats.checked_functions += pending.len();
+                    cache.functions.extend(check_pending(
+                        pending,
+                        model,
+                        &globals,
+                        source.source,
+                        has_declaration_findings,
+                    ));
                     let active = report.stats.checked_functions + report.stats.reused_functions;
                     if cache.functions.len() != active {
                         cache.functions.retain(|name, _| {
@@ -1419,6 +1410,13 @@ impl Session {
                     }
                     cache.checked_source = cache.source.clone();
                 }
+                // Read in function order regardless of worker completion order.
+                report.diagnostics.extend(
+                    cache
+                        .functions
+                        .values()
+                        .flat_map(|function| function.result.diagnostics.iter().cloned()),
+                );
                 model.diagnose_unchecked_helpers(
                     cache.functions.values().flat_map(|function| {
                         function.result.checked_helpers.iter().map(String::as_str)

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use parenox::Session;
 
 #[test]
@@ -195,5 +197,40 @@ fn a_changed_spec_contract_rechecks_its_root_with_unchanged_source() {
     assert_eq!(
         changed.files[0].diagnostics[0].actual.as_deref(),
         Some("String")
+    );
+}
+
+#[test]
+fn a_large_body_batch_preserves_diagnostics_and_single_edit_reuse() {
+    const FUNCTIONS: usize = 700;
+    let mut source = String::from("(ns large-batch)\n");
+    for index in 0..FUNCTIONS {
+        let value = if index % 41 == 0 { r#""bad""# } else { "12345" };
+        writeln!(
+            source,
+            "(defn check-{index:04} {{:t/sig '[:-> number?]}} [] \
+             (let [offset 12345678 value {value}] (+ 5 (inc value) offset)))"
+        )
+        .unwrap();
+    }
+    let mut session = Session::default();
+    let first = session.check("large_batch.clj", &source);
+    assert_eq!(first.stats.checked_functions, FUNCTIONS);
+    assert!(first.complete, "{first:#?}");
+    assert_eq!(first.diagnostics.len(), FUNCTIONS.div_ceil(41));
+
+    let changed = source.replacen(r#""bad""#, "12345", 1);
+    let edited = session.check("large_batch.clj", &changed);
+    assert_eq!(edited.stats.checked_functions, 1);
+    assert_eq!(edited.stats.reused_functions, FUNCTIONS - 1);
+    assert_eq!(
+        serde_json::to_value(&edited.diagnostics).unwrap(),
+        serde_json::to_value(&first.diagnostics[1..]).unwrap()
+    );
+
+    let cold = Session::default().check("large_batch.clj", &changed);
+    assert_eq!(
+        serde_json::to_value(cold.diagnostics).unwrap(),
+        serde_json::to_value(edited.diagnostics).unwrap()
     );
 }
