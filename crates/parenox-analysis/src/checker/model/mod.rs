@@ -36,6 +36,7 @@ pub(crate) use interfaces::InterfaceKey;
 use interfaces::{
     Exports, LocalInterface, VarInventory, proves_missing_var, source_macro_value, visible_value,
 };
+pub(crate) use multimethods::CheckedMethodBodies;
 pub(crate) use partial::UnannotatedBodies;
 pub(crate) use references::{DocumentReferences, ProjectCall, ScopedReference};
 pub(crate) use require::RuntimeLoads;

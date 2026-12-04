@@ -13,17 +13,18 @@ pub(super) fn worker_count(limit: usize) -> usize {
         .min(limit)
 }
 
-pub(super) fn run<Job: Send, Checked: Send>(
+pub(super) fn run<Job: Send, Checked: Send, Check: FnMut(Job) -> Checked>(
     jobs: Vec<Job>,
     workers: usize,
-    check: impl Fn(Job) -> Checked + Sync,
+    make_check: impl Fn() -> Check + Sync,
 ) -> Vec<Checked> {
     if workers <= 1 {
-        return jobs.into_iter().map(check).collect();
+        return jobs.into_iter().map(make_check()).collect();
     }
     let batch_size = jobs.len().div_ceil(workers * QUEUE_BATCH).min(QUEUE_BATCH);
     let work = Mutex::new(jobs);
     let run = || {
+        let mut check = make_check();
         let mut checked = Vec::new();
         loop {
             let batch = {
@@ -37,7 +38,7 @@ pub(super) fn run<Job: Send, Checked: Send>(
             if batch[0].is_none() {
                 break;
             }
-            checked.extend(batch.into_iter().flatten().map(&check));
+            checked.extend(batch.into_iter().flatten().map(&mut check));
         }
         checked
     };

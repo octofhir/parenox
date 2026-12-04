@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use parenox_analysis::{ProjectReport, Session, Source};
 
@@ -40,6 +41,64 @@ fn has_error(report: &ProjectReport, path: &str) -> bool {
                 .iter()
                 .any(|diagnostic| diagnostic.severity == "error")
         })
+}
+
+#[test]
+fn parallel_body_checks_track_var_reads_for_each_function() {
+    const CONSUMERS: usize = 32;
+    const STABLE_BODIES: usize = 48;
+    let names: Vec<_> = (0..CONSUMERS)
+        .map(|index| format!("consumer_{index}.clj"))
+        .collect();
+    let consumers: Vec<_> = (0..CONSUMERS)
+        .map(|index| {
+            let mut source = format!(
+                "(ns consumer-{index} (:require [provider :as p]))\n\
+                 (defn read-setting [] (inc p/setting))\n"
+            );
+            for function in 0..STABLE_BODIES {
+                writeln!(source, "(defn stable-{function} [] (inc p/stable))").unwrap();
+            }
+            source
+        })
+        .collect();
+    let mut sources = vec![Source {
+        source: "(ns provider) (def setting 7) (def stable 11)",
+        ..PROVIDER
+    }];
+    sources.extend(
+        names
+            .iter()
+            .zip(&consumers)
+            .map(|(path, source)| Source { path, source }),
+    );
+
+    let mut incremental = session();
+    let first = incremental.check_project(&sources, None);
+    assert_eq!(
+        first.stats.checked_functions,
+        (STABLE_BODIES + 1) * CONSUMERS
+    );
+    let reused = incremental.check_project(&sources, None);
+    assert_eq!(reused.stats.checked_functions, 0);
+    assert_eq!(findings(&first), findings(&reused));
+
+    sources[0].source = r#"(ns provider) (def setting "wrong") (def stable 11)"#;
+    let changed = incremental.check_project(&sources, None);
+    assert_eq!(changed.stats.checked_functions, CONSUMERS);
+    assert_eq!(changed.stats.reused_functions, STABLE_BODIES * CONSUMERS);
+    let errors: Vec<_> = changed
+        .files
+        .iter()
+        .flat_map(|file| &file.diagnostics)
+        .filter(|finding| finding.severity == "error")
+        .collect();
+    assert_eq!(errors.len(), CONSUMERS);
+    assert!(errors.iter().all(|finding| finding.code == "PNX2322"));
+    assert_eq!(
+        findings(&changed),
+        findings(&session().check_project(&sources, None))
+    );
 }
 
 #[test]

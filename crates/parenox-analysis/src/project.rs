@@ -1,3 +1,4 @@
+mod body_checks;
 mod check_batch;
 mod data_readers;
 mod dependency_cycles;
@@ -1237,7 +1238,7 @@ impl Session {
                 let mut jobs: Vec<_> = jobs.collect();
                 jobs.sort_unstable_by_key(|(_, (source, _))| source.source.len());
                 let workers = workers.min(jobs.len().div_ceil(FILES_PER_WORKER));
-                check_batch::run(jobs, workers, check)
+                check_batch::run(jobs, workers, || &check)
                     .into_iter()
                     .flatten()
                     .for_each(append);
@@ -1245,6 +1246,11 @@ impl Session {
                 jobs.filter_map(check).for_each(append);
             }
         }
+        let mut prepared_bodies = if self.check_unannotated && check_sources {
+            body_checks::check_files(&mut entries[..count], &built, mode, &globals)
+        } else {
+            BTreeMap::new()
+        };
         let core_in_extern_surface =
             mode == SnapshotMode::ExternSurface && namespaces.contains_key("clojure.core");
         let mut totals = Stats::default();
@@ -1258,6 +1264,15 @@ impl Session {
                 self.files.insert(source.path.into(), cache);
                 continue;
             }
+            let (prepared_methods, prechecked_bodies, precheck_us) = prepared_bodies
+                .remove(&index)
+                .map_or((None, None, 0), |prepared| {
+                    (
+                        Some(prepared.methods),
+                        Some(prepared.rechecked),
+                        prepared.elapsed_us,
+                    )
+                });
             let tests = if standard_assertions
                 && index < count
                 && let (Some(declarations), Some(model)) = (&cache.declarations, &cache.model)
@@ -1299,32 +1314,31 @@ impl Session {
                     report.diagnostics.extend(diagnostics.iter().cloned());
                 }
                 let calls = top_level_calls.get(&index);
-                let methods = if matches!(mode, SnapshotMode::Check { .. }) && index < count {
-                    cache.declarations.as_ref().map(|declarations| {
-                        model.check_method_bodies(declarations, source.source, &globals)
-                    })
-                } else {
-                    None
-                };
+                let methods = prepared_methods.or_else(|| {
+                    if check_sources && index < count {
+                        cache.declarations.as_ref().map(|declarations| {
+                            model.check_method_bodies(declarations, source.source, &globals)
+                        })
+                    } else {
+                        None
+                    }
+                });
                 let unannotated = if self.check_unannotated
                     && let Some(methods) = &methods
                     && let Some(declarations) = &cache.declarations
                 {
-                    // The contracted method offsets are selected from this
-                    // model's local contracts and syntax, not from Globals.
-                    // A change to either replaces the model and this cache.
-                    let checked = cache
-                        .unannotated_bodies
-                        .get_or_insert_with(|| UnannotatedBodies::new(declarations, &mut globals));
-                    let rechecked = checked.refresh(
-                        declarations,
-                        &cache.forms,
-                        model,
-                        &mut globals,
-                        source.source,
-                        &methods.offsets,
-                    );
-                    Some((&*checked, rechecked))
+                    let rechecked = prechecked_bodies.unwrap_or_else(|| {
+                        UnannotatedBodies::refresh_cached(
+                            &mut cache.unannotated_bodies,
+                            declarations,
+                            &cache.forms,
+                            model,
+                            &mut globals,
+                            source.source,
+                            &methods.offsets,
+                        )
+                    });
+                    Some((cache.unannotated_bodies.as_ref().unwrap(), rechecked))
                 } else {
                     None
                 };
@@ -1520,7 +1534,7 @@ impl Session {
                     .diagnostics
                     .iter()
                     .any(|d| d.code.starts_with("PNX9"));
-            report.stats.elapsed_us = file_started.elapsed().as_micros() as u64;
+            report.stats.elapsed_us = precheck_us + file_started.elapsed().as_micros() as u64;
             totals.checked_functions += report.stats.checked_functions;
             totals.reused_functions += report.stats.reused_functions;
             self.files.insert(source.path.into(), cache);

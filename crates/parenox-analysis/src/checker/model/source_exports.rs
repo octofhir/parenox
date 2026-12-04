@@ -6,7 +6,7 @@ use super::interfaces::Exports;
 
 #[derive(Default)]
 pub(super) struct SourceExports {
-    tables: BTreeMap<String, Arc<Exports>>,
+    tables: Arc<BTreeMap<String, Arc<Exports>>>,
     recorder: Option<Mutex<SourceReads>>,
 }
 
@@ -138,7 +138,7 @@ impl SourceExports {
     }
 
     pub(super) fn insert(&mut self, namespace: String, exports: Arc<Exports>) {
-        self.tables.insert(namespace, exports);
+        Arc::make_mut(&mut self.tables).insert(namespace, exports);
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&String, &Arc<Exports>)> + Clone {
@@ -166,7 +166,7 @@ impl SourceExports {
             return BodyInputChanges(Some(BTreeMap::new()));
         }
         let mut changes = BTreeMap::new();
-        for (namespace, after) in &self.tables {
+        for (namespace, after) in self.tables.iter() {
             let change = match before.tables.get(namespace) {
                 Some(old) if old == after => continue,
                 Some(old) => NamespaceChange::Updated {

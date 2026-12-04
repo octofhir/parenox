@@ -1464,6 +1464,25 @@ In 40 alternating checks of each pinned project, all findings and coverage
 matched. Median analyzer time was 165.36 and 161.19 ms on Clojure LSP and
 68.19 and 67.18 ms on Malli.
 
+## Parallel checks for unannotated bodies
+
+In opt-in unannotated checking, large batches of files with pending bodies
+use the same workers. Each worker records the Vars read by each body against
+the shared published source tables. A later edit can reuse bodies that read
+other Vars. Small requests and warm caches use the caller thread.
+
+Five paired release runs with 15 snapshots per phase compared two builds on
+512 files and 16,385 checked bodies. Median cold time was 163.40 and 103.74 ms,
+warm time was 9.01 and 9.25 ms, and the edit took 9.52 and 9.96 ms. With 20,961
+bodies and a shared provider, cold time was 176.36 and 100.05 ms, warm time
+was 8.01 and 8.13 ms, and an edit that rechecked two bodies took 9.56 and
+9.78 ms. The covered bodies, diagnostic content, and IDs matched in every
+paired run. The annotated control's cold median was 135.87 and 136.04 ms.
+Peak resident memory for the 16,385-body workload was about 176 and 181 MiB.
+Across 40 alternating release checks, Clojure LSP took 160.83 and 86.49 ms
+median analyzer time, and Malli took 66.20 and 51.57 ms. Their diagnostics
+and coverage matched in both builds.
+
 ## JVM return nullness from class files
 
 The class reader extracts explicit JetBrains `@NotNull` and JSpecify

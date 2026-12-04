@@ -52,5 +52,5 @@ pub(super) fn check_pending(
     if workers > 1 {
         pending.sort_unstable_by_key(PendingFunction::source_bytes);
     }
-    check_batch::run(pending, workers, check)
+    check_batch::run(pending, workers, || &check)
 }

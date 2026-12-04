@@ -58,7 +58,7 @@ pub(crate) struct UnannotatedBodies {
 }
 
 impl UnannotatedBodies {
-    pub(crate) fn new(declarations: &Declarations, globals: &mut Globals) -> Self {
+    fn new(declarations: &Declarations, globals: &mut Globals) -> Self {
         // A new public Var can change an unqualified name's resolution in
         // this file even when a previous body check did not read that Var.
         let ((), wildcard_sources) = globals.record_source_reads(|globals| {
@@ -94,6 +94,10 @@ impl UnannotatedBodies {
         self.bodies.len()
     }
 
+    pub(crate) fn needs_check(&self) -> bool {
+        self.needs_check
+    }
+
     pub(crate) fn diagnostics(&self) -> impl Iterator<Item = &Diagnostic> {
         self.bodies
             .values()
@@ -101,7 +105,22 @@ impl UnannotatedBodies {
             .chain(self.method_gap.iter())
     }
 
-    pub(crate) fn refresh(
+    pub(crate) fn refresh_cached(
+        cached: &mut Option<Self>,
+        declarations: &Declarations,
+        forms: &[Form],
+        model: &Model,
+        globals: &mut Globals,
+        source: &str,
+        checked_methods: &BTreeSet<usize>,
+    ) -> usize {
+        // Contracted method offsets come from this model's syntax and contracts.
+        cached
+            .get_or_insert_with(|| Self::new(declarations, globals))
+            .refresh(declarations, forms, model, globals, source, checked_methods)
+    }
+
+    fn refresh(
         &mut self,
         declarations: &Declarations,
         forms: &[Form],
