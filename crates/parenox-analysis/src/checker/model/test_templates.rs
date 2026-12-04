@@ -6,6 +6,10 @@ use crate::reader::{Form, Kind};
 
 const MAX_EXPANDED_BYTES: usize = 256 * 1024;
 const MAX_EXPANDED_DEPTH: usize = 32;
+// PersistentArrayMap counts key/value slots. Literal keyword maps can use
+// up to 128 slots, and the general entry-order guarantee is 16 slots.
+const MAX_ARRAY_MAP_ENTRIES: usize = 8;
+const MAX_KEYWORD_ARRAY_MAP_ENTRIES: usize = 64;
 
 pub(super) fn standard_expansion(globals: &Globals) -> bool {
     !globals.has_core_root_writes()
@@ -94,10 +98,25 @@ fn expand(
     let kind = match &form.kind {
         Kind::List(items) => Kind::List(expand_items(items)?),
         Kind::Vector(items) => Kind::Vector(expand_items(items)?),
-        // postwalk can collapse equal keys or elements during substitution.
-        // Copy row collections intact and leave collection templates unchecked.
-        Kind::Map(items) if row.is_none() => Kind::Map(expand_items(items)?),
-        Kind::Set(items) if row.is_none() => Kind::Set(expand_items(items)?),
+        Kind::Map(items) => {
+            if row.is_some() && !keeps_map_entry_order(items) {
+                return None;
+            }
+            let items = expand_items(items)?;
+            // postwalk can collapse equal keys and remove a value expression.
+            if row.is_some() && !distinct_keywords(items.iter().step_by(2)) {
+                return None;
+            }
+            Kind::Map(items)
+        }
+        Kind::Set(items) => {
+            let items = expand_items(items)?;
+            // Distinct keyword expressions can be evaluated in any set order.
+            if row.is_some() && !distinct_keywords(items.iter()) {
+                return None;
+            }
+            Kind::Set(items)
+        }
         Kind::Quote(quoted) => Kind::Quote(Box::new(expand(quoted, row, remaining, depth)?)),
         Kind::Symbol(_)
         | Kind::Keyword(_)
@@ -114,5 +133,22 @@ fn expand(
     Some(Form {
         kind,
         span: form.span,
+    })
+}
+
+fn keeps_map_entry_order(items: &[Form]) -> bool {
+    let entries = items.len() / 2;
+    entries <= MAX_ARRAY_MAP_ENTRIES
+        || (entries <= MAX_KEYWORD_ARRAY_MAP_ENTRIES
+            && items
+                .iter()
+                .step_by(2)
+                .all(|key| matches!(key.kind, Kind::Keyword(_))))
+}
+
+fn distinct_keywords<'a>(mut items: impl Iterator<Item = &'a Form>) -> bool {
+    let mut keys = BTreeSet::new();
+    items.all(|item| {
+        matches!(&item.kind, Kind::Keyword(key) if !key.starts_with("::") && keys.insert(key))
     })
 }

@@ -1727,8 +1727,11 @@ supports destructured elements and binding modifiers. A failing initializer
 can stop the test before later assertions. Standard `are`
 substitutes each row into the assertion template and reports operand errors at the
 original row values. Templates can contain scalar forms, lists, vectors,
-and quotes with simple symbol parameters. Map and set templates and tables
-that exceed the checker's expansion limits retain a coverage gap.
+and quotes with simple symbol parameters. Map templates with distinct literal
+keyword keys after substitution are checked when both maps preserve entry order.
+Set templates are checked when substitution produces distinct literal keywords.
+Colliding keys, auto-resolved keywords in keys or set elements, unordered map
+templates, and tables beyond the expansion limits retain a coverage gap.
 Modeled assertions include scalar literals, selected core predicates,
 `instance?`, and `thrown?` or `thrown-with-msg?` with a recognized JVM exception
 class. Operands use the same contracts and source diagnostics as checked

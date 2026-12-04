@@ -91,7 +91,7 @@ fn unsupported_assertions_keep_the_deftest_gap_and_only_proven_errors() {
     for unsupported in [
         "(t/is (= true (opaque/value)))",
         r#"(t/is (thrown-with-msg? java.lang.SecurityException #"message" 1))"#,
-        "(t/are [x] (= {:value x} {:value x}) :value)",
+        "(t/are [k] (= {k :first :value :second} {:value :second}) :value)",
         "(t/is true (str \"computed message\"))",
         "(t/is)",
     ] {
@@ -156,6 +156,24 @@ fn thrown_assertions_allow_proven_expected_runtime_failures() {
         &source[finding.span.start.offset..finding.span.end.offset],
         r#""unexpected cast failure""#
     );
+}
+
+#[test]
+fn table_assertions_check_map_values_at_the_original_row_site() {
+    let source = r#"(ns demo.tables (:require [clojure.test :as t] [clojure.string :as str]))
+        (t/deftest rows
+          (t/are [key value] (= {key (str/trim value)} {:label "text"})
+            :label " text "
+            :label 42)
+          (t/are [member] (= #{member :present} #{:ready :present}) :ready))"#;
+    let report = Session::default().check("tables_test.clj", source);
+    assert!(report.complete, "{report:#?}");
+    let [finding] = report.diagnostics.as_slice() else {
+        panic!("{report:#?}");
+    };
+    assert_eq!(finding.code, "PNX2322");
+    let range = finding.span.start.offset..finding.span.end.offset;
+    assert_eq!(&source[range], "42");
 }
 
 #[test]
