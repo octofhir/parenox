@@ -1448,6 +1448,22 @@ The two pinned projects' results matched across 40 alternating runs.
 Their analyzer medians were 163.95 and 163.65 ms for Clojure LSP and
 68.69 and 68.80 ms for Malli.
 
+## Parallel checks for project references
+
+After publishing the project model, Parenox can check top-level calls,
+referred Vars, and lexical references in several files concurrently. A
+small document selection checks references on the caller thread. Findings
+keep their file order and diagnostic IDs.
+
+Five alternating release runs of `agent_loop --wide-project 512` with
+4,000 provider functions and 21 snapshots per scenario measured cold
+checks at 41.50 and 30.19 ms, warm checks at 19.11 and 7.92 ms, and
+one-consumer edits at 19.19 and 7.98 ms. With 128 consumers the corresponding
+medians were 22.36 and 19.69 ms, 4.21 and 1.91 ms, and 4.28 and 1.98 ms.
+In 40 alternating checks of each pinned project, all findings and coverage
+matched. Median analyzer time was 165.36 and 161.19 ms on Clojure LSP and
+68.19 and 67.18 ms on Malli.
+
 ## JVM return nullness from class files
 
 The class reader extracts explicit JetBrains `@NotNull` and JSpecify

@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use parenox::Session;
+use parenox::{Session, Source};
 
 #[test]
 fn an_edit_reuses_shifted_clean_functions_and_refreshes_moved_diagnostics() {
@@ -232,5 +233,64 @@ fn a_large_body_batch_preserves_diagnostics_and_single_edit_reuse() {
     assert_eq!(
         serde_json::to_value(cold.diagnostics).unwrap(),
         serde_json::to_value(edited.diagnostics).unwrap()
+    );
+}
+
+#[test]
+fn a_large_reference_batch_matches_a_selected_document_and_follows_provider_edits() {
+    const CONSUMERS: usize = 48;
+    let paths: Vec<_> = (0..CONSUMERS)
+        .map(|index| format!("consumer_{index:02}.clj"))
+        .collect();
+    let valid_calls = "  (p/accepts-one 1)\n".repeat(420);
+    let consumers: Vec<_> = (0..CONSUMERS)
+        .map(|index| {
+            format!(
+                "(ns consumer-{index} (:require [provider :as p]))\n\
+                 (defn run []\n{valid_calls}  (p/accepts-one))"
+            )
+        })
+        .collect();
+    let mut sources = vec![Source {
+        path: "provider.clj",
+        source: "(ns provider) (defn accepts-one [x] x)",
+    }];
+    sources.extend(
+        paths
+            .iter()
+            .zip(&consumers)
+            .map(|(path, source)| Source { path, source }),
+    );
+
+    let mut session = Session::default();
+    let batch = session.check_project(&sources, None);
+    let errors: Vec<_> = batch
+        .files
+        .iter()
+        .flat_map(|file| &file.diagnostics)
+        .filter(|finding| finding.severity == "error")
+        .collect();
+    assert_eq!(errors.len(), CONSUMERS);
+    assert!(errors.iter().all(|finding| finding.code == "PNX2554"));
+    let path = paths[17].as_str();
+    let expected = batch.files.iter().find(|file| file.path == path).unwrap();
+    let selected = session.check_project_documents(&sources, &[], &BTreeSet::from([path]));
+    let [actual] = selected.files.as_slice() else {
+        panic!("{selected:#?}");
+    };
+    assert_eq!(
+        serde_json::to_value(&actual.diagnostics).unwrap(),
+        serde_json::to_value(&expected.diagnostics).unwrap()
+    );
+
+    sources[0].source = "(ns provider) (defn accepts-one ([] nil) ([x] x))";
+    let fixed = session.check_project(&sources, None);
+    assert!(
+        fixed
+            .files
+            .iter()
+            .flat_map(|file| &file.diagnostics)
+            .all(|finding| { finding.severity != "error" }),
+        "{fixed:#?}"
     );
 }

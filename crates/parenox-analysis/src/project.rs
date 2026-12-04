@@ -1,3 +1,4 @@
+mod check_batch;
 mod data_readers;
 mod dependency_cycles;
 mod extern_export;
@@ -147,6 +148,12 @@ struct FileCache {
     partial_diagnostics: Option<Vec<Diagnostic>>,
     unannotated_bodies: Option<UnannotatedBodies>,
     test_bodies: Option<CheckedTestBodies>,
+}
+
+struct FileReferences {
+    index: usize,
+    calls: BTreeMap<usize, Vec<Diagnostic>>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 type TypeQueries<T, K = usize> = OnceLock<Mutex<BTreeMap<K, Option<T>>>>;
@@ -1109,6 +1116,10 @@ impl Session {
                     .is_some_and(|item| item.refers_to_assert_expr)
             });
         if check_sources {
+            const MIN_PARALLEL_FILES: usize = 16;
+            const MIN_PARALLEL_BYTES: usize = 256 * 1024;
+            const FILES_PER_WORKER: usize = 8;
+
             let provider = |namespace: &str| {
                 let &index = namespaces.get(namespace)?;
                 let (_, file) = &entries[index];
@@ -1124,78 +1135,114 @@ impl Session {
                             .get_or_init(|| declarations.has_known_var_surface(&file.forms))
                 })
             };
-            for (index, (source, file)) in entries[..count].iter().enumerate() {
-                if !mode.reports(source.path) {
-                    continue;
-                }
-                if let (Some(declarations), Some(model)) = (&file.declarations, &file.model) {
-                    let calls = declarations.top_level_call_diagnostics(
-                        &file.forms,
-                        !namespaces.contains_key("clojure.core"),
-                        |namespace, name| {
-                            provider(namespace).is_some_and(|(_, declarations)| {
-                                declarations.source_macro(name, None)
-                            })
-                        },
-                        |namespace, name, actual| {
-                            let Some((file, declarations)) = provider(namespace) else {
-                                return ProjectCall::Unknown;
-                            };
-                            let call = declarations.project_call(&file.forms, name, actual);
-                            // A matching declaration is evidence for a coverage gap, but a
-                            // mismatch is only definite if the provider's var surface is known.
-                            if matches!(
-                                call,
-                                ProjectCall::Function {
-                                    expected_arity: Some(_),
-                                    ..
-                                }
-                            ) && known_provider(namespace).is_none()
-                            {
-                                ProjectCall::Unknown
-                            } else {
-                                call.with_source_proof(Some(&globals), namespace, name)
+            let check = |(index, (source, file)): (usize, &(Source<'_>, FileCache))| {
+                let declarations = file.declarations.as_ref()?;
+                let model = file.model.as_ref()?;
+                let calls = declarations.top_level_call_diagnostics(
+                    &file.forms,
+                    !namespaces.contains_key("clojure.core"),
+                    |namespace, name| {
+                        provider(namespace)
+                            .is_some_and(|(_, declarations)| declarations.source_macro(name, None))
+                    },
+                    |namespace, name, actual| {
+                        let Some((file, declarations)) = provider(namespace) else {
+                            return ProjectCall::Unknown;
+                        };
+                        let call = declarations.project_call(&file.forms, name, actual);
+                        // An arity mismatch needs a known provider Var surface.
+                        if matches!(
+                            call,
+                            ProjectCall::Function {
+                                expected_arity: Some(_),
+                                ..
                             }
-                        },
-                        |form, name, source_macro| {
-                            model.check_top_level_contract_call(
-                                form,
-                                name,
-                                &globals,
-                                source.source,
-                                source_macro,
-                            )
-                        },
-                    );
-                    if !calls.is_empty() {
-                        top_level_calls.insert(index, calls);
-                    }
-                    reports[index]
-                        .diagnostics
-                        .extend(declarations.check_referrals(|namespace, local| {
-                            known_provider(namespace).is_some_and(|(provider, declarations)| {
-                                declarations.missing_public_var(&provider.forms, local)
-                            })
-                        }));
-                    reports[index]
-                        .diagnostics
-                        .extend(declarations.check_untyped_references(
-                            &file.forms,
-                            model,
+                        ) && known_provider(namespace).is_none()
+                        {
+                            ProjectCall::Unknown
+                        } else {
+                            call.with_source_proof(Some(&globals), namespace, name)
+                        }
+                    },
+                    |form, name, source_macro| {
+                        model.check_top_level_contract_call(
+                            form,
+                            name,
                             &globals,
-                            standard_test,
-                            |namespace, local, actual| {
-                                known_provider(namespace).map_or(
-                                    ProjectCall::Unknown,
-                                    |(provider, declarations)| {
-                                        declarations
-                                            .project_call(&provider.forms, local, actual)
-                                            .with_source_proof(Some(&globals), namespace, local)
-                                    },
-                                )
+                            source.source,
+                            source_macro,
+                        )
+                    },
+                );
+                let mut diagnostics = declarations.check_referrals(|namespace, local| {
+                    known_provider(namespace).is_some_and(|(provider, declarations)| {
+                        declarations.missing_public_var(&provider.forms, local)
+                    })
+                });
+                diagnostics.extend(declarations.check_untyped_references(
+                    &file.forms,
+                    model,
+                    &globals,
+                    standard_test,
+                    |namespace, local, actual| {
+                        known_provider(namespace).map_or(
+                            ProjectCall::Unknown,
+                            |(provider, declarations)| {
+                                declarations
+                                    .project_call(&provider.forms, local, actual)
+                                    .with_source_proof(Some(&globals), namespace, local)
                             },
-                        ));
+                        )
+                    },
+                ));
+                Some(FileReferences {
+                    index,
+                    calls,
+                    diagnostics,
+                })
+            };
+            let append = |result: FileReferences| {
+                let FileReferences {
+                    index,
+                    calls,
+                    diagnostics,
+                } = result;
+                if !calls.is_empty() {
+                    top_level_calls.insert(index, calls);
                 }
+                reports[index].diagnostics.extend(diagnostics);
+            };
+            let jobs = entries[..count]
+                .iter()
+                .enumerate()
+                .filter(|(_, (source, _))| mode.reports(source.path));
+            let requested = match mode {
+                SnapshotMode::Check {
+                    paths: Some(paths), ..
+                } => paths.len().min(count),
+                _ => count,
+            };
+            let workers = if requested >= MIN_PARALLEL_FILES
+                && jobs
+                    .clone()
+                    .map(|(_, (source, _))| source.source.len())
+                    .sum::<usize>()
+                    >= MIN_PARALLEL_BYTES
+            {
+                check_batch::worker_count(requested.div_ceil(FILES_PER_WORKER))
+            } else {
+                1
+            };
+            if workers > 1 {
+                let mut jobs: Vec<_> = jobs.collect();
+                jobs.sort_unstable_by_key(|(_, (source, _))| source.source.len());
+                let workers = workers.min(jobs.len().div_ceil(FILES_PER_WORKER));
+                check_batch::run(jobs, workers, check)
+                    .into_iter()
+                    .flatten()
+                    .for_each(append);
+            } else {
+                jobs.filter_map(check).for_each(append);
             }
         }
         let core_in_extern_surface =
