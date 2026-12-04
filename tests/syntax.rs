@@ -814,7 +814,7 @@ fn auto_namespaced_maps_keep_the_raw_prefix_until_source_context_exists() {
     assert_lossless(source, &parsed);
     assert!(
         matches!(&parsed.forms[0].kind, Kind::AutoNamespacedMap { alias: Some(alias), entries }
-        if alias == "payload" && entries[0].keyword() == Some(":value"))
+        if alias.as_str() == "payload" && entries[0].keyword() == Some(":value"))
     );
     assert!(matches!(
         &parsed.forms[1].kind,

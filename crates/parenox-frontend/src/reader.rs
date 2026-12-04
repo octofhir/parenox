@@ -64,11 +64,12 @@ pub enum Kind {
     Bool(bool),
     Nil,
     List(Vec<Form>),
-    AnonymousFunction(AnonymousFunction),
+    AnonymousFunction(Box<AnonymousFunction>),
     Vector(Vec<Form>),
     Map(Vec<Form>),
     AutoNamespacedMap {
-        alias: Option<String>,
+        // A thin pointer keeps the common Kind variants compact.
+        alias: Option<Box<String>>,
         entries: Vec<Form>,
     },
     Set(Vec<Form>),
@@ -1371,7 +1372,7 @@ impl<'a> Reader<'a> {
         let body = self.collection(')', start);
         let mut function = self.arguments.take().unwrap();
         function.body = body?;
-        Ok(Kind::AnonymousFunction(function))
+        Ok(Kind::AnonymousFunction(Box::new(function)))
     }
 
     fn anonymous_argument(&mut self, token: &str, start: Position) -> Result<Kind, ReadError> {

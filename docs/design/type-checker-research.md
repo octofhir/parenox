@@ -1697,3 +1697,10 @@ requested heap memory for the retained forms by about 193 MiB.
 In five paired release checks with the Malli externs, median peak RSS fell
 from 1.72 GiB to 1.55 GiB. Median wall time moved from 6.66 s to 6.63 s.
 Every pair matched in diagnostics, diagnostic IDs, and coverage.
+
+Boxing shorthand anonymous functions and the aliases on auto-resolved
+maps reduced each semantic form from 96 to 80 bytes on arm64. The same
+allocation profile measured about 87 MiB less retained form storage.
+Median peak RSS fell from 1.55 GiB to 1.45 GiB in five paired Malli checks
+and from 1.30 GiB to 1.20 GiB in three paired checks with built-in contracts.
+Reports matched across each comparison, including diagnostic IDs.

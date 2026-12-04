@@ -215,7 +215,7 @@ fn alias_prefix(form: &Form) -> Option<&str> {
     let (prefix, name) = match &form.kind {
         Kind::Symbol(symbol) => symbol.split_once('/')?,
         Kind::Keyword(keyword) => keyword.strip_prefix("::")?.split_once('/')?,
-        Kind::AutoNamespacedMap { alias, .. } => return alias.as_deref(),
+        Kind::AutoNamespacedMap { alias, .. } => return alias.as_deref().map(String::as_str),
         _ => return None,
     };
     (!name.is_empty()).then_some(prefix)

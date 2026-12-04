@@ -92,7 +92,10 @@ impl Reader<'_> {
             ));
         }
         if auto {
-            let alias = prefix.as_ref().and_then(Form::symbol).map(str::to_owned);
+            let alias = prefix
+                .as_ref()
+                .and_then(Form::symbol)
+                .map(|alias| Box::new(alias.to_owned()));
             return Ok(Kind::AutoNamespacedMap { alias, entries });
         }
         if !self.preserves_map_entries(&entries) {
