@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{FileCache, Report, SnapshotMode, Source, check_batch};
 use crate::Diagnostic;
-use crate::checker::{Declarations, Globals, ProjectCall};
+use crate::checker::{Declarations, Globals, ProjectCall, SourceReads};
 
 const MIN_FILES: usize = 16;
 const MIN_BYTES: usize = 256 * 1024;
@@ -16,6 +16,7 @@ type TopLevelCalls = BTreeMap<usize, Vec<Diagnostic>>;
 
 pub(super) struct CheckedReferences {
     providers: ProviderRevisions,
+    pub(super) source_reads: SourceReads,
     calls: TopLevelCalls,
     diagnostics: Vec<Diagnostic>,
 }
@@ -77,6 +78,9 @@ impl ReferenceInputs<'_> {
                 jobs.push((index, source.source.len()));
             }
         }
+        if jobs.is_empty() {
+            return calls;
+        }
         let workers = if jobs.len() >= MIN_FILES
             && jobs.iter().map(|(_, bytes)| bytes).sum::<usize>() >= MIN_BYTES
         {
@@ -89,7 +93,18 @@ impl ReferenceInputs<'_> {
         }
         let checked = check_batch::run(jobs, workers, || {
             let entries: &[_] = entries;
-            move |(index, _)| (index, self.check_file(entries, index))
+            let mut recorder = self.cache_results.then(|| self.globals.clone());
+            move |(index, _)| {
+                let result = if let Some(globals) = &mut recorder {
+                    let (mut result, reads) = globals
+                        .record_source_reads(|globals| self.check_file(entries, index, globals));
+                    result.source_reads = reads;
+                    result
+                } else {
+                    self.check_file(entries, index, self.globals)
+                };
+                (index, result)
+            }
         });
         for (index, result) in checked {
             // A new session can emit its first report without retaining
@@ -109,11 +124,15 @@ impl ReferenceInputs<'_> {
         calls
     }
 
-    fn check_file(&self, entries: &[(Source<'_>, FileCache)], index: usize) -> CheckedReferences {
+    fn check_file(
+        &self,
+        entries: &[(Source<'_>, FileCache)],
+        index: usize,
+        globals: &Globals,
+    ) -> CheckedReferences {
         let (source, file) = &entries[index];
         let declarations = file.declarations.as_ref().unwrap();
         let model = file.model.as_ref().unwrap();
-        let globals = self.globals;
         let providers = self.cache_results.then(|| RefCell::new(BTreeMap::new()));
         let provider = |namespace: &str| {
             let Some(providers) = &providers else {
@@ -201,6 +220,7 @@ impl ReferenceInputs<'_> {
                     (name, provider.map(|(file, _)| file.source_revision.clone()))
                 })
                 .collect(),
+            source_reads: SourceReads::default(),
             calls,
             diagnostics,
         }

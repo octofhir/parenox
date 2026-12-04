@@ -19,8 +19,9 @@ use exceptions::{ExceptionMessage, Throws};
 pub(crate) use model::{
     BodyInputChanges, CheckedMethodBodies, CheckedTestBodies, Contract, Declarations,
     DocumentReferences, EncodeError, ExternCache, Function, Globals, InterfaceKey, Model,
-    ProjectCall, RuntimeLoads, ScopedReference, SnapshotWriter, SpecCache, SpecConversion,
-    SpecFingerprint, SpecSource, UnannotatedBodies, bare_dotted_name, java_type_tag_at,
+    ProjectCall, RuntimeLoads, ScopedReference, SnapshotWriter, SourceReads, SpecCache,
+    SpecConversion, SpecFingerprint, SpecSource, UnannotatedBodies, bare_dotted_name,
+    java_type_tag_at,
 };
 use model::{DeclaredValue, VerifiedGuard};
 pub(crate) use queries::CheckedCall;

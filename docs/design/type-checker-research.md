@@ -1481,8 +1481,9 @@ matched. Median analyzer time was 165.36 and 161.19 ms on Clojure LSP and
 
 After the first snapshot, the session retains each file's reference findings
 and the revisions of the provider files it consulted. A source edit invalidates
-that file's results and any results tied to its previous revision. Changes to the
-published project inputs invalidate the cached reference pass across files.
+that file's results and any results tied to its previous revision. Changes to
+published Vars invalidate the reference checks that read them. Classpath,
+spec, and other project-wide input changes invalidate the reference pass.
 The first report avoids retaining reference results or tracking provider revisions.
 
 On the 512-consumer workload, the median warm check fell from 7.83 to 3.64 ms
@@ -1493,6 +1494,11 @@ kept their findings and coverage in 40 paired runs in each checker mode.
 Across three 240-edit runs on the pinned Clojure LSP sources, p95 for the
 overflow edit fell from 5.29 to 4.13 ms. Each run matched 26 complete
 checkpoint reports against fresh checks.
+
+In five paired runs of 21 arity edits with 512 consumers, a provider change
+affecting one file took 8.91 and 4.50 ms at the median. Changing the provider
+used by all 512 took 10.68 and 11.28 ms. The reports matched including their
+finding IDs, and a fresh session reproduced the reports for both signatures.
 
 ## Parallel checks for unannotated bodies
 

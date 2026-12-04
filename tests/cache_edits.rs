@@ -325,6 +325,51 @@ fn a_large_reference_batch_matches_a_selected_document_and_follows_provider_edit
 }
 
 #[test]
+fn an_unreported_reference_observes_the_latest_provider_arity() {
+    let consumer = Source {
+        path: "consumer.clj",
+        source: "(ns consumer (:require [provider :as p])) (defn run [] (p/value :ready :fallback))",
+    };
+    let provider = Source {
+        path: "provider.clj",
+        source: "(ns provider) (defn value [input] input)",
+    };
+    let changed = Source {
+        source: "(ns provider) (defn value ([input] input) ([input fallback] fallback))",
+        ..provider
+    };
+    let mut session = Session::default();
+    session.check_project(&[consumer, provider], None);
+    let initial = session.check_project(&[consumer, provider], None);
+    assert!(
+        initial.files[0]
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "PNX2554")
+    );
+
+    let sources = [consumer, changed];
+    let provider_only = BTreeSet::from([provider.path]);
+    let changed_provider = session.check_project_documents(&sources, &[], &provider_only);
+    assert_eq!(changed_provider.files.len(), 1);
+
+    let consumer_only = BTreeSet::from([consumer.path]);
+    let updated = session.check_project_documents(&sources, &[], &consumer_only);
+    let cold = Session::default().check_project_documents(&sources, &[], &consumer_only);
+    assert!(
+        updated.files[0]
+            .diagnostics
+            .iter()
+            .all(|finding| finding.code != "PNX2554"),
+        "{updated:#?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&updated.files[0].diagnostics).unwrap(),
+        serde_json::to_value(&cold.files[0].diagnostics).unwrap()
+    );
+}
+
+#[test]
 fn a_large_assertion_batch_keeps_source_reads_across_editor_selections() {
     const FILES: usize = 32;
     let tests: Vec<_> = (0..FILES)

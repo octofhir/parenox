@@ -1125,7 +1125,13 @@ impl Session {
                     .values_mut()
                     .chain(entries.iter_mut().map(|(_, cache)| cache))
                 {
-                    cache.references = None;
+                    if cache
+                        .references
+                        .as_ref()
+                        .is_some_and(|references| changes.invalidates(&references.source_reads))
+                    {
+                        cache.references = None;
+                    }
                     if let Some(bodies) = &mut cache.unannotated_bodies {
                         bodies.invalidate(&changes);
                     }

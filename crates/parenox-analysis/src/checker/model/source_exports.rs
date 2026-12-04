@@ -21,7 +21,7 @@ impl Clone for SourceExports {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct SourceReads(Option<BTreeMap<String, NamespaceReads>>);
+pub(crate) struct SourceReads(Option<BTreeMap<String, NamespaceReads>>);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum NamespaceReads {
@@ -79,7 +79,7 @@ impl BodyInputChanges {
         self.0.as_ref().is_some_and(BTreeMap::is_empty)
     }
 
-    pub(super) fn invalidates(&self, reads: &SourceReads) -> bool {
+    pub(crate) fn invalidates(&self, reads: &SourceReads) -> bool {
         let Some(changes) = &self.0 else {
             return true;
         };

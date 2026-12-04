@@ -40,8 +40,8 @@ pub(crate) use multimethods::CheckedMethodBodies;
 pub(crate) use partial::UnannotatedBodies;
 pub(crate) use references::{DocumentReferences, ProjectCall, ScopedReference};
 pub(crate) use require::RuntimeLoads;
-pub(crate) use source_exports::BodyInputChanges;
-use source_exports::{SourceExports, SourceReads};
+use source_exports::SourceExports;
+pub(crate) use source_exports::{BodyInputChanges, SourceReads};
 pub(crate) use specs::{
     GuardedMapProjection, MapFieldConversion, SpecCache, SpecConversion, SpecFingerprint,
     SpecProvider, SpecSource, StructuredConversion,
@@ -195,7 +195,10 @@ impl Globals {
         }
     }
 
-    fn record_source_reads<T>(&mut self, check: impl FnOnce(&Self) -> T) -> (T, SourceReads) {
+    pub(crate) fn record_source_reads<T>(
+        &mut self,
+        check: impl FnOnce(&Self) -> T,
+    ) -> (T, SourceReads) {
         self.exports.begin_recording();
         let result = check(self);
         (result, self.exports.end_recording())
