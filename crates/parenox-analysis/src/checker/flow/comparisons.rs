@@ -1,5 +1,5 @@
 //! Flow through ordered comparisons and tests of collection lengths.
-use crate::checker::{Checker, Env, calls::counted_type};
+use crate::checker::{Checker, Env, calls::counted_type, env::ResultGuard};
 use crate::reader::{Form, Kind, NumericLiteral, classify_number};
 use crate::types::{IntegerType, LengthBounds, Type};
 
@@ -14,13 +14,18 @@ enum Comparison {
 
 struct CountTest<'form> {
     subject: &'form Form,
+    constraint: CountConstraint,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::checker) struct CountConstraint {
     comparison: Comparison,
     number: i64,
     negated: bool,
 }
 
-impl CountTest<'_> {
-    fn refine(&self, ty: &Type, truth: bool) -> Type {
+impl CountConstraint {
+    pub(super) fn refine(&self, ty: &Type, truth: bool) -> Type {
         self.comparison
             .refine_count(ty, self.number, truth != self.negated)
     }
@@ -172,8 +177,29 @@ impl Checker<'_> {
         else {
             return false;
         };
-        self.narrow_subject(test.subject, env, |ty| test.refine(ty, truth));
+        self.narrow_subject(test.subject, env, |ty| test.constraint.refine(ty, truth));
         true
+    }
+
+    pub(super) fn count_result_guard(&self, form: &Form, env: &Env) -> Option<ResultGuard> {
+        let Kind::List(items) = &form.kind else {
+            return None;
+        };
+        let [head, left, right] = items.as_slice() else {
+            return None;
+        };
+        if !matches!(
+            (&left.kind, &right.kind),
+            (Kind::Number, Kind::List(_)) | (Kind::List(_), Kind::Number)
+        ) {
+            return None;
+        }
+        let operation = self.unshadowed_operation(head, env)?;
+        let test = self.count_test(head.symbol()?, &operation, &items[1..], env)?;
+        Some(ResultGuard::Count {
+            subject: self.selector(test.subject, env)?,
+            constraint: test.constraint,
+        })
     }
 
     pub(in crate::checker) fn count_comparison_result(
@@ -187,7 +213,7 @@ impl Checker<'_> {
         let known = &env.get(test.subject.symbol()?)?.known;
         [false, true]
             .into_iter()
-            .find(|truth| test.refine(known, !truth) == Type::Never)
+            .find(|truth| test.constraint.refine(known, !truth) == Type::Never)
     }
 
     pub(super) fn narrow_integer_order(
@@ -261,9 +287,11 @@ impl Checker<'_> {
         };
         Some(CountTest {
             subject,
-            comparison,
-            number,
-            negated: operation == "clojure.core/not=",
+            constraint: CountConstraint {
+                comparison,
+                number,
+                negated: operation == "clojure.core/not=",
+            },
         })
     }
 }

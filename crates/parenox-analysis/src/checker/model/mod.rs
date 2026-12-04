@@ -347,6 +347,7 @@ fn modeled_runtime_var(namespace: &str, name: &str) -> bool {
                 | "<="
                 | ">"
                 | ">="
+                | "not="
                 | "list"
                 | "last"
                 | "keys"

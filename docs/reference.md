@@ -1058,6 +1058,7 @@ A comparison of standard `count` with an integer literal can narrow a
 union of inputs with known lengths. Both branches keep only the alternatives
 whose count can satisfy the test. For a local collection with a proven
 length bound, the comparison itself can also return an exact boolean.
+The same bounds apply when a local binding stores the comparison's result.
 For JVM strings, these comparisons can also constrain the UTF-16 length.
 The bounds apply to indexed reads and to the supported String methods.
 A proved in-bounds `charAt` adds no bounds exception to its enclosing

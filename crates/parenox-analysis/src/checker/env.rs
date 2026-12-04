@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::Value;
+use super::flow::CountConstraint;
 use super::jvm_primitives::JvmValueClass;
 use super::metadata::{JavaTypeHint, java_type_hint};
 use crate::reader::{Form, Kind};
@@ -99,6 +100,10 @@ pub(super) enum ResultGuard {
         subject: Selector,
         expected: Type,
         true_when_matching: bool,
+    },
+    Count {
+        subject: Selector,
+        constraint: CountConstraint,
     },
     ShortCircuit {
         truth: bool,

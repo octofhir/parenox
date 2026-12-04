@@ -7,6 +7,7 @@ mod spec_guards;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+pub(super) use comparisons::CountConstraint;
 pub(super) use selectors::{narrow_literal, refine_owner};
 
 use super::bindings::{dotted_binding_error, raw_local_symbol};
@@ -1339,6 +1340,7 @@ impl Checker<'_> {
         if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
+            .or_else(|| self.count_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
             .or_else(|| self.unary_predicate_guard(form, env))
         {
@@ -1422,6 +1424,7 @@ impl Checker<'_> {
         } else if let Some(guard) = self
             .presence_result_guard(form, env)
             .or_else(|| self.int_range_result_guard(form, env))
+            .or_else(|| self.count_result_guard(form, env))
             .or_else(|| self.string_predicate_guard(form, env))
             .or_else(|| self.unary_predicate_guard(form, env))
         {
@@ -1503,6 +1506,14 @@ impl Checker<'_> {
                             narrow_scalar_predicate(ty, expected, matches)
                         }
                     });
+                }
+            }
+            ResultGuard::Count {
+                subject,
+                constraint,
+            } => {
+                if let Some(truth) = test.boolean_truth() {
+                    refine_owner(subject, env, |ty| constraint.refine(ty, truth));
                 }
             }
             ResultGuard::ShortCircuit { truth, operands } if matches!(test, ResultTest::Truthy(actual) if actual == *truth) => {

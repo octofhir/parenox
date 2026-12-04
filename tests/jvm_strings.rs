@@ -310,6 +310,76 @@ fn string_count_comparisons_track_utf16_bounds_in_both_branches() {
 }
 
 #[test]
+fn saved_count_checks_refine_utf16_lengths_and_keep_boolean_semantics() {
+    let source = r#"
+(ns demo)
+(defn wide {:t/sig '[#{"😀"} :-> #{:wide}]} [text] :wide)
+(defn short-text {:t/sig '[#{"" "x"} :-> #{:short}]} [text] :short)
+(defn classify {:t/sig '[#{"" "x" "😀"} :-> #{:wide :short}]} [text]
+  (let [two-units? (<= 2 (count text)) wide? two-units?]
+    (if (true? wide?) (wide text) (short-text text))))
+(defn combined {:t/sig '[#{"" "x" "😀"} boolean? :-> #{:wide :short}]} [text enabled]
+  (let [show? (and enabled (>= (count text) 2))]
+    (if show? (wide text) :short)))
+(defn known-size {:t/sig '[string? :-> #{:ready nil}]} [text]
+  (let [two? (= 2 (count text))]
+    (when two? (if (= 2 (.length text)) :ready :unreachable))))
+(defn empty-subs {:t/sig '[string? :-> string?]} [text]
+  (let [empty? (= 0 (count text))]
+    (if empty? (subs text 1) text)))
+(defn presence-of-check {:t/sig '[#{"" "😀"} :-> #{:wide :short}]} [untested]
+  (let [wide? (= 2 (count untested))]
+    (if-some [_ wide?] (wide untested) :short)))
+"#;
+    let report = Session::default().check("saved_count.clj", source);
+    let findings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|finding| {
+            (
+                &source[finding.span.start.offset..finding.span.end.offset],
+                finding.code.as_str(),
+            )
+        })
+        .collect();
+    assert!(report.complete, "{report:#?}");
+    assert_eq!(
+        findings,
+        [("1", "PNX2801"), ("untested", "PNX2322")],
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_replaced_count_comparator_invalidates_a_saved_check() {
+    let reader = Source {
+        path: "reader.clj",
+        source: r#"(ns reader)
+          (defn nonempty {:t/sig '[#{"x"} :-> #{:text}]} [text] :text)
+          (defn classify {:t/sig '[#{"x" ""} :-> #{:text :empty}]} [text]
+            (let [some-text? (not= 0 (count text))]
+              (if some-text? (nonempty text) :empty)))"#,
+    };
+    let writer = Source {
+        path: "writer.clj",
+        source: "(ns writer) (alter-var-root #'clojure.core/not= (constantly (constantly true)))",
+    };
+    let mut session = Session::default();
+    let original = session.check_project(&[reader], None);
+    assert!(original.ok && original.complete, "{original:#?}");
+    let changed = session.check_project(&[reader, writer], None);
+    assert!(
+        changed.files[0].diagnostics.iter().any(|finding| {
+            finding.code == "PNX2322"
+                && &reader.source[finding.span.start.offset..finding.span.end.offset] == "text"
+        }),
+        "{changed:#?}"
+    );
+    let restored = session.check_project(&[reader], None);
+    assert!(restored.ok && restored.complete, "{restored:#?}");
+}
+
+#[test]
 fn count_guards_select_known_lengths_without_assuming_shadowed_counts() {
     let source = r#"(ns checks (:require [clojure.spec.alpha :as s]))
 (s/def ::text (s/or :none nil? :one #{"A"} :two #{"AB"}))
